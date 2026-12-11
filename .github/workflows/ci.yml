@@ -1,0 +1,155 @@
+name: Cross-OS CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  unit-py39:
+    name: ubuntu-latest (Python 3.9)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.9"
+      - name: Python 3.9 syntax & unit tests
+        run: |
+          python -m py_compile src/bridge.py src/server.py src/approve_latest.py src/approve_redirect.py deploy/windows/run-service.pyw tests/flow_test.py tests/test_bridge.py tests/test_server.py tests/test_helpers.py tests/test_windows_launcher.py
+          python -m unittest discover -s tests -p "test_*.py" -v
+
+  e2e:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Python syntax check
+        run: >
+          python -m py_compile
+          src/bridge.py src/server.py src/approve_latest.py src/approve_redirect.py
+          deploy/windows/run-service.pyw
+          tests/flow_test.py tests/test_bridge.py tests/test_server.py
+          tests/test_helpers.py tests/test_windows_launcher.py
+
+      - name: Unit and regression tests
+        run: python -m unittest discover -s tests -p "test_*.py" -v
+
+      - name: Shell script syntax check (Linux / macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: bash -n deploy/launchd/install.sh deploy/launchd/uninstall.sh
+
+      - name: PowerShell syntax check (Windows)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          foreach ($f in Get-ChildItem -Path deploy\windows\*.ps1) {
+            $tokens = $null
+            $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$tokens, [ref]$errors) | Out-Null
+            if ($errors.Count -gt 0) {
+              $errors | ForEach-Object { Write-Error "$($f.Name): $($_.Message)" }
+              exit 1
+            }
+            Write-Host "PS syntax OK: $($f.Name)"
+          }
+
+      - name: E2E flow test (Linux / macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          PYTHONUNBUFFERED=1 python3 src/bridge.py > /tmp/bridge.log 2>&1 &
+          BRIDGE_PID=$!
+          for i in $(seq 1 30); do
+            if [ -s "$HOME/.config/mcp-auth-proxy/bridge_token" ]; then break; fi
+            sleep 0.2
+          done
+          MCP_PUBLIC_HOST=ci.example.ts.net python3 src/server.py > /tmp/proxy.log 2>&1 &
+          PROXY_PID=$!
+          trap 'kill $PROXY_PID $BRIDGE_PID 2>/dev/null || true' EXIT
+
+          for i in $(seq 1 60); do
+            if curl -sf http://127.0.0.1:8020/healthz >/dev/null && curl -sf http://127.0.0.1:8010/healthz >/dev/null; then
+              break
+            fi
+            sleep 1
+          done
+
+          if ! python3 tests/flow_test.py http://127.0.0.1:8020; then
+            echo "=== bridge.log ===" && cat /tmp/bridge.log
+            echo "=== proxy.log ===" && cat /tmp/proxy.log
+            exit 1
+          fi
+
+      - name: E2E flow test & Task Scheduler check (Windows)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          # Pre-warm npx cache so first MCP initialize does not hit timeout during npm download on Windows CI
+          cmd.exe /c "npx -y @wonderwhy-er/desktop-commander@0.3.6 --version" | Out-Null
+
+          $ServiceDir = Join-Path $HOME "services\mcp-auth-proxy"
+          $ConfDir = Join-Path $HOME ".config\mcp-auth-proxy"
+          New-Item -ItemType Directory -Force -Path $ServiceDir, $ConfDir | Out-Null
+          Copy-Item -Force src\bridge.py (Join-Path $ServiceDir "bridge.py")
+          Copy-Item -Force src\server.py (Join-Path $ServiceDir "server.py")
+          Copy-Item -Force deploy\windows\run-service.pyw (Join-Path $ServiceDir "run-service.pyw")
+          Copy-Item -Force deploy\windows\start-bridge.ps1 (Join-Path $ServiceDir "start-bridge.ps1")
+          Copy-Item -Force deploy\windows\start-proxy.ps1 (Join-Path $ServiceDir "start-proxy.ps1")
+          [System.IO.File]::WriteAllText((Join-Path $ConfDir "public_host"), "ci.example.ts.net", [System.Text.UTF8Encoding]::new($false))
+
+          $bridge = Start-Process python -ArgumentList (Join-Path $ServiceDir "run-service.pyw"),"bridge" -PassThru -NoNewWindow
+          $proxy = Start-Process python -ArgumentList (Join-Path $ServiceDir "run-service.pyw"),"proxy" -PassThru -NoNewWindow
+
+          try {
+            $ready = $false
+            for ($i = 0; $i -lt 90; $i++) {
+              try {
+                $h = Invoke-RestMethod http://127.0.0.1:8020/healthz -TimeoutSec 2
+                $b = Invoke-RestMethod http://127.0.0.1:8010/healthz -TimeoutSec 2
+                if ($h -eq "ok" -and $b.ok -eq $true) { $ready = $true; break }
+              } catch {}
+              Start-Sleep -Seconds 1
+            }
+            if (-not $ready) {
+              if (Test-Path (Join-Path $ConfDir "bridge.log")) { Write-Host "=== bridge.log ==="; Get-Content (Join-Path $ConfDir "bridge.log") }
+              if (Test-Path (Join-Path $ConfDir "proxy.log")) { Write-Host "=== proxy.log ==="; Get-Content (Join-Path $ConfDir "proxy.log") }
+              throw "Services did not become ready in time"
+            }
+
+            python tests\flow_test.py http://127.0.0.1:8020
+            if ($LASTEXITCODE -ne 0) {
+              if (Test-Path (Join-Path $ConfDir "bridge.log")) { Write-Host "=== bridge.log ==="; Get-Content (Join-Path $ConfDir "bridge.log") }
+              if (Test-Path (Join-Path $ConfDir "proxy.log")) { Write-Host "=== proxy.log ==="; Get-Content (Join-Path $ConfDir "proxy.log") }
+              exit $LASTEXITCODE
+            }
+          } finally {
+            if ($proxy -and -not $proxy.HasExited) { Stop-Process -Id $proxy.Id -Force -ErrorAction SilentlyContinue }
+            if ($bridge -and -not $bridge.HasExited) { Stop-Process -Id $bridge.Id -Force -ErrorAction SilentlyContinue }
+          }
+
+          # Verify Scheduled Task registration & uninstallation
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\deploy\windows\install-tasks.ps1 -PublicHost ci.example.ts.net -NoStart
+          Get-ScheduledTask -TaskName DesktopCommanderBridge, McpAuthProxy | Format-Table TaskName, State
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\deploy\windows\uninstall-tasks.ps1

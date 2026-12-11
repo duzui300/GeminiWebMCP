@@ -1,0 +1,16 @@
+# Secrets and runtime state of a live deployment - never commit these.
+owner_code
+master_bearer
+cookie_secret
+bridge_token
+store.json
+store.json.tmp*
+*.local
+*.log
+
+# Python / OS artifacts
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.DS_Store
+Thumbs.db

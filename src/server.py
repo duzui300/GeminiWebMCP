@@ -1,0 +1,1580 @@
+#!/usr/bin/env python3
+"""Self-issued OAuth2 + Bearer auth proxy in front of DesktopCommander MCP.
+
+Listens on 127.0.0.1:8020 (localhost only). A tunnel / reverse proxy (e.g. Tailscale
+Funnel or Cloudflare Tunnel) maps the public hostname onto this proxy. Direct access to the upstream MCP (127.0.0.1:8010)
+never leaves this machine.
+
+Routes:
+  /mcp                                        -> Bearer-required MCP proxy
+  /.well-known/oauth-protected-resource        -> RFC 9728 metadata (public)
+  /.well-known/oauth-authorization-server      -> RFC 8414 metadata (public)
+  /oauth/register  (POST)                     -> Dynamic Client Registration (public)
+  /oauth/authorize (GET/POST)                 -> owner-code approval (public, needs owner code)
+  /oauth/token     (POST)                     -> authorization_code / refresh_token
+                                               (public, needs client creds/code)
+  /healthz                                      -> liveness (localhost)
+
+Secrets live in ~/.config/mcp-auth-proxy/ (0700):
+  master_bearer  (0600) - long-lived token accepted on /mcp (scripts/curl)
+  owner_code     (0600) - password typed into the approve page (editable:
+                           replace the file content with your own password)
+  cookie_secret  (0600) - HMAC key for the owner login cookie
+  store.json     (0600) - clients, auth codes, access/refresh tokens
+
+Usability defaults (tuned so MCP clients such as Gemini stay connected):
+  * Access tokens live 30 days (MCP_ACCESS_TTL, seconds).
+  * Refresh tokens never expire and are NOT rotated by default, so a client
+    that retries a refresh with the same token keeps working
+    (set MCP_REFRESH_ROTATE=1 to restore rotation, MCP_REFRESH_TTL to
+    give refresh tokens a finite lifetime in seconds).
+  * After one successful owner_code approval the browser gets a signed
+    30-day login cookie (MCP_OWNER_COOKIE_TTL); later approvals are a single
+    click, but ONLY for clients whose redirect_uri host is in
+    MCP_TRUSTED_REDIRECT_HOSTS (default: oauth-redirect.googleusercontent.com,gemini.google.com,chatgpt.com). Any other
+    redirect target always needs owner_code (client registration is open).
+Stdlib only. No third-party dependencies.
+"""
+import base64
+import copy
+import hashlib
+import hmac
+import html as _htmlmod
+import http.client
+import ipaddress
+import json
+import math
+import os
+import re
+import secrets
+import sys
+import threading
+import time
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+def _env_int(name, default, minimum=None, maximum=None):
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        val = int(default)
+    else:
+        try:
+            val = int(raw.strip())
+        except ValueError as e:
+            raise ValueError(f"Invalid integer for {name}: {raw!r}") from e
+    if minimum is not None and val < minimum:
+        val = minimum
+    if maximum is not None and val > maximum:
+        val = maximum
+    return val
+
+
+def _env_float(name, default, minimum=None, maximum=None):
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        val = float(default)
+    else:
+        try:
+            val = float(raw.strip())
+        except ValueError as e:
+            raise ValueError(f"Invalid float for {name}: {raw!r}") from e
+    if not math.isfinite(val):
+        raise ValueError(f"Non-finite float for {name}: {raw!r}")
+    if minimum is not None and val < minimum:
+        val = minimum
+    if maximum is not None and val > maximum:
+        val = maximum
+    return val
+
+
+LISTEN_HOST = os.environ.get("MCP_PROXY_HOST", "127.0.0.1").strip() or "127.0.0.1"
+LISTEN_PORT = _env_int("MCP_PROXY_PORT", 8020, minimum=1, maximum=65535)
+UPSTREAM_HOST = os.environ.get("MCP_UPSTREAM_HOST", "127.0.0.1").strip() or "127.0.0.1"
+UPSTREAM_PORT = _env_int("MCP_UPSTREAM_PORT", 8010, minimum=1, maximum=65535)
+_raw_upstream_path = os.environ.get("MCP_UPSTREAM_PATH", "/mcp").strip() or "/mcp"
+UPSTREAM_PATH = _raw_upstream_path if _raw_upstream_path.startswith("/") else "/" + _raw_upstream_path
+ALLOW_REMOTE = os.environ.get("MCP_ALLOW_REMOTE", "0") == "1"
+LOG_FILE = os.environ.get("MCP_LOG_FILE", "").strip()
+LOG_MAX_BYTES = _env_int("MCP_LOG_MAX_BYTES", 10 * 1024 * 1024, minimum=1024)
+
+CONF_DIR = os.path.expanduser(os.environ.get(
+    "MCP_PROXY_CONF", "~/.config/mcp-auth-proxy"))
+MASTER_BEARER_FILE = os.path.join(CONF_DIR, "master_bearer")
+OWNER_CODE_FILE = os.path.join(CONF_DIR, "owner_code")
+COOKIE_SECRET_FILE = os.path.join(CONF_DIR, "cookie_secret")
+BRIDGE_TOKEN_FILE = (
+    os.environ.get("MCP_BRIDGE_TOKEN_FILE", "").strip()
+    or os.path.join(CONF_DIR, "bridge_token")
+)
+STORE_FILE = os.path.join(CONF_DIR, "store.json")
+
+PUBLIC_HOST = os.environ.get("MCP_PUBLIC_HOST", "mcp.example.com").strip() or "mcp.example.com"
+PUBLIC_BASE = f"https://{PUBLIC_HOST}"
+RESOURCE_URL = f"{PUBLIC_BASE}/mcp"
+SCOPES = ["mcp:read", "mcp:write"]
+MCP_READ_ONLY_METHODS = frozenset({
+    "initialize",
+    "notifications/initialized",
+    "ping",
+    "tools/list",
+    "resources/list",
+    "prompts/list",
+})
+
+ACCESS_TTL = _env_int("MCP_ACCESS_TTL", 30 * 86400, minimum=60)  # 30 days
+REFRESH_TTL = _env_int("MCP_REFRESH_TTL", 0, minimum=0)  # 0 = never expires
+REFRESH_ROTATE = os.environ.get("MCP_REFRESH_ROTATE", "0") == "1"
+CODE_TTL = 600             # 10 minutes
+CSRF_TTL = 900             # 15 minutes
+# One-click (cookie-only) approval is allowed ONLY when the client's redirect_uri
+# host is on this list (exact host match, comma separated). Dynamic client
+# registration is open to anyone, so any other redirect target must be approved
+# by typing owner_code every time (an attacker-registered client could otherwise
+# get a one-click approval from a logged-in owner).
+TRUSTED_REDIRECT_HOSTS = {
+    h.strip().lower() for h in os.environ.get(
+        "MCP_TRUSTED_REDIRECT_HOSTS",
+        "oauth-redirect.googleusercontent.com,gemini.google.com,chatgpt.com",
+    ).split(",") if h.strip()}
+OWNER_COOKIE_NAME = "mcp_owner"
+OWNER_COOKIE_TTL = _env_int("MCP_OWNER_COOKIE_TTL", 30 * 86400, minimum=60)
+
+# Abuse / brute-force protection
+AUTH_FAIL_WINDOW = _env_int("MCP_AUTH_FAIL_WINDOW", 300, minimum=1)
+AUTH_FAIL_MAX = _env_int("MCP_AUTH_FAIL_MAX", 5, minimum=1)
+AUTH_FAIL_DELAY = _env_float("MCP_AUTH_FAIL_DELAY", 0.0, minimum=0.0)
+DCR_WINDOW = _env_int("MCP_DCR_WINDOW", 3600, minimum=1)
+DCR_MAX_PER_WINDOW = _env_int("MCP_DCR_MAX_PER_WINDOW", 30, minimum=1)
+DCR_GLOBAL_MAX_PER_WINDOW = _env_int(
+    "MCP_DCR_GLOBAL_MAX_PER_WINDOW", max(DCR_MAX_PER_WINDOW * 4, 120), minimum=1
+)
+DCR_MAX_CLIENTS = _env_int("MCP_DCR_MAX_CLIENTS", 200, minimum=1)
+DCR_MAX_REDIRECT_URIS = _env_int("MCP_DCR_MAX_REDIRECT_URIS", 10, minimum=1)
+DCR_MAX_REDIRECT_URI_LEN = _env_int("MCP_DCR_MAX_REDIRECT_URI_LEN", 2048, minimum=64)
+MAX_ACCESS_PER_CLIENT = _env_int("MCP_MAX_ACCESS_PER_CLIENT", 5, minimum=1)
+MAX_REFRESH_PER_CLIENT = _env_int("MCP_MAX_REFRESH_PER_CLIENT", 5, minimum=1)
+MAX_BODY_BYTES = _env_int("MCP_MAX_BODY_BYTES", 4 * 1024 * 1024, minimum=1024)
+MAX_CONNECTIONS = _env_int("MCP_MAX_CONNECTIONS", 64, minimum=4)
+CLIENT_IP_HEADER = os.environ.get("MCP_CLIENT_IP_HEADER", "").strip()
+CLIENT_SOCKET_TIMEOUT = _env_float("MCP_CLIENT_TIMEOUT", 30.0, minimum=0.0)
+UPSTREAM_TIMEOUT = _env_float("MCP_UPSTREAM_TIMEOUT", 120.0, minimum=1.0)
+UPSTREAM_SSE_TIMEOUT = _env_float("MCP_UPSTREAM_SSE_TIMEOUT", 600.0, minimum=1.0)
+
+_HEX_CHUNK_RE = re.compile(rb"^[0-9a-fA-F]{1,8}$")
+_RATE_MAX_BUCKETS = 1024
+_rate_lock = threading.Lock()
+_auth_fails_by_ip = {}  # source_ip -> [monotonic timestamps]
+_dcr_times_by_ip = {}   # source_ip -> [monotonic timestamps]
+_dcr_times_global = []  # monotonic timestamps across all sources
+
+
+def _is_loopback_bind(host):
+    h = (host or "").strip().lower()
+    if h in ("localhost", "127.0.0.1", "::1"):
+        return True
+    if h.startswith("[") and h.endswith("]"):
+        h = h[1:-1]
+    try:
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        return False
+
+
+def _validate_bind_host(host, allow_remote=None):
+    allow = ALLOW_REMOTE if allow_remote is None else allow_remote
+    if not allow and not _is_loopback_bind(host):
+        raise SystemExit(
+            f"Refusing to bind proxy to non-loopback host {host!r}; "
+            "set MCP_ALLOW_REMOTE=1 to override."
+        )
+
+
+def _host_header_hostname(host_header):
+    if not host_header or not isinstance(host_header, str):
+        return ""
+    raw = host_header.strip()
+    if not raw or any(c.isspace() for c in raw):
+        return ""
+    try:
+        parsed = urllib.parse.urlsplit(f"http://{raw}")
+        _ = parsed.port
+    except ValueError:
+        return ""
+    if parsed.path or parsed.query or parsed.fragment or parsed.username is not None:
+        return ""
+    return (parsed.hostname or "").lower().rstrip(".")
+
+
+def _valid_host(handler):
+    hosts = handler.headers.get_all("Host") or []
+    if len(hosts) != 1:
+        return False
+    host = _host_header_hostname(hosts[0])
+    if not host:
+        return False
+    pub_host = _host_header_hostname(PUBLIC_HOST) or PUBLIC_HOST.lower().rstrip(".")
+    if host == pub_host:
+        return True
+    return _is_loopback_bind(host)
+
+
+def _valid_authorize_origin(handler):
+    origins = handler.headers.get_all("Origin") or []
+    if len(origins) > 1:
+        return False
+    origin = (origins[0] if origins else "").strip()
+    if not origin:
+        return True
+    if origin.lower() == "null":
+        return False
+    try:
+        u = urllib.parse.urlsplit(origin)
+        _ = u.port
+    except ValueError:
+        return False
+    host = (u.hostname or "").lower().rstrip(".")
+    if not host:
+        return False
+    pub_host = _host_header_hostname(PUBLIC_HOST) or PUBLIC_HOST.lower().rstrip(".")
+    if u.scheme == "https" and host == pub_host:
+        return True
+    if u.scheme in ("http", "https") and _is_loopback_bind(host):
+        return True
+    return False
+
+
+def _client_ip(handler):
+    peer = ""
+    if getattr(handler, "client_address", None):
+        peer = str(handler.client_address[0] or "").strip()
+    if _is_loopback_bind(peer):
+        if CLIENT_IP_HEADER:
+            hdr_val = (handler.headers.get(CLIENT_IP_HEADER) or "").strip()
+            if hdr_val:
+                return hdr_val.split(",")[0].strip()[:64]
+        xff = (handler.headers.get("X-Forwarded-For") or "").strip()
+        if xff:
+            parts = [p.strip() for p in xff.split(",") if p.strip()]
+            if parts:
+                return parts[-1][:64]
+    return peer or "unknown"
+
+
+def _get_bridge_token():
+    env_tok = os.environ.get("MCP_BRIDGE_TOKEN", "").strip()
+    if env_tok:
+        return env_tok
+    try:
+        return _read_secret(BRIDGE_TOKEN_FILE)
+    except FileNotFoundError:
+        return ""
+
+
+class _RotatingLogStream:
+    """Thread-safe size-bounded log file stream (rotates 1 backup at max_bytes)."""
+
+    def __init__(self, path, max_bytes=LOG_MAX_BYTES):
+        self.path = os.path.abspath(path)
+        self.max_bytes = max(1024, int(max_bytes))
+        self.encoding = "utf-8"
+        self._lock = threading.Lock()
+        self._rotate_retry_after = 0.0
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        self._fh = self._open_append()
+        try:
+            self._size = os.path.getsize(self.path)
+        except OSError:
+            self._size = 0
+
+    def _open_append(self):
+        fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            os.chmod(self.path, 0o600)
+        except OSError:
+            pass
+        return os.fdopen(fd, "a", encoding="utf-8", buffering=1)
+
+    def _rotate_locked(self):
+        try:
+            self._fh.flush()
+            self._fh.close()
+        except OSError:
+            pass
+        backup = self.path + ".1"
+        rotated = False
+        try:
+            os.replace(self.path, backup)
+            rotated = True
+        except OSError:
+            rotated = False
+        self._fh = self._open_append()
+        if rotated:
+            self._size = 0
+            self._rotate_retry_after = 0.0
+        else:
+            try:
+                self._size = os.path.getsize(self.path)
+            except OSError:
+                pass
+            self._rotate_retry_after = time.monotonic() + 5.0
+
+    def write(self, data):
+        if not data:
+            return 0
+        if isinstance(data, bytes):
+            data = data.decode("utf-8", errors="replace")
+        nbytes = len(data.encode("utf-8"))
+        with self._lock:
+            if (
+                self._size > 0
+                and self._size + nbytes > self.max_bytes
+                and time.monotonic() >= self._rotate_retry_after
+            ):
+                self._rotate_locked()
+            self._fh.write(data)
+            self._fh.flush()
+            self._size += nbytes
+        return len(data)
+
+    def flush(self):
+        with self._lock:
+            self._fh.flush()
+
+    def isatty(self):
+        return False
+
+    def close(self):
+        with self._lock:
+            try:
+                self._fh.close()
+            except OSError:
+                pass
+
+
+def _ct_eq(a, b):
+    """Constant-time equality for str/bytes. hmac.compare_digest() raises
+    TypeError on non-ASCII str, which would crash the handler (and make a
+    non-ASCII owner_code unusable), so compare UTF-8 bytes instead."""
+    if not isinstance(a, (str, bytes)) or not isinstance(b, (str, bytes)):
+        return False
+    if isinstance(a, str):
+        a = a.encode("utf-8", "surrogatepass")
+    if isinstance(b, str):
+        b = b.encode("utf-8", "surrogatepass")
+    return hmac.compare_digest(a, b)
+
+
+def _csrf_binding(cookie_val):
+    if not cookie_val:
+        return ""
+    return hashlib.sha256(cookie_val.encode("utf-8")).hexdigest()
+
+
+def _csrf_token(cookie_val, client_id, redirect_uri):
+    exp = int(time.time()) + CSRF_TTL
+    nonce = secrets.token_urlsafe(16)
+    key = _read_secret(COOKIE_SECRET_FILE).encode("utf-8")
+    payload = json.dumps(
+        ["csrf-v2", exp, nonce, _csrf_binding(cookie_val), client_id, redirect_uri],
+        separators=(",", ":"), ensure_ascii=True,
+    ).encode("utf-8")
+    sig = hmac.new(key, payload, hashlib.sha256).hexdigest()
+    return f"{exp}.{nonce}.{sig}"
+
+
+def _valid_csrf_token(token, cookie_val, client_id, redirect_uri):
+    if not token:
+        return False
+    parts = token.split(".")
+    if len(parts) != 3:
+        return False
+    exp_s, nonce, sig = parts
+    try:
+        exp = int(exp_s)
+    except ValueError:
+        return False
+    if exp < time.time() or not nonce or not sig:
+        return False
+    try:
+        key = _read_secret(COOKIE_SECRET_FILE).encode("utf-8")
+    except FileNotFoundError:
+        return False
+    payload = json.dumps(
+        ["csrf-v2", exp, nonce, _csrf_binding(cookie_val), client_id, redirect_uri],
+        separators=(",", ":"), ensure_ascii=True,
+    ).encode("utf-8")
+    expect = hmac.new(key, payload, hashlib.sha256).hexdigest()
+    return _ct_eq(sig, expect)
+
+
+def _prune_rate_buckets(buckets, cutoff):
+    empty = []
+    for k, times in buckets.items():
+        fresh = [t for t in times if t >= cutoff]
+        if fresh:
+            buckets[k] = fresh
+        else:
+            empty.append(k)
+    for k in empty:
+        del buckets[k]
+    while len(buckets) > _RATE_MAX_BUCKETS:
+        oldest_key = min(buckets.items(), key=lambda kv: kv[1][-1])[0]
+        del buckets[oldest_key]
+
+
+def _auth_rate_limited(source_ip="default"):
+    now = time.monotonic()
+    cutoff = now - AUTH_FAIL_WINDOW
+    with _rate_lock:
+        _prune_rate_buckets(_auth_fails_by_ip, cutoff)
+        fails = _auth_fails_by_ip.get(source_ip, [])
+        if len(fails) >= AUTH_FAIL_MAX:
+            retry_after = max(1, int(fails[0] + AUTH_FAIL_WINDOW - now))
+            return True, retry_after
+    return False, 0
+
+
+def _record_auth_fail(source_ip="default"):
+    now = time.monotonic()
+    cutoff = now - AUTH_FAIL_WINDOW
+    with _rate_lock:
+        _prune_rate_buckets(_auth_fails_by_ip, cutoff)
+        bucket = _auth_fails_by_ip.setdefault(source_ip, [])
+        bucket.append(now)
+
+
+def _clear_auth_fails(source_ip="default"):
+    with _rate_lock:
+        _auth_fails_by_ip.pop(source_ip, None)
+
+
+def _check_dcr_rate(source_ip="default"):
+    now = time.monotonic()
+    cutoff = now - DCR_WINDOW
+    with _rate_lock:
+        _dcr_times_global[:] = [t for t in _dcr_times_global if t >= cutoff]
+        if len(_dcr_times_global) >= DCR_GLOBAL_MAX_PER_WINDOW:
+            retry_after = max(1, int(_dcr_times_global[0] + DCR_WINDOW - now))
+            return False, retry_after
+        _prune_rate_buckets(_dcr_times_by_ip, cutoff)
+        bucket = _dcr_times_by_ip.get(source_ip, [])
+        if len(bucket) >= DCR_MAX_PER_WINDOW:
+            retry_after = max(1, int(bucket[0] + DCR_WINDOW - now))
+            return False, retry_after
+        _dcr_times_by_ip.setdefault(source_ip, []).append(now)
+        _dcr_times_global.append(now)
+    return True, 0
+
+
+def _refresh_exp():
+    if REFRESH_TTL > 0:
+        return time.time() + REFRESH_TTL
+    return time.time() + 100 * 365 * 86400  # effectively never
+
+
+def _owner_cookie_value():
+    exp = int(time.time()) + OWNER_COOKIE_TTL
+    key = _read_secret(COOKIE_SECRET_FILE).encode("utf-8")
+    sig = hmac.new(key, f"owner:{exp}".encode("ascii"), hashlib.sha256).hexdigest()
+    return f"{exp}.{sig}"
+
+
+def _get_valid_owner_cookie(handler):
+    headers = handler.headers.get_all("Cookie") or []
+    try:
+        key = _read_secret(COOKIE_SECRET_FILE).encode("utf-8")
+    except FileNotFoundError:
+        return None
+    if not key:
+        return None
+    now = time.time()
+    for raw in headers:
+        for part in raw.split(";"):
+            part = part.strip()
+            if not part.startswith(OWNER_COOKIE_NAME + "="):
+                continue
+            val = part[len(OWNER_COOKIE_NAME) + 1:]
+            exp_s, sep, sig = val.partition(".")
+            if not sep or not sig:
+                continue
+            try:
+                exp = int(exp_s)
+            except ValueError:
+                continue
+            if exp < now:
+                continue
+            expect = hmac.new(key, f"owner:{exp}".encode("ascii"),
+                              hashlib.sha256).hexdigest()
+            if _ct_eq(sig, expect):
+                return val
+    return None
+
+
+def _valid_owner_cookie(handler):
+    return _get_valid_owner_cookie(handler) is not None
+
+HOP_BY_HOP = {
+    "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+    "te", "trailer", "transfer-encoding", "upgrade", "host", "content-length",
+}
+RESPONSE_HOP_BY_HOP = {
+    "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+    "te", "trailer", "transfer-encoding", "upgrade",
+}
+
+_lock = threading.Lock()
+_store_cache = None
+_store_sig = None
+
+
+class StoreCorruptError(RuntimeError):
+    """Raised when store.json exists but cannot be parsed as a JSON object."""
+
+
+def _read_secret(path):
+    with open(path, "r", encoding="utf-8") as f:
+        return f.read().strip()
+
+
+def _new_id(prefix, nbytes=24):
+    return f"{prefix}_{secrets.token_urlsafe(nbytes)}"
+
+
+def _empty_store():
+    return {"clients": {}, "codes": {}, "access": {}, "refresh": {}}
+
+
+def _load_store_readonly():
+    global _store_cache, _store_sig
+    try:
+        st = os.stat(STORE_FILE)
+    except FileNotFoundError:
+        _store_cache = _empty_store()
+        _store_sig = None
+        return _store_cache
+    sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+    if _store_cache is not None and _store_sig == sig:
+        return _store_cache
+    try:
+        with open(STORE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except json.JSONDecodeError as e:
+        raise StoreCorruptError(f"corrupt store.json: {e}") from e
+    if not isinstance(data, dict):
+        raise StoreCorruptError("corrupt store.json: root is not a JSON object")
+    for bucket in ("clients", "codes", "access", "refresh"):
+        val = data.setdefault(bucket, {})
+        if not isinstance(val, dict):
+            raise StoreCorruptError(f"corrupt store.json: bucket '{bucket}' is not an object")
+    _store_cache = data
+    _store_sig = sig
+    return _store_cache
+
+
+def _load_store():
+    return copy.deepcopy(_load_store_readonly())
+
+
+def _write_secret_file(path, text):
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, mode=0o700, exist_ok=True)
+        try:
+            os.chmod(parent, 0o700)
+        except OSError:
+            pass
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(text)
+        f.flush()
+        try:
+            os.fsync(f.fileno())
+        except OSError:
+            pass
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def _ensure_secret_file(path, factory=None):
+    """Atomically create a 0600 secret file with O_EXCL or read the winner's value."""
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, mode=0o700, exist_ok=True)
+        try:
+            os.chmod(parent, 0o700)
+        except OSError:
+            pass
+    gen = factory or (lambda: secrets.token_urlsafe(32))
+    for _ in range(40):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                existing = f.read().strip()
+            if existing:
+                return existing, False
+        except FileNotFoundError:
+            pass
+        tok = gen()
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            time.sleep(0.025)
+            continue
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(tok)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError:
+                pass
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+        return tok, True
+    tok = gen()
+    tmp = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
+    _write_secret_file(tmp, tok)
+    os.replace(tmp, path)
+    with open(path, "r", encoding="utf-8") as f:
+        return (f.read().strip() or tok), True
+
+
+def _save_store(data):
+    global _store_cache, _store_sig
+    tmp = STORE_FILE + ".tmp"
+    _write_secret_file(tmp, json.dumps(data))
+    os.replace(tmp, STORE_FILE)
+    _store_cache = copy.deepcopy(data)
+    try:
+        st = os.stat(STORE_FILE)
+        _store_sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+    except OSError:
+        _store_sig = None
+
+
+def _purge_expired(data):
+    now = time.time()
+    changed = False
+    for bucket in ("codes", "access", "refresh"):
+        for k in [k for k, v in data[bucket].items() if v.get("exp", 0) < now]:
+            del data[bucket][k]
+            changed = True
+    return changed
+
+
+def _valid_redirect(uri):
+    if not isinstance(uri, str) or not uri or len(uri) > DCR_MAX_REDIRECT_URI_LEN:
+        return False
+    if any(c in uri for c in ("#", "\\", ";", ",", "'", '"')):
+        return False
+    if any(c.isspace() or ord(c) < 0x20 or ord(c) == 0x7f for c in uri):
+        return False
+    try:
+        u = urllib.parse.urlsplit(uri)
+        _ = u.port
+    except ValueError:
+        return False
+    if u.fragment or u.username is not None or u.password is not None:
+        return False
+    if u.scheme == "https" and u.hostname:
+        return True
+    if u.scheme == "http" and u.hostname in ("localhost", "127.0.0.1", "::1"):
+        return True
+    return False
+
+
+def _valid_scope(scope_str):
+    if not isinstance(scope_str, str) or not scope_str:
+        return False
+    if any(c in "\r\n\t\v\f" or ord(c) < 0x20 or ord(c) == 0x7f for c in scope_str):
+        return False
+    tokens = [t for t in scope_str.split(" ") if t]
+    return bool(tokens) and all(t in SCOPES for t in tokens)
+
+
+def _redirect_host(uri):
+    try:
+        return (urllib.parse.urlsplit(uri).hostname or "").lower()
+    except ValueError:
+        return ""
+
+
+def _redirect_trusted(uri):
+    return _redirect_host(uri) in TRUSTED_REDIRECT_HOSTS
+
+
+def _s256(verifier):
+    digest = hashlib.sha256(verifier.encode("ascii", errors="strict")).digest()
+    return base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+
+
+def _bearer_from_headers(headers):
+    auth = headers.get("Authorization", "")
+    if not auth.lower().startswith("bearer "):
+        return None
+    return auth[7:].strip() or None
+
+
+def _parse_scopes(scope_str):
+    if not isinstance(scope_str, str):
+        return set()
+    return {t for t in scope_str.split(" ") if t in SCOPES}
+
+
+def _check_mcp_auth(handler):
+    """Return (ok, client_id_or_master, scopes_set)."""
+    token = _bearer_from_headers(handler.headers)
+    if not token:
+        return False, None, set()
+    try:
+        master = _read_secret(MASTER_BEARER_FILE)
+    except FileNotFoundError:
+        master = ""
+    if master and _ct_eq(token, master):
+        return True, "master", set(SCOPES)
+    with _lock:
+        data = _load_store_readonly()
+        rec = data["access"].get(token)
+        if rec and rec.get("exp", 0) >= time.time():
+            return True, rec.get("client_id", "?"), _parse_scopes(rec.get("scope", ""))
+    return False, None, set()
+
+
+def _mcp_scope_error(method, body_bytes, scopes):
+    """Return required scope string if scopes are insufficient, else None."""
+    if not scopes or not (scopes & {"mcp:read", "mcp:write"}):
+        return "mcp:read"
+    if method in ("GET", "HEAD"):
+        return None
+    if method != "POST":
+        return None if "mcp:write" in scopes else "mcp:write"
+    if "mcp:write" in scopes:
+        return None
+    if not body_bytes:
+        return None
+    try:
+        payload = json.loads(body_bytes.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return None
+    messages = payload if isinstance(payload, list) else ([payload] if isinstance(payload, dict) else [])
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        rpc_method = msg.get("method")
+        if rpc_method is None:
+            continue
+        if not isinstance(rpc_method, str) or rpc_method not in MCP_READ_ONLY_METHODS:
+            return "mcp:write"
+    return None
+
+
+def _send_json(handler, status, obj, extra_headers=None):
+    body = json.dumps(obj).encode("utf-8")
+    handler.send_response(status)
+    handler.send_header("Content-Type", "application/json")
+    handler.send_header("Content-Length", str(len(body)))
+    handler.send_header("Cache-Control", "no-store")
+    handler.send_header("Pragma", "no-cache")
+    for k, v in (extra_headers or {}).items():
+        handler.send_header(k, v)
+    handler.end_headers()
+    handler.wfile.write(body)
+
+
+def _cors(handler):
+    handler.send_header("Access-Control-Allow-Origin", "*")
+    handler.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+    handler.send_header("Access-Control-Allow-Headers",
+                        "Content-Type, Authorization, Accept, Mcp-Session-Id, MCP-Protocol-Version")
+    handler.send_header("Access-Control-Expose-Headers",
+                        "WWW-Authenticate, Mcp-Session-Id")
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "MCPAuthProxy/1.2"
+    sys_version = ""
+
+    def setup(self):
+        super().setup()
+        if CLIENT_SOCKET_TIMEOUT > 0:
+            self.connection.settimeout(CLIENT_SOCKET_TIMEOUT)
+
+    def log_message(self, format, *args):
+        # Never log Authorization headers, tokens, or raw control/line-break characters.
+        raw_msg = " ".join(str(a) for a in args)
+        msg = "".join(
+            f"\\x{ord(c):02x}" if (ord(c) < 0x20 or 0x7f <= ord(c) <= 0x9f)
+            else (f"\\u{ord(c):04x}" if c in "\u2028\u2029" else c)
+            for c in raw_msg
+        )
+        low = msg.lower()
+        if any(tok in low for tok in ("bearer", "basic ", "code=", "code%3d", "secret", "token=", "code_verifier=")):
+            msg = "[redacted]"
+        print(f"{self.address_string()} {msg}")
+
+    # ---- generic helpers ----
+    def _body(self):
+        te_vals = self.headers.get_all("Transfer-Encoding") or []
+        cl_vals = self.headers.get_all("Content-Length") or []
+        if te_vals and cl_vals:
+            self.close_connection = True
+            return None, 400
+        if te_vals:
+            tokens = [t.strip().lower() for v in te_vals for t in v.split(",") if t.strip()]
+            if tokens != ["chunked"]:
+                self.close_connection = True
+                return None, 400
+            res, err = self._read_chunked()
+            if res is None:
+                self.close_connection = True
+                return None, err
+            return res, 0
+        if len(cl_vals) > 1:
+            self.close_connection = True
+            return None, 400
+        if cl_vals:
+            raw_cl = cl_vals[0].strip()
+            if not (raw_cl.isascii() and raw_cl.isdigit()):
+                self.close_connection = True
+                return None, 400
+            length = int(raw_cl)
+            if length > MAX_BODY_BYTES:
+                self.close_connection = True
+                return None, 413
+            if length == 0:
+                return b"", 0
+            data = self.rfile.read(length)
+            if len(data) != length:
+                self.close_connection = True
+                return None, 400
+            return data, 0
+        return b"", 0
+
+    def _read_chunked(self):
+        # Some clients (notably Google's MCP client) send request bodies with
+        # chunked transfer encoding and no Content-Length. Without decoding,
+        # the body reads as empty and the upstream rejects it with a 400.
+        out = bytearray()
+        chunks = 0
+        while True:
+            chunks += 1
+            if chunks > 4096:
+                return None, 400
+            line = self.rfile.readline(4096)
+            if not line or not line.endswith(b"\r\n"):
+                return None, 400
+            size_tok = line[:-2].split(b";", 1)[0].strip()
+            if not _HEX_CHUNK_RE.match(size_tok):
+                return None, 400
+            size = int(size_tok, 16)
+            if size == 0:
+                for _ in range(64):
+                    trailer = self.rfile.readline(4096)
+                    if trailer == b"\r\n":
+                        return bytes(out), 0
+                    if not trailer or not trailer.endswith(b"\r\n"):
+                        return None, 400
+                return None, 400
+            if len(out) + size > MAX_BODY_BYTES:
+                return None, 413
+            chunk = self.rfile.read(size)
+            if len(chunk) != size:
+                return None, 400
+            out += chunk
+            if self.rfile.read(2) != b"\r\n":
+                return None, 400
+
+    def do_OPTIONS(self):
+        if not _valid_host(self):
+            return _send_json(self, 403, {"error": "forbidden_host"})
+        path = urllib.parse.urlparse(self.path).path
+        self.send_response(204)
+        if path != "/oauth/authorize":
+            _cors(self)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_HEAD(self):
+        if not _valid_host(self):
+            self.send_response(403)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        path = urllib.parse.urlparse(self.path).path
+        if path == "/healthz":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            return
+        if path == "/mcp":
+            try:
+                ok, _who, scopes = _check_mcp_auth(self)
+            except StoreCorruptError as e:
+                print(f"{self.address_string()} store error: {e}")
+                self.send_response(500)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if not ok:
+                self.send_response(401)
+                self.send_header("WWW-Authenticate", 'Bearer resource_metadata="'
+                                 f'{PUBLIC_BASE}/.well-known/oauth-protected-resource"')
+                _cors(self)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            missing_scope = _mcp_scope_error("HEAD", b"", scopes)
+            if missing_scope:
+                self.send_response(403)
+                self.send_header("WWW-Authenticate",
+                                 f'Bearer error="insufficient_scope", scope="{missing_scope}"')
+                _cors(self)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_response(200)
+            _cors(self)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        self.send_response(404)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_GET(self):
+        self._route()
+
+    def do_POST(self):
+        self._route()
+
+    def do_DELETE(self):
+        self._route()
+
+    def do_PUT(self):
+        self._route()
+
+    def do_PATCH(self):
+        self._route()
+
+    # ---- routing ----
+    def _route(self):
+        try:
+            self._dispatch()
+        except StoreCorruptError as e:
+            print(f"{self.address_string()} store error: {e}")
+            _send_json(self, 500, {"error": "server_error",
+                                   "error_description": "store file is unreadable"})
+
+    def _dispatch(self):
+        if not _valid_host(self):
+            return _send_json(self, 403, {"error": "forbidden_host"})
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        if path == "/healthz":
+            body = b"ok"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif path in ("/.well-known/oauth-protected-resource",
+                      "/.well-known/oauth-protected-resource/mcp"):
+            _send_json(self, 200, {
+                "resource": RESOURCE_URL,
+                "authorization_servers": [PUBLIC_BASE],
+                "scopes_supported": SCOPES,
+                "bearer_methods_supported": ["header"],
+            }, {"Access-Control-Allow-Origin": "*"})
+        elif path in ("/.well-known/oauth-authorization-server",
+                      "/.well-known/openid-configuration"):
+            _send_json(self, 200, {
+                "issuer": PUBLIC_BASE,
+                "authorization_endpoint": f"{PUBLIC_BASE}/oauth/authorize",
+                "token_endpoint": f"{PUBLIC_BASE}/oauth/token",
+                "registration_endpoint": f"{PUBLIC_BASE}/oauth/register",
+                "response_types_supported": ["code"],
+                "grant_types_supported": ["authorization_code", "refresh_token"],
+                "code_challenge_methods_supported": ["S256"],
+                "token_endpoint_auth_methods_supported": ["client_secret_basic",
+                                                          "client_secret_post", "none"],
+                "scopes_supported": SCOPES,
+            }, {"Access-Control-Allow-Origin": "*"})
+        elif path == "/oauth/register":
+            if self.command != "POST":
+                return _send_json(self, 405, {"error": "method_not_allowed"})
+            self._dcr()
+        elif path == "/oauth/authorize":
+            if self.command == "GET":
+                self._authorize_form(parsed)
+            elif self.command == "POST":
+                self._authorize_submit()
+            else:
+                _send_json(self, 405, {"error": "method_not_allowed"})
+        elif path == "/oauth/token":
+            if self.command != "POST":
+                return _send_json(self, 405, {"error": "method_not_allowed"})
+            self._token()
+        elif path == "/mcp":
+            if self.command not in ("GET", "POST", "DELETE"):
+                return _send_json(self, 405, {"error": "method_not_allowed"})
+            self._proxy_mcp(parsed)
+        else:
+            _send_json(self, 404, {"error": "not_found"})
+
+    # ---- DCR ----
+    def _dcr(self):
+        raw, err = self._body()
+        if raw is None:
+            return _send_json(self, err, {"error": "too_large" if err == 413 else "invalid_request"})
+        try:
+            req = json.loads(raw.decode("utf-8") or "{}")
+        except (ValueError, UnicodeDecodeError):
+            return _send_json(self, 400, {"error": "invalid_request"})
+        if not isinstance(req, dict):
+            return _send_json(self, 400, {"error": "invalid_request"})
+        redirect_uris = req.get("redirect_uris") or []
+        if not isinstance(redirect_uris, list) or not redirect_uris or len(redirect_uris) > DCR_MAX_REDIRECT_URIS:
+            return _send_json(self, 400, {"error": "invalid_redirect_uri"})
+        for u in redirect_uris:
+            if not _valid_redirect(u):
+                return _send_json(self, 400, {"error": "invalid_redirect_uri",
+                                              "error_description": f"bad redirect_uri: {u}"})
+        auth_method = req.get("token_endpoint_auth_method") or "client_secret_post"
+        if auth_method not in ("client_secret_post", "client_secret_basic", "none"):
+            return _send_json(self, 400, {"error": "invalid_client_metadata"})
+        ok_rate, retry_after = _check_dcr_rate(_client_ip(self))
+        if not ok_rate:
+            return _send_json(self, 429, {"error": "too_many_requests"},
+                              {"Retry-After": str(retry_after)})
+        client_id = _new_id("mcp_cli", 12)
+        client_secret = "" if auth_method == "none" else secrets.token_urlsafe(32)
+        with _lock:
+            data = _load_store()
+            _purge_expired(data)
+            if len(data["clients"]) >= DCR_MAX_CLIENTS:
+                active_cids = (
+                    {v.get("client_id") for v in data["access"].values()}
+                    | {v.get("client_id") for v in data["refresh"].values()}
+                    | {v.get("client_id") for v in data["codes"].values()}
+                )
+                evictable = sorted(
+                    (v.get("created", 0), k)
+                    for k, v in data["clients"].items() if k not in active_cids
+                )
+                while len(data["clients"]) >= DCR_MAX_CLIENTS and evictable:
+                    _, old_cid = evictable.pop(0)
+                    del data["clients"][old_cid]
+                if len(data["clients"]) >= DCR_MAX_CLIENTS:
+                    return _send_json(self, 429, {
+                        "error": "too_many_requests",
+                        "error_description": "client registration limit reached",
+                    })
+            data["clients"][client_id] = {
+                "secret": client_secret,
+                "auth_method": auth_method,
+                "redirect_uris": redirect_uris,
+                "name": str(req.get("client_name", ""))[:120],
+                "created": int(time.time()),
+            }
+            _save_store(data)
+        resp = {
+            "client_id": client_id,
+            "redirect_uris": redirect_uris,
+            "token_endpoint_auth_method": auth_method,
+            "grant_types": ["authorization_code", "refresh_token"],
+            "response_types": ["code"],
+            "scope": " ".join(SCOPES),
+        }
+        if client_secret:
+            resp["client_secret"] = client_secret
+        _send_json(self, 201, resp)
+
+    # ---- authorize ----
+    def _authorize_form(self, parsed):
+        if not _valid_authorize_origin(self):
+            return _send_json(self, 403, {"error": "forbidden_origin"})
+        q = urllib.parse.parse_qs(parsed.query)
+        client_id = (q.get("client_id") or [""])[0]
+        redirect_uri = (q.get("redirect_uri") or [""])[0]
+        state = (q.get("state") or [""])[0]
+        scope = (q.get("scope") or [" ".join(SCOPES)])[0]
+        challenge = (q.get("code_challenge") or [""])[0]
+        method = (q.get("code_challenge_method") or ["S256"])[0]
+        rtype = (q.get("response_type") or [""])[0]
+        resource = (q.get("resource") or [""])[0]
+        if rtype != "code" or not client_id or not redirect_uri:
+            return _send_json(self, 400, {"error": "invalid_request"})
+        with _lock:
+            data = _load_store_readonly()
+            cli = data["clients"].get(client_id)
+            if cli is not None:
+                cli_redirects = list(cli.get("redirect_uris", []))
+                cli_secret = (cli.get("secret") or "").strip()
+                cli_name = (cli.get("name") or "").strip()
+            else:
+                cli_redirects = None
+                cli_secret = ""
+                cli_name = ""
+        if cli_redirects is None:
+            # Unknown clients must register via /oauth/register first.
+            return _send_json(self, 400, {
+                "error": "invalid_client",
+                "error_description": "client is not registered",
+            })
+        if redirect_uri not in cli_redirects:
+            return _send_json(self, 400, {"error": "invalid_redirect_uri"})
+        if not _valid_scope(scope):
+            return _send_json(self, 400, {"error": "invalid_scope"})
+        if challenge and method != "S256":
+            return _send_json(self, 400, {
+                "error": "invalid_request",
+                "error_description": "only S256 PKCE is supported",
+            })
+        if resource and resource.rstrip("/") not in (RESOURCE_URL, PUBLIC_BASE):
+            return _send_json(self, 400, {"error": "invalid_target"})
+        # Public clients without a client_secret must use PKCE (S256).
+        if not cli_secret:
+            if not challenge or (method or "S256") != "S256":
+                return _send_json(self, 400, {
+                    "error": "invalid_request",
+                    "error_description": "PKCE (S256) is required for public clients",
+                })
+        esc = lambda v: _htmlmod.escape(v or "", quote=True)
+        who = f"{esc(cli_name)} (<code>{esc(client_id)}</code>)" if cli_name \
+            else f"<code>{esc(client_id)}</code>"
+        cookie_val = _get_valid_owner_cookie(self)
+        trusted = _redirect_trusted(redirect_uri)
+        rhost = _redirect_host(redirect_uri)
+        if cookie_val and trusted:
+            auth_block = "<p>You are already signed in on this browser. Click below to approve.</p>"
+        else:
+            auth_block = """<p>Enter this host's <code>owner_code</code> to approve access.</p>
+<p><input type="password" name="owner_code" placeholder="owner code" style="width:100%;padding:8px"></p>"""
+        if trusted:
+            warn = ""
+        else:
+            warn = (f'<p style="border:2px solid #c00;padding:8px;color:#900">'
+                    f'Warning: redirect host <b>{esc(rhost)}</b> is not in '
+                    f'<code>MCP_TRUSTED_REDIRECT_HOSTS</code>. '
+                    f'Do not approve unless you expect this site to control your machine.</p>')
+        csrf = _csrf_token(cookie_val, client_id, redirect_uri)
+        page = f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
+<title>Approve MCP Access</title></head><body style="font-family:sans-serif;max-width:560px;margin:40px auto">
+<h2>Approve MCP Access</h2>
+<p>Client {who} (self-declared name) is requesting access to <code>/mcp</code>.</p>
+<p>Requested scopes: <code>{esc(scope)}</code></p>
+<p style="word-break:break-all">Redirect host: <b>{esc(rhost)}</b><br><span style="font-size:0.85em;color:#555"><code>{esc(redirect_uri)}</code></span></p>
+{warn}
+<form method="post" action="/oauth/authorize">
+{auth_block}
+<input type="hidden" name="csrf_token" value="{esc(csrf)}">
+<input type="hidden" name="client_id" value="{esc(client_id)}">
+<input type="hidden" name="redirect_uri" value="{esc(redirect_uri)}">
+<input type="hidden" name="state" value="{esc(state)}">
+<input type="hidden" name="scope" value="{esc(scope)}">
+<input type="hidden" name="code_challenge" value="{esc(challenge)}">
+<input type="hidden" name="code_challenge_method" value="{esc(method)}">
+<input type="hidden" name="resource" value="{esc(resource)}">
+<p><button type="submit" style="padding:8px 24px">Approve</button></p>
+</form></body></html>""".encode("utf-8")
+        ru_parts = urllib.parse.urlsplit(redirect_uri)
+        form_action = f"'self' {ru_parts.scheme}://{ru_parts.netloc}" if ru_parts.scheme and ru_parts.netloc else "'self'"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(page)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Security-Policy",
+                         f"default-src 'none'; style-src 'unsafe-inline'; form-action {form_action}; base-uri 'none'; frame-ancestors 'none'")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.end_headers()
+        self.wfile.write(page)
+
+    def _authorize_submit(self):
+        if not _valid_authorize_origin(self):
+            return _send_json(self, 403, {"error": "forbidden_origin"})
+        raw, err = self._body()
+        if raw is None:
+            return _send_json(self, err, {"error": "too_large" if err == 413 else "invalid_request"})
+        form = urllib.parse.parse_qs(raw.decode("utf-8", errors="replace"))
+        g = lambda k: (form.get(k) or [""])[0]
+        client_id, redirect_uri = g("client_id"), g("redirect_uri")
+        state, scope = g("state"), g("scope") or " ".join(SCOPES)
+        challenge, method, resource = g("code_challenge"), g("code_challenge_method") or "S256", g("resource")
+        if not _valid_scope(scope):
+            return _send_json(self, 400, {"error": "invalid_scope"})
+        if resource and resource.rstrip("/") not in (RESOURCE_URL, PUBLIC_BASE):
+            return _send_json(self, 400, {"error": "invalid_target"})
+        cookie_val = _get_valid_owner_cookie(self)
+        one_click = bool(cookie_val) and _redirect_trusted(redirect_uri)
+        if one_click:
+            if not _valid_csrf_token(g("csrf_token"), cookie_val, client_id, redirect_uri):
+                return _send_json(self, 403, {"error": "invalid_csrf"})
+        else:
+            source_ip = _client_ip(self)
+            limited, retry_after = _auth_rate_limited(source_ip)
+            if limited:
+                return _send_json(self, 429, {"error": "too_many_requests"},
+                                  {"Retry-After": str(retry_after)})
+            try:
+                owner = _read_secret(OWNER_CODE_FILE)
+            except FileNotFoundError:
+                owner = ""
+            via_code = bool(owner) and _ct_eq(g("owner_code"), owner)
+            if via_code:
+                _clear_auth_fails(source_ip)
+            else:
+                _record_auth_fail(source_ip)
+                if AUTH_FAIL_DELAY > 0:
+                    time.sleep(AUTH_FAIL_DELAY)
+                return _send_json(self, 403, {"error": "access_denied"})
+        with _lock:
+            data = _load_store()
+            cli = data["clients"].get(client_id)
+            if cli is None or redirect_uri not in cli.get("redirect_uris", []):
+                return _send_json(self, 400, {"error": "invalid_request"})
+            if challenge and method != "S256":
+                return _send_json(self, 400, {"error": "invalid_request",
+                                              "error_description": "only S256 PKCE is supported"})
+            if not (cli.get("secret") or "").strip() and not challenge:
+                return _send_json(self, 400, {"error": "invalid_request",
+                                              "error_description": "PKCE (S256) is required for public clients"})
+            code = _new_id("mcp_code", 24)
+            data["codes"][code] = {
+                "client_id": client_id,
+                "redirect_uri": redirect_uri,
+                "challenge": challenge or None,
+                "method": method,
+                "scope": scope,
+                "resource": resource,
+                "exp": time.time() + CODE_TTL,
+                "used": False,
+            }
+            _save_store(data)
+        print(f"{self.address_string()} approved client={client_id} "
+              f"redirect_host={_redirect_host(redirect_uri)} "
+              f"via={'cookie' if one_click else 'owner_code'}")
+        dest = redirect_uri + ("&" if "?" in redirect_uri else "?") + urllib.parse.urlencode(
+            {"code": code, "state": state} if state else {"code": code})
+        self.send_response(302)
+        self.send_header("Location", dest)
+        self.send_header("Cache-Control", "no-store")
+        # Remember this browser: later approvals skip the owner_code.
+        self.send_header("Set-Cookie",
+                         f"{OWNER_COOKIE_NAME}={_owner_cookie_value()}; "
+                         f"Max-Age={OWNER_COOKIE_TTL}; Path=/oauth; "
+                         "HttpOnly; Secure; SameSite=Lax")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    # ---- token ----
+    def _client_auth(self, form):
+        """Return (client_id, authed_bool). Enforces registered token_endpoint_auth_method."""
+        auth = self.headers.get("Authorization", "")
+        used_basic = auth.lower().startswith("basic ")
+        cid = (form.get("client_id") or [""])[0]
+        csec = (form.get("client_secret") or [""])[0]
+        has_post_secret = bool(csec)
+        if used_basic:
+            try:
+                dec = base64.b64decode(auth[6:].strip()).decode("utf-8")
+                cid, _, csec = dec.partition(":")
+                cid = urllib.parse.unquote_plus(cid)
+                csec = urllib.parse.unquote_plus(csec)
+            except (ValueError, UnicodeDecodeError):
+                return "", False
+        with _lock:
+            data = _load_store_readonly()
+            cli = data["clients"].get(cid) if cid else None
+            has_cli = cli is not None
+            secret = cli.get("secret") if has_cli else None
+            auth_method = cli.get("auth_method") if has_cli else None
+        if not has_cli:
+            return cid, False
+        if auth_method == "client_secret_basic" and (not used_basic or has_post_secret):
+            return cid, False
+        if auth_method == "client_secret_post" and used_basic:
+            return cid, False
+        if auth_method == "none":
+            if used_basic or csec:
+                return cid, False
+            return cid, True
+        if secret:
+            if not csec or not _ct_eq(csec, secret):
+                return cid, False
+            return cid, True
+        return cid, True  # public client (PKCE-bound)
+
+    def _token(self):
+        raw, err = self._body()
+        if raw is None:
+            return _send_json(self, err, {"error": "too_large" if err == 413 else "invalid_request"})
+        ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if ctype == "application/json":
+            try:
+                j = json.loads(raw.decode("utf-8") or "{}")
+            except (ValueError, UnicodeDecodeError):
+                return _send_json(self, 400, {"error": "invalid_request"})
+            if not isinstance(j, dict):
+                return _send_json(self, 400, {"error": "invalid_request"})
+            form = {}
+            for k, v in j.items():
+                if v is None:
+                    continue
+                if isinstance(v, (dict, list)):
+                    return _send_json(self, 400, {"error": "invalid_request"})
+                form[k] = [str(v)]
+        else:
+            form = urllib.parse.parse_qs(raw.decode("utf-8", errors="replace"))
+        g = lambda k: (form.get(k) or [""])[0]
+        grant = g("grant_type")
+        if grant == "authorization_code":
+            return self._grant_code(form, g)
+        if grant == "refresh_token":
+            return self._grant_refresh(form, g)
+        # client_credentials is intentionally unsupported because it bypasses owner approval.
+        return _send_json(self, 400, {"error": "unsupported_grant_type"})
+
+    def _issue_access(self, data, client_id, scope):
+        if MAX_ACCESS_PER_CLIENT > 0:
+            existing = sorted(
+                (v.get("exp", 0), k)
+                for k, v in data["access"].items()
+                if v.get("client_id") == client_id
+            )
+            while len(existing) >= MAX_ACCESS_PER_CLIENT:
+                _, old_at = existing.pop(0)
+                data["access"].pop(old_at, None)
+        at = _new_id("mcp_at", 32)
+        data["access"][at] = {"client_id": client_id, "scope": scope,
+                              "exp": time.time() + ACCESS_TTL}
+        return at
+
+    def _issue_refresh(self, data, client_id, scope):
+        if MAX_REFRESH_PER_CLIENT > 0:
+            existing = sorted(
+                (v.get("created", 0), k)
+                for k, v in data["refresh"].items()
+                if v.get("client_id") == client_id
+            )
+            while len(existing) >= MAX_REFRESH_PER_CLIENT:
+                _, old_rt = existing.pop(0)
+                data["refresh"].pop(old_rt, None)
+        rt = _new_id("mcp_rt", 32)
+        data["refresh"][rt] = {
+            "client_id": client_id,
+            "scope": scope,
+            "exp": _refresh_exp(),
+            "created": time.time(),
+        }
+        return rt
+
+    def _grant_code(self, form, g):
+        code, verifier, redirect_uri = g("code"), g("code_verifier"), g("redirect_uri")
+        resource = g("resource")
+        cid, authed = self._client_auth(form)
+        if not code or not redirect_uri:
+            return _send_json(self, 400, {"error": "invalid_request"})
+        with _lock:
+            data = _load_store()
+            _purge_expired(data)
+            rec = data["codes"].get(code)
+            if rec is None or rec.get("used"):
+                return _send_json(self, 400, {"error": "invalid_grant"})
+            if rec["client_id"] != cid or not authed:
+                return _send_json(self, 400, {"error": "invalid_client"})
+            if rec["redirect_uri"] != redirect_uri:
+                return _send_json(self, 400, {"error": "invalid_grant"})
+            if resource and rec.get("resource") and resource.rstrip("/") != rec["resource"].rstrip("/"):
+                return _send_json(self, 400, {"error": "invalid_target"})
+            if resource and resource.rstrip("/") not in (RESOURCE_URL, PUBLIC_BASE):
+                return _send_json(self, 400, {"error": "invalid_target"})
+            chal = rec.get("challenge")
+            if chal:
+                pkce_ok = False
+                if (rec.get("method") or "S256") == "S256" and verifier:
+                    try:
+                        pkce_ok = _ct_eq(_s256(verifier), chal)
+                    except (ValueError, UnicodeError):
+                        pkce_ok = False
+                if not pkce_ok:
+                    del data["codes"][code]
+                    _save_store(data)
+                    return _send_json(self, 400, {"error": "invalid_grant"})
+            rec["used"] = True
+            del data["codes"][code]
+            scope = rec.get("scope", " ".join(SCOPES))
+            at = self._issue_access(data, cid, scope)
+            rt = self._issue_refresh(data, cid, scope)
+            _save_store(data)
+        return _send_json(self, 200, {
+            "access_token": at, "token_type": "Bearer", "expires_in": ACCESS_TTL,
+            "refresh_token": rt, "scope": scope,
+        })
+
+    def _grant_refresh(self, form, g):
+        rt = g("refresh_token")
+        resource = g("resource")
+        cid, authed = self._client_auth(form)
+        if not rt:
+            return _send_json(self, 400, {"error": "invalid_request"})
+        if resource and resource.rstrip("/") not in (RESOURCE_URL, PUBLIC_BASE):
+            return _send_json(self, 400, {"error": "invalid_target"})
+        with _lock:
+            data = _load_store()
+            _purge_expired(data)
+            rec = data["refresh"].get(rt)
+            if rec is None or rec["client_id"] != cid or not authed:
+                return _send_json(self, 400, {"error": "invalid_grant"})
+            scope = rec.get("scope", "")
+            at = self._issue_access(data, cid, scope)
+            if REFRESH_ROTATE:
+                del data["refresh"][rt]
+                rt = self._issue_refresh(data, cid, scope)
+            _save_store(data)
+        return _send_json(self, 200, {
+            "access_token": at, "token_type": "Bearer", "expires_in": ACCESS_TTL,
+            "refresh_token": rt, "scope": scope,
+        })
+
+
+
+    # ---- MCP proxy ----
+    def _proxy_mcp(self, parsed):
+        ok, _who, scopes = _check_mcp_auth(self)
+        if not ok:
+            return _send_json(self, 401, {
+                "jsonrpc": "2.0", "id": None,
+                "error": {"code": -32001, "message":
+                          "missing or invalid Bearer token. Use OAuth flow at "
+                          f"{PUBLIC_BASE}/.well-known/oauth-authorization-server"},
+            }, {
+                "WWW-Authenticate": 'Bearer resource_metadata="'
+                f'{PUBLIC_BASE}/.well-known/oauth-protected-resource"',
+                "Access-Control-Allow-Origin": "*",
+                "Access-Control-Expose-Headers": "WWW-Authenticate, Mcp-Session-Id",
+            })
+        body, err = self._body()
+        if body is None:
+            return _send_json(self, err, {"error": "too_large" if err == 413 else "invalid_request"})
+        missing_scope = _mcp_scope_error(self.command, body, scopes)
+        if missing_scope:
+            return _send_json(self, 403, {
+                "error": "insufficient_scope",
+                "error_description": f"{missing_scope} scope is required for this operation",
+            }, {
+                "WWW-Authenticate": f'Bearer error="insufficient_scope", scope="{missing_scope}"',
+                "Access-Control-Allow-Origin": "*",
+                "Access-Control-Expose-Headers": "WWW-Authenticate, Mcp-Session-Id",
+            })
+        fwd = {k: v for k, v in self.headers.items()
+               if k.lower() not in HOP_BY_HOP
+               and k.lower() not in ("cookie", "authorization", "origin", "x-bridge-token")}
+        bridge_tok = _get_bridge_token()
+        if bridge_tok:
+            fwd["X-Bridge-Token"] = bridge_tok
+        fwd["Connection"] = "close"
+        upstream_path = UPSTREAM_PATH + (f"?{parsed.query}" if parsed.query else "")
+        upstream_timeout = UPSTREAM_SSE_TIMEOUT if self.command == "GET" else UPSTREAM_TIMEOUT
+        conn = http.client.HTTPConnection(UPSTREAM_HOST, UPSTREAM_PORT, timeout=upstream_timeout)
+        try:
+            conn.request(self.command, upstream_path, body=body if body else None, headers=fwd)
+            resp = conn.getresponse()
+        except (OSError, http.client.HTTPException) as e:
+            conn.close()
+            print(f"{self.address_string()} upstream error: {e}")
+            return _send_json(self, 502, {"error": "upstream unavailable"}, {
+                "Access-Control-Allow-Origin": "*",
+                "Access-Control-Expose-Headers": "WWW-Authenticate, Mcp-Session-Id",
+            })
+        try:
+            self.send_response(resp.status)
+            sent_headers = set()
+            has_te = any(k.lower() == "transfer-encoding" for k, _ in resp.getheaders())
+            for k, v in resp.getheaders():
+                kl = k.lower()
+                if kl in RESPONSE_HOP_BY_HOP:
+                    continue
+                if kl == "content-length" and has_te:
+                    continue
+                self.send_header(k, v)
+                sent_headers.add(kl)
+            if "access-control-allow-origin" not in sent_headers:
+                _cors(self)
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.close_connection = True
+            while True:
+                try:
+                    chunk = resp.read1(65536)
+                except (TimeoutError, OSError, http.client.HTTPException) as e:
+                    print(f"{self.address_string()} upstream read interrupted: {e}")
+                    break
+                if not chunk:
+                    break
+                try:
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+                    break
+        finally:
+            conn.close()
+
+
+class ProxyServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, server_address, handler_cls, max_connections=None):
+        cap = MAX_CONNECTIONS if max_connections is None else max(1, int(max_connections))
+        self._conn_sem = threading.BoundedSemaphore(cap)
+        super().__init__(server_address, handler_cls)
+
+    def process_request(self, request, client_address):
+        if not self._conn_sem.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._conn_sem.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._conn_sem.release()
+
+
+def main():
+    _validate_bind_host(LISTEN_HOST)
+    if LOG_FILE:
+        log_fh = _RotatingLogStream(LOG_FILE, max_bytes=LOG_MAX_BYTES)
+        sys.stdout = log_fh
+        sys.stderr = log_fh
+    os.makedirs(CONF_DIR, mode=0o700, exist_ok=True)
+    try:
+        os.chmod(CONF_DIR, 0o700)
+    except OSError:
+        pass
+    for name in (MASTER_BEARER_FILE, OWNER_CODE_FILE, COOKIE_SECRET_FILE, BRIDGE_TOKEN_FILE):
+        _, created = _ensure_secret_file(name)
+        if created:
+            print(f"generated {name}")
+    with _lock:
+        data = _load_store()
+        _save_store(data)
+    srv = ProxyServer((LISTEN_HOST, LISTEN_PORT), Handler)
+    print(f"mcp-auth-proxy listening on {LISTEN_HOST}:{LISTEN_PORT} -> upstream "
+          f"{UPSTREAM_HOST}:{UPSTREAM_PORT}{UPSTREAM_PATH}")
+    srv.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

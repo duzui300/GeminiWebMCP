@@ -1,0 +1,656 @@
+#!/usr/bin/env python3
+"""Unit and security tests for src/server.py."""
+
+import base64
+import hashlib
+import http.client
+import importlib
+import io
+import json
+import os
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "src"))
+
+
+def _s256(verifier):
+    digest = hashlib.sha256(verifier.encode("ascii")).digest()
+    return base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+
+
+class ServerUnitTests(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmpdir.cleanup)
+        self.conf_dir = self.tmpdir.name
+
+        # Start a tiny mock upstream MCP HTTP server.
+        upstream_seen = []
+
+        class MockUpstream(BaseHTTPRequestHandler):
+            def do_GET(self):
+                upstream_seen.append({
+                    "method": "GET",
+                    "path": self.path,
+                    "bridge_token": self.headers.get("X-Bridge-Token"),
+                    "origin": self.headers.get("Origin"),
+                })
+                cl = self.headers.get("Content-Length")
+                body = json.dumps({"method": "GET", "cl": cl}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):
+                upstream_seen.append({
+                    "method": "POST",
+                    "path": self.path,
+                    "bridge_token": self.headers.get("X-Bridge-Token"),
+                    "origin": self.headers.get("Origin"),
+                })
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length) if length else b""
+                if self.path == "/mcp?bad_status=1":
+                    self.connection.sendall(b"NOT_HTTP\r\n\r\n")
+                    return
+                body = json.dumps({"echo_len": len(raw), "path": self.path}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_DELETE(self):
+                upstream_seen.append({
+                    "method": "DELETE",
+                    "path": self.path,
+                    "bridge_token": self.headers.get("X-Bridge-Token"),
+                    "origin": self.headers.get("Origin"),
+                })
+                body = json.dumps({"ok": True}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        self.upstream_seen = upstream_seen
+
+        self.upstream = ThreadingHTTPServer(("127.0.0.1", 0), MockUpstream)
+        self.upstream.daemon_threads = True
+        threading.Thread(target=self.upstream.serve_forever, daemon=True).start()
+        self.addCleanup(lambda: (self.upstream.shutdown(), self.upstream.server_close()))
+
+        self._old_env = {}
+        env_updates = {
+            "MCP_PUBLIC_HOST": "test.example.ts.net",
+            "MCP_PROXY_CONF": self.conf_dir,
+            "MCP_UPSTREAM_HOST": "127.0.0.1",
+            "MCP_UPSTREAM_PORT": str(self.upstream.server_address[1]),
+            "MCP_AUTH_FAIL_DELAY": "0",
+            "MCP_DCR_MAX_CLIENTS": "4",
+        }
+        for k, v in env_updates.items():
+            self._old_env[k] = os.environ.get(k)
+            os.environ[k] = v
+        self.addCleanup(self._restore_env)
+
+        import server as srv_mod
+        self.server_mod = importlib.reload(srv_mod)
+
+        # Initialize secrets
+        self.owner_code = "owner_secret_test_value_123456"
+        self.master_bearer = "master_bearer_test_value_123456"
+        self.bridge_token = "bridge_secret_test_value_123456"
+        self.server_mod._write_secret_file(self.server_mod.OWNER_CODE_FILE, self.owner_code)
+        self.server_mod._write_secret_file(self.server_mod.MASTER_BEARER_FILE, self.master_bearer)
+        self.server_mod._write_secret_file(self.server_mod.COOKIE_SECRET_FILE, "cookie_secret_123456")
+        self.server_mod._write_secret_file(self.server_mod.BRIDGE_TOKEN_FILE, self.bridge_token)
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), self.server_mod.Handler)
+        self.httpd.daemon_threads = True
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        self.addCleanup(lambda: (self.httpd.shutdown(), self.httpd.server_close()))
+        self.port = self.httpd.server_address[1]
+
+    def _restore_env(self):
+        for k, v in self._old_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    def _req(self, method, path, body=None, headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        hdrs = dict(headers or {})
+        conn.request(method, path, body=body, headers=hdrs)
+        resp = conn.getresponse()
+        data = resp.read()
+        out_hdrs = {k.lower(): v for k, v in resp.getheaders()}
+        conn.close()
+        return resp.status, out_hdrs, data
+
+    def _dcr(self, redirect_uri="https://gemini.google.com/cb", auth_method="client_secret_post"):
+        payload = json.dumps({
+            "client_name": "test-client",
+            "redirect_uris": [redirect_uri],
+            "token_endpoint_auth_method": auth_method,
+        }).encode("utf-8")
+        st, _, data = self._req("POST", "/oauth/register", body=payload,
+                                headers={"Content-Type": "application/json"})
+        self.assertEqual(st, 201, data)
+        return json.loads(data)
+
+    def _approve(self, client_id, redirect_uri, challenge, scope="mcp:read mcp:write"):
+        form = urllib.parse.urlencode({
+            "client_id": client_id,
+            "redirect_uri": redirect_uri,
+            "state": "s1",
+            "scope": scope,
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+            "owner_code": self.owner_code,
+        }).encode("utf-8")
+        st, hdrs, data = self._req(
+            "POST", "/oauth/authorize", body=form,
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        self.assertEqual(st, 302, data)
+        qs = urllib.parse.parse_qs(urllib.parse.urlsplit(hdrs["location"]).query)
+        return qs["code"][0]
+
+    def test_valid_redirect_blocks_csp_injection_chars(self):
+        """M2: Semicolon and quote characters in redirect_uri are rejected."""
+        self.assertFalse(self.server_mod._valid_redirect("https://evil.example;sandbox/cb"))
+        self.assertFalse(self.server_mod._valid_redirect("https://evil.example/cb;foo"))
+        self.assertFalse(self.server_mod._valid_redirect("https://evil.example/cb'x"))
+        self.assertTrue(self.server_mod._valid_redirect("https://gemini.google.com/cb"))
+
+    def test_pkce_failure_invalidates_code_single_attempt(self):
+        """M3: Wrong PKCE verifier deletes the authorization code immediately."""
+        cli = self._dcr()
+        verifier = "correct_verifier_value_0123456789abcdef"
+        code = self._approve(cli["client_id"], "https://gemini.google.com/cb", _s256(verifier))
+
+        bad_form = urllib.parse.urlencode({
+            "grant_type": "authorization_code",
+            "code": code,
+            "redirect_uri": "https://gemini.google.com/cb",
+            "client_id": cli["client_id"],
+            "client_secret": cli["client_secret"],
+            "code_verifier": "wrong_verifier",
+        }).encode("utf-8")
+        st, _, _ = self._req("POST", "/oauth/token", body=bad_form,
+                             headers={"Content-Type": "application/x-www-form-urlencoded"})
+        self.assertEqual(st, 400)
+
+        # Retrying with the correct verifier must now fail because code was consumed.
+        good_form = urllib.parse.urlencode({
+            "grant_type": "authorization_code",
+            "code": code,
+            "redirect_uri": "https://gemini.google.com/cb",
+            "client_id": cli["client_id"],
+            "client_secret": cli["client_secret"],
+            "code_verifier": verifier,
+        }).encode("utf-8")
+        st2, _, _ = self._req("POST", "/oauth/token", body=good_form,
+                              headers={"Content-Type": "application/x-www-form-urlencoded"})
+        self.assertEqual(st2, 400)
+
+    def test_scope_validation_and_refresh_resource_validation(self):
+        """M3: Unknown scopes are rejected; refresh_token rejects invalid RFC 8707 resource."""
+        cli = self._dcr()
+        verifier = "verifier_for_scope_and_refresh_0123456789"
+        chal = _s256(verifier)
+
+        # GET /oauth/authorize rejects unknown scope
+        qs = urllib.parse.urlencode({
+            "response_type": "code",
+            "client_id": cli["client_id"],
+            "redirect_uri": "https://gemini.google.com/cb",
+            "scope": "mcp:read admin:all",
+            "code_challenge": chal,
+            "code_challenge_method": "S256",
+        })
+        st, _, data = self._req("GET", f"/oauth/authorize?{qs}")
+        self.assertEqual(st, 400)
+        self.assertEqual(json.loads(data)["error"], "invalid_scope")
+
+        # Valid flow -> obtain refresh_token
+        code = self._approve(cli["client_id"], "https://gemini.google.com/cb", chal)
+        tok_form = urllib.parse.urlencode({
+            "grant_type": "authorization_code",
+            "code": code,
+            "redirect_uri": "https://gemini.google.com/cb",
+            "client_id": cli["client_id"],
+            "client_secret": cli["client_secret"],
+            "code_verifier": verifier,
+        }).encode("utf-8")
+        st, _, data = self._req("POST", "/oauth/token", body=tok_form,
+                                headers={"Content-Type": "application/x-www-form-urlencoded"})
+        self.assertEqual(st, 200)
+        rt = json.loads(data)["refresh_token"]
+
+        # Refresh with invalid resource -> 400 invalid_target
+        ref_form = urllib.parse.urlencode({
+            "grant_type": "refresh_token",
+            "refresh_token": rt,
+            "client_id": cli["client_id"],
+            "client_secret": cli["client_secret"],
+            "resource": "https://other.example/mcp",
+        }).encode("utf-8")
+        st, _, data = self._req("POST", "/oauth/token", body=ref_form,
+                                headers={"Content-Type": "application/x-www-form-urlencoded"})
+        self.assertEqual(st, 400)
+        self.assertEqual(json.loads(data)["error"], "invalid_target")
+
+    def test_token_endpoint_auth_method_enforced(self):
+        """Low: client_secret_basic rejects form-body client_secret."""
+        cli = self._dcr(auth_method="client_secret_basic")
+        verifier = "verifier_basic_auth_test_0123456789abcdef"
+        code = self._approve(cli["client_id"], "https://gemini.google.com/cb", _s256(verifier))
+
+        # Sending secret in POST body must fail for client_secret_basic.
+        body_form = urllib.parse.urlencode({
+            "grant_type": "authorization_code",
+            "code": code,
+            "redirect_uri": "https://gemini.google.com/cb",
+            "client_id": cli["client_id"],
+            "client_secret": cli["client_secret"],
+            "code_verifier": verifier,
+        }).encode("utf-8")
+        st, _, _ = self._req("POST", "/oauth/token", body=body_form,
+                             headers={"Content-Type": "application/x-www-form-urlencoded"})
+        self.assertEqual(st, 400)
+
+        # Sending via Basic header succeeds.
+        basic_tok = base64.b64encode(
+            f"{cli['client_id']}:{cli['client_secret']}".encode("utf-8")
+        ).decode("ascii")
+        basic_form = urllib.parse.urlencode({
+            "grant_type": "authorization_code",
+            "code": code,
+            "redirect_uri": "https://gemini.google.com/cb",
+            "code_verifier": verifier,
+        }).encode("utf-8")
+        st2, _, _ = self._req(
+            "POST", "/oauth/token", body=basic_form,
+            headers={
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Authorization": f"Basic {basic_tok}",
+            },
+        )
+        self.assertEqual(st2, 200)
+
+    def test_store_corrupt_bucket_and_ino_signature(self):
+        """M4: Non-dict bucket raises StoreCorruptError; _store_sig includes st_ino."""
+        with open(self.server_mod.STORE_FILE, "w", encoding="utf-8") as f:
+            json.dump({"clients": [], "codes": {}, "access": {}, "refresh": {}}, f)
+        self.server_mod._store_cache = None
+        self.server_mod._store_sig = None
+        with self.assertRaises(self.server_mod.StoreCorruptError):
+            self.server_mod._load_store_readonly()
+
+        # Valid save populates 3-tuple signature including st_ino
+        self.server_mod._save_store(self.server_mod._empty_store())
+        self.assertEqual(len(self.server_mod._store_sig), 3)
+
+    def test_proxy_preserves_content_length_and_handles_http_exception(self):
+        """M1 & Low: Preserves Content-Length, omits Content-Length on GET, handles BadStatusLine."""
+        hdrs = {"Authorization": f"Bearer {self.master_bearer}"}
+        st, resp_hdrs, data = self._req("GET", "/mcp", headers=hdrs)
+        self.assertEqual(st, 200)
+        self.assertIn("content-length", resp_hdrs)
+        parsed = json.loads(data)
+        self.assertIsNone(parsed["cl"])
+
+        # Upstream returning invalid HTTP status line -> 502 instead of crash.
+        st2, _, _ = self._req("POST", "/mcp?bad_status=1", body=b"{}", headers=hdrs)
+        self.assertEqual(st2, 502)
+
+    def test_log_message_escapes_nul_bytes(self):
+        """H7b: Handler.log_message escapes NUL bytes so logs cannot be poisoned."""
+        buf = io.StringIO()
+        old_stdout = sys.stdout
+        sys.stdout = buf
+        try:
+            dummy = object.__new__(self.server_mod.Handler)
+            dummy.address_string = lambda: "127.0.0.1"
+            dummy.log_message("%s", "GET /\x00foo HTTP/1.1", "404", "-")
+        finally:
+            sys.stdout = old_stdout
+        out = buf.getvalue()
+        self.assertNotIn("\x00", out)
+        self.assertIn("\\x00", out)
+
+    def test_c1_host_origin_and_bridge_token_forwarding(self):
+        """C1: Rejects spoofed Host & cross-origin /oauth/authorize; injects X-Bridge-Token & strips Origin."""
+        st, _, _ = self._req("GET", "/healthz", headers={"Host": "evil.example"})
+        self.assertEqual(st, 403)
+        st, _, _ = self._req("GET", "/healthz", headers={"Host": "test.example.ts.net"})
+        self.assertEqual(st, 200)
+
+        cli = self._dcr()
+        qs = urllib.parse.urlencode({
+            "response_type": "code",
+            "client_id": cli["client_id"],
+            "redirect_uri": "https://gemini.google.com/cb",
+            "scope": "mcp:read",
+            "code_challenge": _s256("verifier_origin_test_0123456789"),
+            "code_challenge_method": "S256",
+        })
+        st, _, _ = self._req("GET", f"/oauth/authorize?{qs}", headers={"Origin": "https://evil.example"})
+        self.assertEqual(st, 403)
+        st, _, _ = self._req("GET", f"/oauth/authorize?{qs}", headers={"Origin": "https://test.example.ts.net"})
+        self.assertEqual(st, 200)
+
+        # /mcp injects X-Bridge-Token and strips client Origin & spoofed X-Bridge-Token
+        self.upstream_seen.clear()
+        hdrs = {
+            "Authorization": f"Bearer {self.master_bearer}",
+            "Origin": "https://gemini.google.com",
+            "X-Bridge-Token": "spoofed",
+        }
+        st, _, _ = self._req("POST", "/mcp", body=b'{"jsonrpc":"2.0","id":1,"method":"ping"}', headers=hdrs)
+        self.assertEqual(st, 200)
+        self.assertEqual(len(self.upstream_seen), 1)
+        self.assertEqual(self.upstream_seen[0]["bridge_token"], self.bridge_token)
+        self.assertIsNone(self.upstream_seen[0]["origin"])
+
+    def test_h1_scope_display_and_mcp_enforcement(self):
+        """H1: Approval page shows scope; mcp:read allows probes only, tools/call requires mcp:write."""
+        cli = self._dcr()
+        verifier = "verifier_scope_enforcement_0123456789"
+        chal = _s256(verifier)
+
+        qs = urllib.parse.urlencode({
+            "response_type": "code",
+            "client_id": cli["client_id"],
+            "redirect_uri": "https://gemini.google.com/cb",
+            "scope": "mcp:read",
+            "code_challenge": chal,
+            "code_challenge_method": "S256",
+        })
+        st, _, page = self._req("GET", f"/oauth/authorize?{qs}")
+        self.assertEqual(st, 200)
+        self.assertIn(b"Requested scopes: <code>mcp:read</code>", page)
+
+        code = self._approve(cli["client_id"], "https://gemini.google.com/cb", chal, scope="mcp:read")
+        tok_form = urllib.parse.urlencode({
+            "grant_type": "authorization_code",
+            "code": code,
+            "redirect_uri": "https://gemini.google.com/cb",
+            "client_id": cli["client_id"],
+            "client_secret": cli["client_secret"],
+            "code_verifier": verifier,
+        }).encode("utf-8")
+        st, _, data = self._req("POST", "/oauth/token", body=tok_form,
+                                headers={"Content-Type": "application/x-www-form-urlencoded"})
+        self.assertEqual(st, 200)
+        read_token = json.loads(data)["access_token"]
+
+        read_hdrs = {"Authorization": f"Bearer {read_token}", "Content-Type": "application/json"}
+        for method in ("initialize", "notifications/initialized", "ping", "tools/list", "resources/list", "prompts/list"):
+            payload = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method}).encode("utf-8")
+            st, _, _ = self._req("POST", "/mcp", body=payload, headers=read_hdrs)
+            self.assertEqual(st, 200, f"mcp:read should allow {method}")
+
+        call_payload = json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "x"}}).encode("utf-8")
+        st, resp_hdrs, body = self._req("POST", "/mcp", body=call_payload, headers=read_hdrs)
+        self.assertEqual(st, 403)
+        self.assertEqual(json.loads(body)["error"], "insufficient_scope")
+        self.assertIn('error="insufficient_scope"', resp_hdrs.get("www-authenticate", ""))
+
+        # Master bearer (has mcp:write) succeeds on tools/call
+        st2, _, _ = self._req("POST", "/mcp", body=call_payload,
+                              headers={"Authorization": f"Bearer {self.master_bearer}", "Content-Type": "application/json"})
+        self.assertEqual(st2, 200)
+
+    def test_m3_m4_per_source_auth_fail_and_dcr_rate_limiting(self):
+        """M3/M4: Per-source owner_code failures do not lock out another source IP; DCR enforces per-IP + global caps."""
+        cli = self._dcr()
+        bad_form = urllib.parse.urlencode({
+            "client_id": cli["client_id"],
+            "redirect_uri": "https://gemini.google.com/cb",
+            "state": "s1",
+            "scope": "mcp:read",
+            "code_challenge": _s256("verifier_rl_test_0123456789abcdef"),
+            "code_challenge_method": "S256",
+            "owner_code": "wrong_code",
+        }).encode("utf-8")
+        for _ in range(self.server_mod.AUTH_FAIL_MAX):
+            st, _, _ = self._req("POST", "/oauth/authorize", body=bad_form, headers={
+                "Content-Type": "application/x-www-form-urlencoded",
+                "X-Forwarded-For": "203.0.113.10",
+            })
+            self.assertEqual(st, 403)
+
+        # Attacker IP is now rate-limited (429)
+        st, _, _ = self._req("POST", "/oauth/authorize", body=bad_form, headers={
+            "Content-Type": "application/x-www-form-urlencoded",
+            "X-Forwarded-For": "203.0.113.10",
+        })
+        self.assertEqual(st, 429)
+
+        # Legitimate owner from a different IP still succeeds with valid owner_code
+        good_form = urllib.parse.urlencode({
+            "client_id": cli["client_id"],
+            "redirect_uri": "https://gemini.google.com/cb",
+            "state": "s1",
+            "scope": "mcp:read",
+            "code_challenge": _s256("verifier_rl_test_0123456789abcdef"),
+            "code_challenge_method": "S256",
+            "owner_code": self.owner_code,
+        }).encode("utf-8")
+        st_ok, _, _ = self._req("POST", "/oauth/authorize", body=good_form, headers={
+            "Content-Type": "application/x-www-form-urlencoded",
+            "X-Forwarded-For": "198.51.100.20",
+        })
+        self.assertEqual(st_ok, 302)
+
+        # DCR per-source bucket + global cap
+        old_per = self.server_mod.DCR_MAX_PER_WINDOW
+        old_glob = self.server_mod.DCR_GLOBAL_MAX_PER_WINDOW
+        try:
+            self.server_mod.DCR_MAX_PER_WINDOW = 2
+            self.server_mod.DCR_GLOBAL_MAX_PER_WINDOW = 3
+            with self.server_mod._rate_lock:
+                self.server_mod._dcr_times_by_ip.clear()
+                self.server_mod._dcr_times_global.clear()
+            self.assertTrue(self.server_mod._check_dcr_rate("10.0.0.1")[0])
+            self.assertTrue(self.server_mod._check_dcr_rate("10.0.0.1")[0])
+            self.assertFalse(self.server_mod._check_dcr_rate("10.0.0.1")[0])
+            self.assertTrue(self.server_mod._check_dcr_rate("10.0.0.2")[0])
+            # Global cap (3) now reached even for a brand-new IP
+            self.assertFalse(self.server_mod._check_dcr_rate("10.0.0.3")[0])
+        finally:
+            self.server_mod.DCR_MAX_PER_WINDOW = old_per
+            self.server_mod.DCR_GLOBAL_MAX_PER_WINDOW = old_glob
+
+    def test_m8_l1_l5_l9_l10_hardening(self):
+        """M8, L1, L5, L9, L10: Loopback bind guard, MCP_UPSTREAM_PATH, numeric floors, log rotation, refresh cap."""
+        # M8: remote bind refused unless allowed
+        with self.assertRaises(SystemExit):
+            self.server_mod._validate_bind_host("0.0.0.0", allow_remote=False)
+        self.server_mod._validate_bind_host("0.0.0.0", allow_remote=True)
+
+        # L1: custom UPSTREAM_PATH forwarded to upstream
+        old_up = self.server_mod.UPSTREAM_PATH
+        try:
+            self.server_mod.UPSTREAM_PATH = "/custom-mcp"
+            self.upstream_seen.clear()
+            st, _, _ = self._req("POST", "/mcp", body=b'{"jsonrpc":"2.0","id":1,"method":"ping"}',
+                                 headers={"Authorization": f"Bearer {self.master_bearer}"})
+            self.assertEqual(st, 200)
+            self.assertEqual(self.upstream_seen[0]["path"], "/custom-mcp")
+        finally:
+            self.server_mod.UPSTREAM_PATH = old_up
+
+        # L5: numeric env flooring
+        os.environ["_SRV_TEST_ZERO"] = "0"
+        try:
+            self.assertEqual(self.server_mod._env_int("_SRV_TEST_ZERO", 10, minimum=1), 1)
+        finally:
+            os.environ.pop("_SRV_TEST_ZERO", None)
+
+        # L9: rotating log stream
+        log_path = os.path.join(self.conf_dir, "proxy_rot.log")
+        rot = self.server_mod._RotatingLogStream(log_path, max_bytes=1024)
+        try:
+            rot.write("X" * 700 + "\n")
+            rot.write("Y" * 700 + "\n")
+        finally:
+            rot.close()
+        self.assertTrue(os.path.isfile(log_path + ".1"))
+
+        # L10: per-client refresh token cap evicts oldest
+        cli = self._dcr()
+        data = self.server_mod._empty_store()
+        handler = object.__new__(self.server_mod.Handler)
+        issued = []
+        for _ in range(self.server_mod.MAX_REFRESH_PER_CLIENT + 2):
+            issued.append(handler._issue_refresh(data, cli["client_id"], "mcp:read mcp:write"))
+        self.assertEqual(len(data["refresh"]), self.server_mod.MAX_REFRESH_PER_CLIENT)
+        self.assertNotIn(issued[0], data["refresh"])
+        self.assertIn(issued[-1], data["refresh"])
+
+    def test_m6_l7_docs_constants_match_code(self):
+        """M6 & L7: Lock docs/SECURITY.md and docs/ARCHITECTURE.md env names/defaults to code constants."""
+        import bridge as bridge_mod
+        with open(os.path.join(ROOT, "docs", "SECURITY.md"), "r", encoding="utf-8") as f:
+            sec_doc = f.read()
+        with open(os.path.join(ROOT, "docs", "ARCHITECTURE.md"), "r", encoding="utf-8") as f:
+            arch_doc = f.read()
+
+        # Verify server.py defaults match docs/SECURITY.md
+        self.assertIn("MCP_DCR_MAX_PER_WINDOW=30", sec_doc)
+        self.assertIn("MCP_DCR_MAX_REDIRECT_URIS=10", sec_doc)
+        self.assertIn("MCP_DCR_MAX_CLIENTS=200", sec_doc)
+        self.assertIn("MCP_AUTH_FAIL_DELAY=0", sec_doc)
+        self.assertIn("MCP_BRIDGE_CLIENT_TIMEOUT=30", sec_doc)
+        self.assertIn("MCP_MAX_REFRESH_PER_CLIENT=5", sec_doc)
+        self.assertIn("MCP_DC_VERSION=0.3.6", sec_doc)
+        self.assertNotIn("MCP_DCR_RATE_LIMIT", sec_doc)
+
+        # Verify docs/ARCHITECTURE.md uses MCP_BRIDGE_CLIENT_TIMEOUT (30s) rather than stale 60s
+        self.assertIn("MCP_BRIDGE_CLIENT_TIMEOUT", arch_doc)
+        self.assertNotIn("default `60s`", arch_doc)
+
+        # Verify code defaults match the documented defaults (independent of test env overrides)
+        self.assertEqual(self.server_mod.DCR_MAX_PER_WINDOW, 30)
+        self.assertEqual(self.server_mod.DCR_MAX_REDIRECT_URIS, 10)
+        self.assertEqual(self.server_mod.AUTH_FAIL_DELAY, 0.0)
+        self.assertEqual(self.server_mod.MAX_REFRESH_PER_CLIENT, 5)
+        self.assertEqual(bridge_mod.CLIENT_SOCKET_TIMEOUT, 30.0)
+        self.assertEqual(bridge_mod.DC_VERSION, "0.3.6")
+
+    def test_review_fixes_scope_legacy_refresh_body_limit_and_atomic_secret(self):
+        """High-1/High-2/Medium-1/Medium-3/Medium-5/Low-2 regression suite."""
+        # High-2 + PUT/PATCH 405: mcp:read allows GET, blocks DELETE (403); PUT/PATCH -> 405
+        read_tok = "mcp_at_read_only_non_post"
+        with self.server_mod._lock:
+            data = self.server_mod._load_store()
+            data["access"][read_tok] = {
+                "client_id": "cli_ro",
+                "scope": "mcp:read",
+                "exp": time.time() + 3600,
+            }
+            self.server_mod._save_store(data)
+        st_get, _, _ = self._req("GET", "/mcp", headers={"Authorization": f"Bearer {read_tok}"})
+        self.assertEqual(st_get, 200)
+        st_del_ro, _, _ = self._req("DELETE", "/mcp", headers={"Authorization": f"Bearer {read_tok}"})
+        self.assertEqual(st_del_ro, 403)
+        st_del_rw, _, _ = self._req("DELETE", "/mcp", headers={"Authorization": f"Bearer {self.master_bearer}"})
+        self.assertEqual(st_del_rw, 200)
+        for bad_method in ("PUT", "PATCH"):
+            st_m, _, _ = self._req(bad_method, "/mcp", headers={"Authorization": f"Bearer {self.master_bearer}"})
+            self.assertEqual(st_m, 405)
+
+        # Medium-3: legacy refresh tokens (no created, future exp) evicted before new tokens
+        cli = self._dcr()
+        data = self.server_mod._empty_store()
+        far_future = time.time() + 100 * 365 * 86400
+        legacy_keys = [f"mcp_rt_legacy_{i}" for i in range(self.server_mod.MAX_REFRESH_PER_CLIENT)]
+        for k in legacy_keys:
+            data["refresh"][k] = {"client_id": cli["client_id"], "scope": "mcp:read mcp:write", "exp": far_future}
+        handler = object.__new__(self.server_mod.Handler)
+        new_keys = [handler._issue_refresh(data, cli["client_id"], "mcp:read mcp:write") for _ in range(3)]
+        self.assertEqual(len(data["refresh"]), self.server_mod.MAX_REFRESH_PER_CLIENT)
+        for nk in new_keys:
+            self.assertIn(nk, data["refresh"])
+        surviving_legacy = [k for k in legacy_keys if k in data["refresh"]]
+        self.assertEqual(len(surviving_legacy), self.server_mod.MAX_REFRESH_PER_CLIENT - 3)
+
+        # Medium-5: MCP_MAX_BODY_BYTES enforced in server.py
+        old_max = self.server_mod.MAX_BODY_BYTES
+        try:
+            self.server_mod.MAX_BODY_BYTES = 1024
+            st_big, _, _ = self._req(
+                "POST", "/mcp",
+                body=b"x" * 2048,
+                headers={"Authorization": f"Bearer {self.master_bearer}", "Content-Type": "application/json"},
+            )
+            self.assertEqual(st_big, 413)
+        finally:
+            self.server_mod.MAX_BODY_BYTES = old_max
+
+        # High-1 + missing parent dir: atomic _ensure_secret_file converges across threads
+        nested_secret = os.path.join(self.conf_dir, "nested_sec", "bridge_token")
+        barrier = threading.Barrier(4)
+        seen = []
+        lock = threading.Lock()
+
+        def _create():
+            barrier.wait()
+            val, _ = self.server_mod._ensure_secret_file(nested_secret)
+            with lock:
+                seen.append(val)
+
+        ts = [threading.Thread(target=_create) for _ in range(4)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join(timeout=5)
+        self.assertEqual(len(set(seen)), 1)
+
+        # Low-2: _env_float rejects nan/inf
+        for bad in ("nan", "inf", "-inf"):
+            os.environ["_SRV_TEST_BAD_FLT"] = bad
+            try:
+                with self.assertRaises(ValueError):
+                    self.server_mod._env_float("_SRV_TEST_BAD_FLT", 1.0, minimum=0.0)
+            finally:
+                os.environ.pop("_SRV_TEST_BAD_FLT", None)
+
+        # Medium-1: locked log backup preserves actual _size
+        lock_log = os.path.join(self.conf_dir, "proxy_locked.log")
+        rot = self.server_mod._RotatingLogStream(lock_log, max_bytes=1024)
+        try:
+            rot.write("X" * 700 + "\n")
+            orig_replace = self.server_mod.os.replace
+            try:
+                def _fail_replace(*_a, **_kw):
+                    raise PermissionError("locked")
+                self.server_mod.os.replace = _fail_replace
+                rot.write("Y" * 700 + "\n")
+            finally:
+                self.server_mod.os.replace = orig_replace
+            self.assertGreaterEqual(rot._size, 1400)
+        finally:
+            rot.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

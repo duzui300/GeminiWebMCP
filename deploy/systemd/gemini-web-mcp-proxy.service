@@ -1,0 +1,21 @@
+[Unit]
+Description=GeminiWebMCP OAuth 2.0 auth proxy
+After=network.target gemini-web-mcp-bridge.service
+Wants=gemini-web-mcp-bridge.service
+
+[Service]
+Type=simple
+# Copy src/server.py to ~/services/mcp-auth-proxy/server.py (or adjust the path).
+ExecStart=/usr/bin/python3 %h/services/mcp-auth-proxy/server.py
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONUTF8=1
+Environment=MCP_PROXY_PORT=8020
+Environment=MCP_UPSTREAM_PORT=8010
+Environment=MCP_PROXY_CONF=%h/.config/mcp-auth-proxy
+# Your public hostname (no scheme). The MCP URL becomes https://<host>/mcp
+Environment=MCP_PUBLIC_HOST=mcp.example.com
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
