@@ -8,6 +8,7 @@ import importlib
 import io
 import json
 import os
+import socket
 import sys
 import tempfile
 import threading
@@ -141,6 +142,24 @@ class ServerUnitTests(unittest.TestCase):
         out_hdrs = {k.lower(): v for k, v in resp.getheaders()}
         conn.close()
         return resp.status, out_hdrs, data
+
+    def _raw_http(self, request_bytes):
+        s = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+        try:
+            s.sendall(request_bytes)
+            chunks = []
+            while True:
+                part = s.recv(65536)
+                if not part:
+                    break
+                chunks.append(part)
+            return b"".join(chunks)
+        finally:
+            s.close()
+
+    @staticmethod
+    def _status_line(response_bytes):
+        return response_bytes.split(b"\r\n", 1)[0]
 
     def _dcr(self, redirect_uri="https://gemini.google.com/cb", auth_method="client_secret_post"):
         payload = json.dumps({
@@ -402,7 +421,9 @@ class ServerUnitTests(unittest.TestCase):
         read_token = json.loads(data)["access_token"]
 
         read_hdrs = {"Authorization": f"Bearer {read_token}", "Content-Type": "application/json"}
-        for method in ("initialize", "notifications/initialized", "ping", "tools/list", "resources/list", "prompts/list"):
+        for method in ("initialize", "notifications/initialized", "ping", "tools/list",
+                       "resources/list", "resources/read", "resources/templates/list",
+                       "prompts/list", "prompts/get", "completion/complete"):
             payload = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method}).encode("utf-8")
             st, _, _ = self._req("POST", "/mcp", body=payload, headers=read_hdrs)
             self.assertEqual(st, 200, f"mcp:read should allow {method}")
@@ -650,6 +671,89 @@ class ServerUnitTests(unittest.TestCase):
             self.assertGreaterEqual(rot._size, 1400)
         finally:
             rot.close()
+
+    def test_machine_endpoints_reject_cross_origin(self):
+        for path in ("/oauth/register", "/oauth/token"):
+            for origin in ("https://evil.example", "http://127.0.0.1:5173", "null"):
+                st, _, _ = self._req(
+                    "POST", path,
+                    headers={"Content-Type": "application/json", "Origin": origin},
+                )
+                self.assertEqual(st, 403, f"{path} accepted Origin {origin}")
+
+        dcr_body = json.dumps({"redirect_uris": ["https://gemini.google.com/cb"]}).encode()
+        st, _, _ = self._req(
+            "POST", "/oauth/register", body=dcr_body,
+            headers={"Content-Type": "application/json",
+                     "Origin": "https://test.example.ts.net"},
+        )
+        self.assertEqual(st, 201)
+        st, _, _ = self._req(
+            "POST", "/oauth/token", body=b"grant_type=authorization_code",
+            headers={"Content-Type": "application/x-www-form-urlencoded",
+                     "Origin": "https://test.example.ts.net"},
+        )
+        self.assertNotEqual(st, 403)
+
+    def test_machine_endpoint_options_have_no_cors(self):
+        for path in ("/oauth/register", "/oauth/token"):
+            st, hdrs, _ = self._req("OPTIONS", path)
+            self.assertEqual(st, 204)
+            self.assertNotIn("access-control-allow-origin", hdrs, path)
+        st, hdrs, _ = self._req("OPTIONS", "/mcp")
+        self.assertEqual(st, 204)
+        self.assertEqual(hdrs.get("access-control-allow-origin"), "*")
+
+    def test_dcr_requires_json_content_type(self):
+        st, hdrs, _ = self._req("POST", "/oauth/register", body=b"{}",
+                                headers={"Content-Type": "text/plain"})
+        self.assertEqual(st, 415)
+        self.assertEqual(hdrs.get("x-content-type-options"), "nosniff")
+
+    def test_malformed_http_inputs_return_4xx(self):
+        host = f"127.0.0.1:{self.port}"
+        long_cl = (
+            f"POST /oauth/register HTTP/1.1\r\nHost: {host}\r\n"
+            "Content-Type: application/json\r\nContent-Length: "
+            + "9" * 5000
+            + "\r\nConnection: close\r\n\r\n"
+        ).encode()
+        resp = self._raw_http(long_cl)
+        self.assertIn(b" 400", self._status_line(resp))
+
+        deep = b"[" * 5000 + b"]" * 5000
+        deep_req = (
+            f"POST /oauth/register HTTP/1.1\r\nHost: {host}\r\n"
+            "Content-Type: application/json\r\n"
+            f"Content-Length: {len(deep)}\r\nConnection: close\r\n\r\n"
+        ).encode() + deep
+        resp = self._raw_http(deep_req)
+        self.assertIn(b" 400", self._status_line(resp))
+
+        bad_path = (
+            f"GET http://[::1 HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+        ).encode()
+        resp = self._raw_http(bad_path)
+        self.assertIn(b" 400", self._status_line(resp))
+
+    def test_chunked_dcr_body_is_dechunked(self):
+        payload = json.dumps({
+            "redirect_uris": ["https://gemini.google.com/cb"],
+            "token_endpoint_auth_method": "none",
+        }).encode()
+        chunked = f"{len(payload):x}\r\n".encode() + payload + b"\r\n0\r\n\r\n"
+        req = (
+            f"POST /oauth/register HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n"
+            "Content-Type: application/json\r\nTransfer-Encoding: chunked\r\n"
+            "Connection: close\r\n\r\n"
+        ).encode() + chunked
+        resp = self._raw_http(req)
+        self.assertIn(b" 201", self._status_line(resp))
+
+    def test_upstream_timeout_default_exceeds_bridge_rpc(self):
+        import bridge as bridge_mod
+        self.assertEqual(self.server_mod.UPSTREAM_TIMEOUT, 135.0)
+        self.assertGreater(self.server_mod.UPSTREAM_TIMEOUT, bridge_mod.RPC_TIMEOUT)
 
 
 if __name__ == "__main__":

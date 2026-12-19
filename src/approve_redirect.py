@@ -73,7 +73,10 @@ def main(argv=None):
         def do_GET(self):
             nonlocal served
             matched = False
-            if hmac.compare_digest(self.path, "/" + token):
+            if hmac.compare_digest(
+                self.path.encode("utf-8", "surrogatepass"),
+                ("/" + token).encode("utf-8"),
+            ):
                 with served_lock:
                     if not served:
                         served = True

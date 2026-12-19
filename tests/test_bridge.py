@@ -2,9 +2,11 @@
 """Unit and concurrency tests for src/bridge.py."""
 
 import http.client
+import io
 import json
 import os
 import queue
+import socket
 import sys
 import tempfile
 import threading
@@ -56,6 +58,17 @@ for raw in sys.stdin:
         sys.stdout.flush()
     elif method == "crash":
         sys.exit(1)
+    elif method == "emit":
+        note = {
+            "jsonrpc": "2.0",
+            "method": "notifications/message",
+            "params": {"level": "info", "data": "hello"},
+        }
+        sys.stdout.write(json.dumps(note) + "\n")
+        sys.stdout.flush()
+        resp = {"jsonrpc": "2.0", "id": mid, "result": {"ok": True}}
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
     elif mid is not None:
         resp = {"jsonrpc": "2.0", "id": mid, "result": {"echo": method}}
         sys.stdout.write(json.dumps(resp) + "\n")
@@ -100,6 +113,20 @@ class BridgeUnitTests(unittest.TestCase):
         out_hdrs = {k.lower(): v for k, v in resp.getheaders()}
         conn.close()
         return resp.status, out_hdrs, data
+
+    def _raw(self, port, request_bytes):
+        s = socket.create_connection(("127.0.0.1", port), timeout=5)
+        try:
+            s.sendall(request_bytes)
+            chunks = []
+            while True:
+                part = s.recv(65536)
+                if not part:
+                    break
+                chunks.append(part)
+            return b"".join(chunks)
+        finally:
+            s.close()
 
     def test_sse_stream_close_never_lost_under_broadcast_flood(self):
         """H4 & L8: _SSEStream.close() cannot be overwritten by concurrent broadcasts."""
@@ -434,6 +461,108 @@ class BridgeUnitTests(unittest.TestCase):
              mock.patch.object(bridge, "BRIDGE_ALLOWED_HOSTS", {"bridge.internal"}):
             self.assertTrue(bridge._is_loopback_host_header("bridge.internal:8010", expected_port=8010))
             self.assertFalse(bridge._is_loopback_host_header("other.internal:8010", expected_port=8010))
+
+    def test_active_stream_blocks_idle_reap(self):
+        sessions = bridge.SessionManager()
+        worker = bridge.MCPChildWorker(0, sessions, cmd_resolver=_mock_cmd)
+        self.addCleanup(worker.stop)
+        worker.ensure_ready()
+        worker._last_rpc_at = time.monotonic() - 10.0
+        worker.begin_stream()
+        try:
+            self.assertFalse(worker.reap_if_idle(idle_ttl=1.0))
+            self.assertTrue(worker.is_alive())
+        finally:
+            worker.end_stream()
+        self.assertTrue(worker.reap_if_idle(idle_ttl=1.0))
+
+    def test_protocol_version_mismatch_logs_warning(self):
+        worker = bridge.MCPChildWorker(0, bridge.SessionManager(), cmd_resolver=_mock_cmd)
+        self.addCleanup(worker.stop)
+        worker.ensure_ready({"protocolVersion": "2025-03-26"})
+        buf = io.StringIO()
+        with mock.patch("sys.stdout", buf):
+            worker.ensure_ready({"protocolVersion": "2024-11-05"})
+        self.assertIn("protocolVersion mismatch", buf.getvalue())
+
+    def test_get_sse_receives_notification(self):
+        srv, _, _ = self._start_bridge(pool_size=2, idle_ttl=60.0)
+        port = srv.server_address[1]
+        st, hdrs, _ = self._req(port, "POST", "/mcp", {
+            "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {},
+        })
+        self.assertEqual(st, 200)
+        sid = hdrs["mcp-session-id"]
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            conn.request("GET", "/mcp", headers={
+                "X-Bridge-Token": self.BRIDGE_TOKEN,
+                "Mcp-Session-Id": sid,
+                "Accept": "text/event-stream",
+            })
+            resp = conn.getresponse()
+            self.assertEqual(resp.status, 200)
+            self.assertIn("text/event-stream", resp.getheader("Content-Type", ""))
+            self.assertEqual(resp.fp.readline(), b": connected\n")
+            self.assertEqual(resp.fp.readline(), b"\n")
+            st, _, _ = self._req(port, "POST", "/mcp", {
+                "jsonrpc": "2.0", "id": 2, "method": "emit", "params": {},
+            }, headers={"Mcp-Session-Id": sid})
+            self.assertEqual(st, 200)
+            data = b""
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and b"notifications/message" not in data:
+                try:
+                    line = resp.fp.readline()
+                except (TimeoutError, socket.timeout):
+                    break
+                if not line:
+                    break
+                data += line
+            self.assertIn(b"notifications/message", data)
+        finally:
+            conn.close()
+
+    def test_chunked_post_body_is_dechunked(self):
+        srv, _, _ = self._start_bridge(pool_size=1)
+        port = srv.server_address[1]
+        payload = json.dumps({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {},
+        }).encode()
+        chunked = f"{len(payload):x}\r\n".encode() + payload + b"\r\n0\r\n\r\n"
+        req = (
+            f"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+            f"X-Bridge-Token: {self.BRIDGE_TOKEN}\r\n"
+            "Content-Type: application/json\r\nTransfer-Encoding: chunked\r\n"
+            "Connection: close\r\n\r\n"
+        ).encode() + chunked
+        data = self._raw(port, req)
+        head, _, body = data.partition(b"\r\n\r\n")
+        self.assertIn(b" 200", head.split(b"\r\n", 1)[0])
+        self.assertIn(b"mcp-session-id", head.lower())
+        parsed = json.loads(body.decode("utf-8"))
+        self.assertEqual(parsed["id"], 1)
+        self.assertIn("result", parsed)
+
+    def test_malformed_http_inputs_return_4xx(self):
+        srv, _, _ = self._start_bridge(pool_size=1)
+        port = srv.server_address[1]
+        host = f"127.0.0.1:{port}"
+        long_cl = (
+            f"POST /mcp HTTP/1.1\r\nHost: {host}\r\n"
+            f"X-Bridge-Token: {self.BRIDGE_TOKEN}\r\n"
+            "Content-Type: application/json\r\nContent-Length: "
+            + "9" * 5000
+            + "\r\nConnection: close\r\n\r\n"
+        ).encode()
+        data = self._raw(port, long_cl)
+        self.assertIn(b" 400", data.split(b"\r\n", 1)[0])
+
+        bad_path = (
+            f"GET http://[::1 HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+        ).encode()
+        data = self._raw(port, bad_path)
+        self.assertIn(b" 400", data.split(b"\r\n", 1)[0])
 
 
 if __name__ == "__main__":

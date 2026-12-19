@@ -702,6 +702,7 @@ class MCPChildWorker:
         self._reaps = 0
         self._in_flight = 0
         self._pending_inits = 0
+        self._active_streams = 0
         self._last_rpc_at = 0.0
         self._stopping = False
 
@@ -727,6 +728,14 @@ class MCPChildWorker:
         with self._pending_lock:
             self._pending_inits = max(0, self._pending_inits - 1)
             self._last_rpc_at = time.monotonic()
+
+    def begin_stream(self):
+        with self._pending_lock:
+            self._active_streams += 1
+
+    def end_stream(self):
+        with self._pending_lock:
+            self._active_streams = max(0, self._active_streams - 1)
 
     def stats(self):
         with self._pending_lock:
@@ -854,7 +863,7 @@ class MCPChildWorker:
                     if method == "ping":
                         try:
                             self._write_line(proc, {"jsonrpc": "2.0", "id": msg["id"], "result": {}})
-                        except OSError:
+                        except (OSError, ValueError):
                             pass
                     else:
                         try:
@@ -863,7 +872,7 @@ class MCPChildWorker:
                                 "id": msg["id"],
                                 "error": {"code": -32601, "message": f"method not supported by bridge: {method}"},
                             })
-                        except OSError:
+                        except (OSError, ValueError):
                             pass
                 else:
                     # Notification from child (e.g. notifications/message)
@@ -952,6 +961,15 @@ class MCPChildWorker:
                     self._in_flight = max(0, self._in_flight - 1)
                 self._last_rpc_at = time.monotonic()
 
+    def _warn_protocol_mismatch(self, client_params, init_result):
+        if not isinstance(client_params, dict) or not isinstance(init_result, dict):
+            return
+        requested = client_params.get("protocolVersion")
+        cached = init_result.get("protocolVersion")
+        if isinstance(requested, str) and isinstance(cached, str) and requested != cached:
+            _log(f"worker[{self.slot_id}] protocolVersion mismatch: "
+                 f"requested={requested!r} cached={cached!r}")
+
     def ensure_ready(self, client_params=None):
         if client_params is not None and not isinstance(client_params, dict):
             raise ValueError("initialize params must be an object")
@@ -961,6 +979,7 @@ class MCPChildWorker:
             proc = self._proc
             init_result = self._init_result
         if proc is not None and proc.poll() is None and init_result is not None:
+            self._warn_protocol_mismatch(client_params, init_result)
             return proc, init_result
         with self._lifecycle_lock:
             with self._pending_lock:
@@ -969,6 +988,7 @@ class MCPChildWorker:
                 proc = self._proc
                 init_result = self._init_result
             if proc is not None and proc.poll() is None and init_result is not None:
+                self._warn_protocol_mismatch(client_params, init_result)
                 return proc, init_result
             if proc is not None:
                 _kill_proc_tree(proc)
@@ -1038,6 +1058,7 @@ class MCPChildWorker:
                         self._proc = None
                         self._init_result = None
                 raise
+            self._warn_protocol_mismatch(client_params, init_res)
             info = init_res.get("serverInfo") or {}
             _log(f"worker[{self.slot_id}] ready (pid={proc.pid}, server={info.get('name')} {info.get('version')})")
             return proc, init_res
@@ -1073,6 +1094,8 @@ class MCPChildWorker:
                 if self._stopping or self._proc is None:
                     return False
                 if self._in_flight > 0 or self._pending_inits > 0:
+                    return False
+                if self._active_streams > 0:
                     return False
                 now = time.monotonic()
                 idle_sec = now - self._last_rpc_at
@@ -1264,8 +1287,11 @@ class BridgeHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
         for k, v in (extra_headers or {}).items():
             self.send_header(k, v)
+        if status >= 400:
+            self.close_connection = True
         self.end_headers()
         self.wfile.write(body)
 
@@ -1352,7 +1378,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
             return None, 400
         if cl_vals:
             raw_cl = cl_vals[0].strip()
-            if not (raw_cl.isascii() and raw_cl.isdigit()):
+            if not (raw_cl.isascii() and raw_cl.isdigit()) or len(raw_cl) > 16:
                 return None, 400
             length = int(raw_cl)
             if length > MAX_BODY_BYTES:
@@ -1373,7 +1399,10 @@ class BridgeHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_GET(self):
-        path = urllib.parse.urlparse(self.path).path
+        try:
+            path = urllib.parse.urlparse(self.path).path
+        except ValueError:
+            return self._send_json(400, {"error": "invalid_request"})
         if path == "/healthz":
             if not self._check_request_security(require_token=False):
                 return
@@ -1388,13 +1417,21 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 "jsonrpc": "2.0", "id": None,
                 "error": {"code": -32000, "message": "Missing Mcp-Session-Id header"},
             })
-        q = _SSEStream(maxsize=64)
-        if not self.server.sessions.add_sse_queue(sid, q):
+        worker_id = self.server.sessions.touch_worker(sid)
+        if worker_id is None:
             return self._send_json(404, {
                 "jsonrpc": "2.0", "id": None,
                 "error": {"code": -32001, "message": "Session not found"},
             })
+        worker = self.server.pool.worker(worker_id)
+        q = _SSEStream(maxsize=64)
+        worker.begin_stream()
         try:
+            if not self.server.sessions.add_sse_queue(sid, q):
+                return self._send_json(404, {
+                    "jsonrpc": "2.0", "id": None,
+                    "error": {"code": -32001, "message": "Session not found"},
+                })
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Cache-Control", "no-cache")
@@ -1419,13 +1456,17 @@ class BridgeHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
             pass
         finally:
+            worker.end_stream()
             q.close()
             self.server.sessions.remove_sse_queue(sid, q)
 
     def do_DELETE(self):
         if not self._check_request_security(require_token=True):
             return
-        path = urllib.parse.urlparse(self.path).path
+        try:
+            path = urllib.parse.urlparse(self.path).path
+        except ValueError:
+            return self._send_json(400, {"error": "invalid_request"})
         if path != MCP_PATH:
             return self._send_json(404, {"error": "not_found"})
         sid = (self.headers.get("Mcp-Session-Id") or "").strip()
@@ -1444,7 +1485,10 @@ class BridgeHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self._check_request_security(require_token=True):
             return
-        path = urllib.parse.urlparse(self.path).path
+        try:
+            path = urllib.parse.urlparse(self.path).path
+        except ValueError:
+            return self._send_json(400, {"error": "invalid_request"})
         if path != MCP_PATH:
             return self._send_json(404, {"error": "not_found"})
         raw, err = self._read_body()
@@ -1455,7 +1499,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
             })
         try:
             payload = json.loads(raw.decode("utf-8"))
-        except (ValueError, UnicodeDecodeError):
+        except (ValueError, UnicodeDecodeError, RecursionError):
             return self._send_json(400, {
                 "jsonrpc": "2.0", "id": None,
                 "error": {"code": -32700, "message": "Parse error"},

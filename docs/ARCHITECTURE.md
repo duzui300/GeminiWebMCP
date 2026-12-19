@@ -29,7 +29,8 @@ A naive HTTP-to-stdio bridge either spawns one OS child per HTTP session (leakin
 - **Slot 0** is pre-warmed asynchronously at startup and stays resident so the first MCP `initialize` is fast.
 - **Slots 1..N-1** start lazily on demand when active sessions or in-flight calls increase.
 - `initialize_session()` assigns each new virtual `Mcp-Session-Id` to the least-loaded worker, breaking ties by recent active session count, alive status, last RPC timestamp, and slot ID.
-- A background reaper checks slots `1..N-1` and terminates idle overflow workers after `MCP_CHILD_IDLE_TTL` seconds (default `300`) when both `_in_flight == 0` and `_pending_inits == 0`.
+- The first session on a worker fixes the child's negotiated `protocolVersion` and capabilities; later sessions receive the cached result. A later session requesting a different `protocolVersion` is logged as a warning but still uses the cached result.
+- A background reaper checks slots `1..N-1` and terminates idle overflow workers after `MCP_CHILD_IDLE_TTL` seconds (default `300`) when `_in_flight == 0`, `_pending_inits == 0`, and `_active_streams == 0`.
 
 ### Concurrency & Lifecycle Invariants
 - **Atomic idle reaping vs. requests**: `MCPChildWorker.reap_if_idle()` checks `_in_flight == 0`, `_pending_inits == 0`, and clears `_proc` and `_init_result` while holding `_pending_lock`. `ensure_ready()` reads `_proc` and `_init_result` under `_pending_lock`, eliminating TOCTOU races where a request grabs a worker right before the reaper kills it.
@@ -56,7 +57,7 @@ A naive HTTP-to-stdio bridge either spawns one OS child per HTTP session (leakin
 
 ### OAuth 2.0 & Proxy Behavior
 - **Discovery**: Serves RFC 9728 (`/.well-known/oauth-protected-resource` and `/mcp` suffix) and RFC 8414 / OIDC (`/.well-known/oauth-authorization-server`, `/.well-known/openid-configuration`).
-- **DCR (`/oauth/register`)**: Validates JSON, `redirect_uris`, and `token_endpoint_auth_method` before charging the rate limiter, enforces client caps (protecting clients referenced by active access tokens, refresh tokens, or pending codes from eviction), and persists `auth_method`.
+- **DCR (`/oauth/register`)**: Validates JSON, `redirect_uris`, and `token_endpoint_auth_method` before charging the rate limiter, enforces client caps (protecting clients referenced by active access tokens, refresh tokens, or pending codes from eviction), and persists `auth_method`. `/oauth/register` and `/oauth/token` reject browser Origins (only no `Origin` or the exact `https://PUBLIC_HOST` origin is accepted), and their bodies are capped at `MCP_FORM_MAX_BYTES` (default 64 KiB).
 - **Authorization (`/oauth/authorize`)**: Requires a previously registered `client_id`, exact `redirect_uri` match, valid scopes (`mcp:read`, `mcp:write`), RFC 8707 `resource` match, and PKCE S256 for public clients.
 - **Token (`/oauth/token`)**: Supports `authorization_code` and `refresh_token` only (`client_credentials` is disabled). Enforces registered `token_endpoint_auth_method`, validates RFC 8707 `resource` on both grants, and invalidates authorization codes immediately on any failed PKCE attempt.
 - **MCP Forwarding (`_proxy_mcp`)**: Enforces token scopes (`mcp:read` vs `mcp:write`), strips `Authorization`, `Cookie`, `Origin`, `X-Bridge-Token`, and request hop-by-hop headers, injects `X-Bridge-Token`, forwards to `MCP_UPSTREAM_PATH` (default `/mcp`), omits `Content-Length` on empty `GET` requests, preserves upstream `Content-Length` on non-chunked responses, and catches both `OSError` and `http.client.HTTPException` to return clean `502` responses.

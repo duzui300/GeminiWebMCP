@@ -17,6 +17,12 @@ GeminiWebMCP splits that gap into two localhost-only Python services:
 
 Expose only `127.0.0.1:8020` over HTTPS using **Tailscale Funnel** or **Cloudflare Tunnel**. Never expose port `8010`.
 
+## Limitations
+
+- The bridge supports client-initiated MCP methods. Server-initiated requests other than `ping` are answered with `-32601`, and client-to-server JSON-RPC responses are dropped. MCP servers that require sampling, roots, or elicitation are not supported.
+- Each worker initializes one stdio child. The first session assigned to a worker determines the negotiated `protocolVersion` and capabilities; later sessions receive the cached result, and the child sees the bridge's `clientInfo`. Multiple virtual sessions on one worker also share that child's notifications (see `docs/SECURITY.md`).
+- Idle overflow workers are reaped only when they have no in-flight requests, no pending initialization, and no active SSE streams.
+
 ## Repository Layout
 
 ```text
@@ -92,4 +98,4 @@ python tests/flow_test.py http://127.0.0.1:8020
 
 ## License & Attribution
 
-Released under the [MIT License](LICENSE). Based on [gemini-desktop-commander-mcp](https://github.com/kuraneko1/gemini-desktop-commander-mcp) by `kuraneko1`, and built to front [@wonderwhy-er/desktop-commander](https://github.com/wonderwhy-er/DesktopCommanderMCP) or any stdio MCP server (`MCP_CHILD_CMD`).
+Released under the [MIT License](LICENSE). Based on [gemini-desktop-commander-mcp](https://github.com/kuraneko1/gemini-desktop-commander-mcp) by `kuraneko1`, and built to front [@wonderwhy-er/desktop-commander](https://github.com/wonderwhy-er/DesktopCommanderMCP) or any stdio MCP server that uses client-initiated requests (`MCP_CHILD_CMD`; see Limitations).

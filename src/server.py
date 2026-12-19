@@ -109,7 +109,9 @@ BRIDGE_TOKEN_FILE = (
 )
 STORE_FILE = os.path.join(CONF_DIR, "store.json")
 
-PUBLIC_HOST = os.environ.get("MCP_PUBLIC_HOST", "mcp.example.com").strip() or "mcp.example.com"
+PUBLIC_HOST = (
+    os.environ.get("MCP_PUBLIC_HOST", "mcp.example.com").strip() or "mcp.example.com"
+).lower().rstrip(".")
 PUBLIC_BASE = f"https://{PUBLIC_HOST}"
 RESOURCE_URL = f"{PUBLIC_BASE}/mcp"
 SCOPES = ["mcp:read", "mcp:write"]
@@ -119,7 +121,11 @@ MCP_READ_ONLY_METHODS = frozenset({
     "ping",
     "tools/list",
     "resources/list",
+    "resources/read",
+    "resources/templates/list",
     "prompts/list",
+    "prompts/get",
+    "completion/complete",
 })
 
 ACCESS_TTL = _env_int("MCP_ACCESS_TTL", 30 * 86400, minimum=60)  # 30 days
@@ -155,10 +161,13 @@ DCR_MAX_REDIRECT_URI_LEN = _env_int("MCP_DCR_MAX_REDIRECT_URI_LEN", 2048, minimu
 MAX_ACCESS_PER_CLIENT = _env_int("MCP_MAX_ACCESS_PER_CLIENT", 5, minimum=1)
 MAX_REFRESH_PER_CLIENT = _env_int("MCP_MAX_REFRESH_PER_CLIENT", 5, minimum=1)
 MAX_BODY_BYTES = _env_int("MCP_MAX_BODY_BYTES", 4 * 1024 * 1024, minimum=1024)
+FORM_MAX_BYTES = _env_int("MCP_FORM_MAX_BYTES", 65536, minimum=1024)
 MAX_CONNECTIONS = _env_int("MCP_MAX_CONNECTIONS", 64, minimum=4)
 CLIENT_IP_HEADER = os.environ.get("MCP_CLIENT_IP_HEADER", "").strip()
 CLIENT_SOCKET_TIMEOUT = _env_float("MCP_CLIENT_TIMEOUT", 30.0, minimum=0.0)
-UPSTREAM_TIMEOUT = _env_float("MCP_UPSTREAM_TIMEOUT", 120.0, minimum=1.0)
+# Keep this above the bridge's MCP_RPC_TIMEOUT (default 120s) so the outer
+# proxy does not time out before the bridge can return its JSON-RPC timeout.
+UPSTREAM_TIMEOUT = _env_float("MCP_UPSTREAM_TIMEOUT", 135.0, minimum=1.0)
 UPSTREAM_SSE_TIMEOUT = _env_float("MCP_UPSTREAM_SSE_TIMEOUT", 600.0, minimum=1.0)
 
 _HEX_CHUNK_RE = re.compile(rb"^[0-9a-fA-F]{1,8}$")
@@ -242,6 +251,24 @@ def _valid_authorize_origin(handler):
     if u.scheme in ("http", "https") and _is_loopback_bind(host):
         return True
     return False
+
+
+def _valid_machine_origin(handler):
+    """Return True for no Origin or exactly https://PUBLIC_HOST.
+
+    /oauth/register and /oauth/token are machine-to-machine endpoints.
+    Reject browser Origins, including loopback, so a malicious page cannot
+    drive-by register clients or spend the global DCR budget.
+    """
+    origins = handler.headers.get_all("Origin") or []
+    if len(origins) > 1:
+        return False
+    origin = (origins[0] if origins else "").strip()
+    if not origin:
+        return True
+    if origin.lower() == "null":
+        return False
+    return origin.rstrip("/").lower() == PUBLIC_BASE.lower()
 
 
 def _client_ip(handler):
@@ -646,7 +673,17 @@ def _save_store(data):
     global _store_cache, _store_sig
     tmp = STORE_FILE + ".tmp"
     _write_secret_file(tmp, json.dumps(data))
-    os.replace(tmp, STORE_FILE)
+    last_exc = None
+    for attempt in range(3):
+        try:
+            os.replace(tmp, STORE_FILE)
+            break
+        except OSError as e:
+            last_exc = e
+            if attempt < 2:
+                time.sleep(0.05)
+    else:
+        raise last_exc
     _store_cache = copy.deepcopy(data)
     try:
         st = os.stat(STORE_FILE)
@@ -757,7 +794,7 @@ def _mcp_scope_error(method, body_bytes, scopes):
         return None
     try:
         payload = json.loads(body_bytes.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError):
+    except (ValueError, UnicodeDecodeError, RecursionError):
         return None
     messages = payload if isinstance(payload, list) else ([payload] if isinstance(payload, dict) else [])
     for msg in messages:
@@ -771,6 +808,11 @@ def _mcp_scope_error(method, body_bytes, scopes):
     return None
 
 
+def _log(msg):
+    ts = time.strftime("%Y-%m-%d %H:%M:%S")
+    print(f"{ts} {msg}", flush=True)
+
+
 def _send_json(handler, status, obj, extra_headers=None):
     body = json.dumps(obj).encode("utf-8")
     handler.send_response(status)
@@ -778,8 +820,11 @@ def _send_json(handler, status, obj, extra_headers=None):
     handler.send_header("Content-Length", str(len(body)))
     handler.send_header("Cache-Control", "no-store")
     handler.send_header("Pragma", "no-cache")
+    handler.send_header("X-Content-Type-Options", "nosniff")
     for k, v in (extra_headers or {}).items():
         handler.send_header(k, v)
+    if status >= 400:
+        handler.close_connection = True
     handler.end_headers()
     handler.wfile.write(body)
 
@@ -813,10 +858,11 @@ class Handler(BaseHTTPRequestHandler):
         low = msg.lower()
         if any(tok in low for tok in ("bearer", "basic ", "code=", "code%3d", "secret", "token=", "code_verifier=")):
             msg = "[redacted]"
-        print(f"{self.address_string()} {msg}")
+        _log(f"{self.address_string()} {msg}")
 
     # ---- generic helpers ----
-    def _body(self):
+    def _body(self, max_bytes=None):
+        limit = MAX_BODY_BYTES if max_bytes is None else max_bytes
         te_vals = self.headers.get_all("Transfer-Encoding") or []
         cl_vals = self.headers.get_all("Content-Length") or []
         if te_vals and cl_vals:
@@ -827,7 +873,7 @@ class Handler(BaseHTTPRequestHandler):
             if tokens != ["chunked"]:
                 self.close_connection = True
                 return None, 400
-            res, err = self._read_chunked()
+            res, err = self._read_chunked(limit)
             if res is None:
                 self.close_connection = True
                 return None, err
@@ -837,11 +883,11 @@ class Handler(BaseHTTPRequestHandler):
             return None, 400
         if cl_vals:
             raw_cl = cl_vals[0].strip()
-            if not (raw_cl.isascii() and raw_cl.isdigit()):
+            if not (raw_cl.isascii() and raw_cl.isdigit()) or len(raw_cl) > 16:
                 self.close_connection = True
                 return None, 400
             length = int(raw_cl)
-            if length > MAX_BODY_BYTES:
+            if length > limit:
                 self.close_connection = True
                 return None, 413
             if length == 0:
@@ -853,7 +899,8 @@ class Handler(BaseHTTPRequestHandler):
             return data, 0
         return b"", 0
 
-    def _read_chunked(self):
+    def _read_chunked(self, max_bytes=None):
+        limit = MAX_BODY_BYTES if max_bytes is None else max_bytes
         # Some clients (notably Google's MCP client) send request bodies with
         # chunked transfer encoding and no Content-Length. Without decoding,
         # the body reads as empty and the upstream rejects it with a 400.
@@ -878,7 +925,7 @@ class Handler(BaseHTTPRequestHandler):
                     if not trailer or not trailer.endswith(b"\r\n"):
                         return None, 400
                 return None, 400
-            if len(out) + size > MAX_BODY_BYTES:
+            if len(out) + size > limit:
                 return None, 413
             chunk = self.rfile.read(size)
             if len(chunk) != size:
@@ -890,20 +937,31 @@ class Handler(BaseHTTPRequestHandler):
     def do_OPTIONS(self):
         if not _valid_host(self):
             return _send_json(self, 403, {"error": "forbidden_host"})
-        path = urllib.parse.urlparse(self.path).path
+        try:
+            path = urllib.parse.urlparse(self.path).path
+        except ValueError:
+            return _send_json(self, 400, {"error": "invalid_request"})
         self.send_response(204)
-        if path != "/oauth/authorize":
+        if path not in ("/oauth/authorize", "/oauth/register", "/oauth/token"):
             _cors(self)
         self.send_header("Content-Length", "0")
         self.end_headers()
 
     def do_HEAD(self):
         if not _valid_host(self):
+            self.close_connection = True
             self.send_response(403)
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
-        path = urllib.parse.urlparse(self.path).path
+        try:
+            path = urllib.parse.urlparse(self.path).path
+        except ValueError:
+            self.close_connection = True
+            self.send_response(400)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         if path == "/healthz":
             self.send_response(200)
             self.send_header("Content-Type", "text/plain")
@@ -914,12 +972,14 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 ok, _who, scopes = _check_mcp_auth(self)
             except StoreCorruptError as e:
-                print(f"{self.address_string()} store error: {e}")
+                _log(f"{self.address_string()} store error: {e}")
+                self.close_connection = True
                 self.send_response(500)
                 self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
             if not ok:
+                self.close_connection = True
                 self.send_response(401)
                 self.send_header("WWW-Authenticate", 'Bearer resource_metadata="'
                                  f'{PUBLIC_BASE}/.well-known/oauth-protected-resource"')
@@ -929,6 +989,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             missing_scope = _mcp_scope_error("HEAD", b"", scopes)
             if missing_scope:
+                self.close_connection = True
                 self.send_response(403)
                 self.send_header("WWW-Authenticate",
                                  f'Bearer error="insufficient_scope", scope="{missing_scope}"')
@@ -941,6 +1002,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
+        self.close_connection = True
         self.send_response(404)
         self.send_header("Content-Length", "0")
         self.end_headers()
@@ -965,14 +1027,17 @@ class Handler(BaseHTTPRequestHandler):
         try:
             self._dispatch()
         except StoreCorruptError as e:
-            print(f"{self.address_string()} store error: {e}")
+            _log(f"{self.address_string()} store error: {e}")
             _send_json(self, 500, {"error": "server_error",
                                    "error_description": "store file is unreadable"})
 
     def _dispatch(self):
         if not _valid_host(self):
             return _send_json(self, 403, {"error": "forbidden_host"})
-        parsed = urllib.parse.urlparse(self.path)
+        try:
+            parsed = urllib.parse.urlparse(self.path)
+        except ValueError:
+            return _send_json(self, 400, {"error": "invalid_request"})
         path = parsed.path
         if path == "/healthz":
             body = b"ok"
@@ -1027,22 +1092,29 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---- DCR ----
     def _dcr(self):
-        raw, err = self._body()
+        if not _valid_machine_origin(self):
+            return _send_json(self, 403, {"error": "forbidden_origin"})
+        ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if ctype != "application/json":
+            return _send_json(self, 415, {"error": "unsupported_media_type"})
+        raw, err = self._body(max_bytes=FORM_MAX_BYTES)
         if raw is None:
             return _send_json(self, err, {"error": "too_large" if err == 413 else "invalid_request"})
         try:
             req = json.loads(raw.decode("utf-8") or "{}")
-        except (ValueError, UnicodeDecodeError):
+        except (ValueError, UnicodeDecodeError, RecursionError):
             return _send_json(self, 400, {"error": "invalid_request"})
         if not isinstance(req, dict):
             return _send_json(self, 400, {"error": "invalid_request"})
         redirect_uris = req.get("redirect_uris") or []
         if not isinstance(redirect_uris, list) or not redirect_uris or len(redirect_uris) > DCR_MAX_REDIRECT_URIS:
             return _send_json(self, 400, {"error": "invalid_redirect_uri"})
-        for u in redirect_uris:
+        for idx, u in enumerate(redirect_uris):
             if not _valid_redirect(u):
-                return _send_json(self, 400, {"error": "invalid_redirect_uri",
-                                              "error_description": f"bad redirect_uri: {u}"})
+                return _send_json(self, 400, {
+                    "error": "invalid_redirect_uri",
+                    "error_description": f"redirect_uris[{idx}] is invalid",
+                })
         auth_method = req.get("token_endpoint_auth_method") or "client_secret_post"
         if auth_method not in ("client_secret_post", "client_secret_basic", "none"):
             return _send_json(self, 400, {"error": "invalid_client_metadata"})
@@ -1198,7 +1270,7 @@ class Handler(BaseHTTPRequestHandler):
     def _authorize_submit(self):
         if not _valid_authorize_origin(self):
             return _send_json(self, 403, {"error": "forbidden_origin"})
-        raw, err = self._body()
+        raw, err = self._body(max_bytes=FORM_MAX_BYTES)
         if raw is None:
             return _send_json(self, err, {"error": "too_large" if err == 413 else "invalid_request"})
         form = urllib.parse.parse_qs(raw.decode("utf-8", errors="replace"))
@@ -1210,15 +1282,16 @@ class Handler(BaseHTTPRequestHandler):
             return _send_json(self, 400, {"error": "invalid_scope"})
         if resource and resource.rstrip("/") not in (RESOURCE_URL, PUBLIC_BASE):
             return _send_json(self, 400, {"error": "invalid_target"})
+        source_ip = _client_ip(self)
         cookie_val = _get_valid_owner_cookie(self)
         one_click = bool(cookie_val) and _redirect_trusted(redirect_uri)
         if one_click:
             if not _valid_csrf_token(g("csrf_token"), cookie_val, client_id, redirect_uri):
                 return _send_json(self, 403, {"error": "invalid_csrf"})
         else:
-            source_ip = _client_ip(self)
             limited, retry_after = _auth_rate_limited(source_ip)
             if limited:
+                _log(f"{self.address_string()} auth rate limited source_ip={source_ip}")
                 return _send_json(self, 429, {"error": "too_many_requests"},
                                   {"Retry-After": str(retry_after)})
             try:
@@ -1230,6 +1303,7 @@ class Handler(BaseHTTPRequestHandler):
                 _clear_auth_fails(source_ip)
             else:
                 _record_auth_fail(source_ip)
+                _log(f"{self.address_string()} auth failure source_ip={source_ip}")
                 if AUTH_FAIL_DELAY > 0:
                     time.sleep(AUTH_FAIL_DELAY)
                 return _send_json(self, 403, {"error": "access_denied"})
@@ -1253,12 +1327,12 @@ class Handler(BaseHTTPRequestHandler):
                 "scope": scope,
                 "resource": resource,
                 "exp": time.time() + CODE_TTL,
-                "used": False,
             }
             _save_store(data)
-        print(f"{self.address_string()} approved client={client_id} "
-              f"redirect_host={_redirect_host(redirect_uri)} "
-              f"via={'cookie' if one_click else 'owner_code'}")
+        _log(f"{self.address_string()} approved client={client_id} "
+             f"redirect_host={_redirect_host(redirect_uri)} "
+             f"via={'cookie' if one_click else 'owner_code'} "
+             f"source_ip={source_ip}")
         dest = redirect_uri + ("&" if "?" in redirect_uri else "?") + urllib.parse.urlencode(
             {"code": code, "state": state} if state else {"code": code})
         self.send_response(302)
@@ -1311,14 +1385,16 @@ class Handler(BaseHTTPRequestHandler):
         return cid, True  # public client (PKCE-bound)
 
     def _token(self):
-        raw, err = self._body()
+        if not _valid_machine_origin(self):
+            return _send_json(self, 403, {"error": "forbidden_origin"})
+        raw, err = self._body(max_bytes=FORM_MAX_BYTES)
         if raw is None:
             return _send_json(self, err, {"error": "too_large" if err == 413 else "invalid_request"})
         ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
         if ctype == "application/json":
             try:
                 j = json.loads(raw.decode("utf-8") or "{}")
-            except (ValueError, UnicodeDecodeError):
+            except (ValueError, UnicodeDecodeError, RecursionError):
                 return _send_json(self, 400, {"error": "invalid_request"})
             if not isinstance(j, dict):
                 return _send_json(self, 400, {"error": "invalid_request"})
@@ -1384,7 +1460,7 @@ class Handler(BaseHTTPRequestHandler):
             data = _load_store()
             _purge_expired(data)
             rec = data["codes"].get(code)
-            if rec is None or rec.get("used"):
+            if rec is None:
                 return _send_json(self, 400, {"error": "invalid_grant"})
             if rec["client_id"] != cid or not authed:
                 return _send_json(self, 400, {"error": "invalid_client"})
@@ -1406,7 +1482,6 @@ class Handler(BaseHTTPRequestHandler):
                     del data["codes"][code]
                     _save_store(data)
                     return _send_json(self, 400, {"error": "invalid_grant"})
-            rec["used"] = True
             del data["codes"][code]
             scope = rec.get("scope", " ".join(SCOPES))
             at = self._issue_access(data, cid, scope)
@@ -1487,7 +1562,7 @@ class Handler(BaseHTTPRequestHandler):
             resp = conn.getresponse()
         except (OSError, http.client.HTTPException) as e:
             conn.close()
-            print(f"{self.address_string()} upstream error: {e}")
+            _log(f"{self.address_string()} upstream error: {e}")
             return _send_json(self, 502, {"error": "upstream unavailable"}, {
                 "Access-Control-Allow-Origin": "*",
                 "Access-Control-Expose-Headers": "WWW-Authenticate, Mcp-Session-Id",
@@ -1513,7 +1588,7 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     chunk = resp.read1(65536)
                 except (TimeoutError, OSError, http.client.HTTPException) as e:
-                    print(f"{self.address_string()} upstream read interrupted: {e}")
+                    _log(f"{self.address_string()} upstream read interrupted: {e}")
                     break
                 if not chunk:
                     break
@@ -1566,12 +1641,12 @@ def main():
     for name in (MASTER_BEARER_FILE, OWNER_CODE_FILE, COOKIE_SECRET_FILE, BRIDGE_TOKEN_FILE):
         _, created = _ensure_secret_file(name)
         if created:
-            print(f"generated {name}")
+            _log(f"generated {name}")
     with _lock:
         data = _load_store()
         _save_store(data)
     srv = ProxyServer((LISTEN_HOST, LISTEN_PORT), Handler)
-    print(f"mcp-auth-proxy listening on {LISTEN_HOST}:{LISTEN_PORT} -> upstream "
+    _log(f"mcp-auth-proxy listening on {LISTEN_HOST}:{LISTEN_PORT} -> upstream "
           f"{UPSTREAM_HOST}:{UPSTREAM_PORT}{UPSTREAM_PATH}")
     srv.serve_forever()
 

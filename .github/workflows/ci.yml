@@ -52,6 +52,10 @@ jobs:
       - name: Unit and regression tests
         run: python -m unittest discover -s tests -p "test_*.py" -v
 
+      - name: Pre-warm Desktop Commander (Linux / macOS)
+        if: runner.os != 'Windows'
+        run: npx -y @wonderwhy-er/desktop-commander@0.3.6 --version
+
       - name: Shell script syntax check (Linux / macOS)
         if: runner.os != 'Windows'
         shell: bash

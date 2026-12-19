@@ -106,16 +106,19 @@ Never expose port `8010`.
 | `MCP_DC_VERSION` | `0.3.6` | `bridge.py` | Pinned Desktop Commander version for cached lookup and `npx` fallback |
 | `MCP_CHILD_POOL_SIZE` | `8` | `bridge.py` | Maximum concurrent stdio MCP workers |
 | `MCP_CHILD_IDLE_TTL` | `300` | `bridge.py` | Idle seconds before reaping overflow workers |
+| `MCP_RPC_TIMEOUT` | `120` | `bridge.py` | Per JSON-RPC request and child stdin write timeout; keep it below `MCP_UPSTREAM_TIMEOUT` |
 | `MCP_CHILD_CMD` | auto-detect Desktop Commander | `bridge.py` | Custom stdio MCP command |
 | `MCP_PROXY_HOST` | `127.0.0.1` | `server.py` | Proxy bind address (keep loopback; requires `MCP_ALLOW_REMOTE=1` for non-loopback) |
 | `MCP_PROXY_PORT` | `8020` | `server.py` | Proxy HTTP port |
 | `MCP_UPSTREAM_PORT` | `8010` | `server.py` | Upstream bridge port |
+| `MCP_UPSTREAM_TIMEOUT` | `135` | `server.py` | Upstream response timeout; keep it above the bridge's `MCP_RPC_TIMEOUT` (default `120`) so the proxy does not time out before the bridge returns its JSON-RPC timeout |
 | `MCP_UPSTREAM_PATH` | `/mcp` | `server.py` | Upstream bridge path (must match `MCP_BRIDGE_PATH`) |
 | `MCP_PUBLIC_HOST` | `mcp.example.com` | `server.py` | Public HTTPS hostname (no scheme) |
 | `MCP_PROXY_CONF` | `~/.config/mcp-auth-proxy` | `server.py` / `bridge.py` | Shared directory for secrets (`bridge_token`, `owner_code`, etc.) and `store.json` |
 | `MCP_BRIDGE_TOKEN` | auto-generated file | `server.py` / `bridge.py` | Optional explicit shared secret overriding `<MCP_PROXY_CONF>/bridge_token` |
 | `MCP_ALLOW_REMOTE` | `0` | `server.py` / `bridge.py` | Set `1` to allow binding to non-loopback addresses |
 | `MCP_MAX_BODY_BYTES` | `4194304` (4 MiB) | `server.py` / `bridge.py` | Maximum HTTP request body size in bytes |
+| `MCP_FORM_MAX_BYTES` | `65536` (64 KiB) | `server.py` | Maximum body for `/oauth/register`, `/oauth/authorize` POST, and `/oauth/token` |
 | `MCP_MAX_CONNECTIONS` | `64` | `server.py` / `bridge.py` | Maximum concurrent HTTP handler threads |
 | `MCP_LOG_MAX_BYTES` | `10485760` (10 MiB) | `server.py` / `bridge.py` | Rotate `MCP_LOG_FILE` after this many bytes (1 `.1` backup) |
 | `MCP_CLIENT_IP_HEADER` | empty (`X-Forwarded-For`) | `server.py` | Optional trusted proxy IP header (e.g. `CF-Connecting-IP`) when peer is loopback |
@@ -124,6 +127,15 @@ Never expose port `8010`.
 | `MCP_REFRESH_ROTATE` | `0` | `server.py` | Set `1` to rotate refresh tokens on each use |
 
 ## 6. Troubleshooting
+
+### Verify the tunnel supplies a real client IP
+The per-source approval rate limit only works when the proxy can see the public client IP. Trigger a failed approval with a wrong `owner_code`, then read the tail of the proxy log and look for `auth failure source_ip=...`:
+
+- Windows: `Get-Content $HOME\.config\mcp-auth-proxy\proxy.log -Tail 20`
+- macOS: `tail -n 20 ~/Library/Logs/mcp-auth-proxy.log`
+- Linux: `journalctl --user -u gemini-web-mcp-proxy -n 20 --no-pager`
+
+If `source_ip` is `127.0.0.1` for clients on different networks, the tunnel is not forwarding a client IP. Set `MCP_CLIENT_IP_HEADER` to the header your tunnel sets (for example `CF-Connecting-IP` for Cloudflare), or configure the tunnel to append the client address to `X-Forwarded-For`.
 
 ### Browser autofill or IME breaks `owner_code` entry
 Run the local approval helper on the host right after the browser opens `/oauth/authorize`:
