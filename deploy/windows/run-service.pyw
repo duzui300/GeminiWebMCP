@@ -242,11 +242,6 @@ def _resolve_python_exe():
     return sys.executable
 
 
-def _get_last_error():
-    get_last_error = getattr(ctypes, "get_last_error", None)
-    return get_last_error() if callable(get_last_error) else 0
-
-
 def _run_in_job(cmd, env, cwd=None, log_path=None):
     """Run cmd in a KILL_ON_JOB_CLOSE Win32 Job Object and return its exit code.
 
@@ -256,7 +251,7 @@ def _run_in_job(cmd, env, cwd=None, log_path=None):
     k32 = _setup_kernel32()
     job = _create_kill_on_close_job(k32)
     if not job:
-        err = _get_last_error()
+        err = ctypes.get_last_error()
         _append_log(log_path, f"error: CreateJobObjectW/SetInformationJobObject failed (winerr={err})")
         raise OSError(f"CreateJobObjectW/SetInformationJobObject failed (winerr={err})")
 
@@ -282,18 +277,18 @@ def _run_in_job(cmd, env, cwd=None, log_path=None):
         ctypes.byref(pi),
     )
     if not ok:
-        err = _get_last_error()
+        err = ctypes.get_last_error()
         k32.CloseHandle(job)
         raise OSError(f"CreateProcessW failed (winerr={err}) for: {cmdline}")
 
     try:
         if not k32.AssignProcessToJobObject(job, pi.hProcess):
-            err = _get_last_error()
+            err = ctypes.get_last_error()
             _append_log(log_path, f"error: AssignProcessToJobObject failed (winerr={err}); terminating child")
             k32.TerminateProcess(pi.hProcess, 1)
             raise OSError(f"AssignProcessToJobObject failed (winerr={err})")
         if k32.ResumeThread(pi.hThread) == 0xFFFFFFFF:
-            err = _get_last_error()
+            err = ctypes.get_last_error()
             k32.TerminateProcess(pi.hProcess, 1)
             raise OSError(f"ResumeThread failed (winerr={err})")
         k32.WaitForSingleObject(pi.hProcess, INFINITE)
