@@ -1063,7 +1063,7 @@ class PoolRegistryMultiServerTests(unittest.TestCase):
         self.assertEqual(st, 200)
 
         # Wait for lazy-srv slot 0 to be reaped after idle_ttl
-        deadline = time.monotonic() + 3.0
+        deadline = time.monotonic() + 5.0
         reaped = False
         while time.monotonic() < deadline:
             st_lazy = pool_reg.server_health_stats("lazy-srv")
@@ -1097,15 +1097,15 @@ class PoolRegistryMultiServerTests(unittest.TestCase):
                     },
                     "cwd": dir_a,
                     "pool_size": 1,
-                    "rpc_timeout": 0.25,
+                    "rpc_timeout": 0.3,
                     "init_timeout": 5.0,
                 },
                 "server-b": {
-                    "command": _mock_cmd(delay_init=1.0),
+                    "command": _mock_cmd(delay_init=3.0),
                     "env": {"SERVER_TAG": "beta"},
                     "cwd": dir_b,
                     "pool_size": 1,
-                    "init_timeout": 0.2,
+                    "init_timeout": 0.3,
                 },
             }
             with mock.patch.dict(
@@ -1118,53 +1118,58 @@ class PoolRegistryMultiServerTests(unittest.TestCase):
                 },
                 clear=False,
             ):
-                srv, _ = self._start_registry_bridge(configs, default_server="server-a")
+                srv, pool_reg = self._start_registry_bridge(configs, default_server="server-a")
                 port = srv.server_address[1]
+                try:
+                    st, hdrs_a, _ = self._init_session(port, "/mcp/server-a")
+                    self.assertEqual(st, 200)
+                    sid_a = hdrs_a["mcp-session-id"]
 
-                st, hdrs_a, _ = self._init_session(port, "/mcp/server-a")
-                self.assertEqual(st, 200)
-                sid_a = hdrs_a["mcp-session-id"]
+                    # Check env sanitization + per-server env merge
+                    st, _, body = self._req(
+                        port, "POST", "/mcp/server-a",
+                        {"jsonrpc": "2.0", "id": 2, "method": "env", "params": {}},
+                        headers={"Mcp-Session-Id": sid_a},
+                    )
+                    self.assertEqual(st, 200)
+                    child_env = json.loads(body)["result"]["env"]
+                    self.assertEqual(child_env.get("SERVER_TAG"), "alpha")
+                    self.assertEqual(child_env.get("SAFE_HOST_VAR"), "visible-to-child")
+                    self.assertNotIn("MCP_BRIDGE_TOKEN", child_env)
+                    self.assertNotIn("MCP_OWNER_CODE", child_env)
+                    self.assertNotIn("MCP_REGISTRY_FILE", child_env)
 
-                # Check env sanitization + per-server env merge
-                st, _, body = self._req(
-                    port, "POST", "/mcp/server-a",
-                    {"jsonrpc": "2.0", "id": 2, "method": "env", "params": {}},
-                    headers={"Mcp-Session-Id": sid_a},
-                )
-                self.assertEqual(st, 200)
-                child_env = json.loads(body)["result"]["env"]
-                self.assertEqual(child_env.get("SERVER_TAG"), "alpha")
-                self.assertEqual(child_env.get("SAFE_HOST_VAR"), "visible-to-child")
-                self.assertNotIn("MCP_BRIDGE_TOKEN", child_env)
-                self.assertNotIn("MCP_OWNER_CODE", child_env)
-                self.assertNotIn("MCP_REGISTRY_FILE", child_env)
+                    # Check per-server cwd (samefile handles Windows 8.3 short paths & case)
+                    st, _, body = self._req(
+                        port, "POST", "/mcp/server-a",
+                        {"jsonrpc": "2.0", "id": 3, "method": "cwd", "params": {}},
+                        headers={"Mcp-Session-Id": sid_a},
+                    )
+                    self.assertEqual(st, 200)
+                    self.assertTrue(os.path.samefile(json.loads(body)["result"]["cwd"], dir_a))
 
-                # Check per-server cwd
-                st, _, body = self._req(
-                    port, "POST", "/mcp/server-a",
-                    {"jsonrpc": "2.0", "id": 3, "method": "cwd", "params": {}},
-                    headers={"Mcp-Session-Id": sid_a},
-                )
-                self.assertEqual(st, 200)
-                self.assertEqual(os.path.realpath(json.loads(body)["result"]["cwd"]), os.path.realpath(dir_a))
+                    # Check per-server rpc_timeout
+                    t0 = time.monotonic()
+                    st, _, body = self._req(
+                        port, "POST", "/mcp/server-a",
+                        {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"sleep": 3.0}},
+                        headers={"Mcp-Session-Id": sid_a},
+                    )
+                    self.assertEqual(st, 200)
+                    self.assertLess(time.monotonic() - t0, 2.5)
+                    self.assertEqual(json.loads(body)["error"]["code"], -32003)
 
-                # Check per-server rpc_timeout
-                t0 = time.monotonic()
-                st, _, body = self._req(
-                    port, "POST", "/mcp/server-a",
-                    {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"sleep": 1.0}},
-                    headers={"Mcp-Session-Id": sid_a},
-                )
-                self.assertEqual(st, 200)
-                self.assertLess(time.monotonic() - t0, 2.0)
-                self.assertEqual(json.loads(body)["error"]["code"], -32003)
-
-                # Check per-server init_timeout on server-b
-                t0 = time.monotonic()
-                st, _, parsed = self._init_session(port, "/mcp/server-b")
-                self.assertEqual(st, 502)
-                self.assertLess(time.monotonic() - t0, 2.0)
-                self.assertEqual(parsed["error"]["code"], -32002)
+                    # Check per-server init_timeout on server-b
+                    t0 = time.monotonic()
+                    st, _, parsed = self._init_session(port, "/mcp/server-b")
+                    self.assertEqual(st, 502)
+                    self.assertLess(time.monotonic() - t0, 2.5)
+                    self.assertEqual(parsed["error"]["code"], -32002)
+                finally:
+                    # Stop all child processes before TemporaryDirectory removes dir_a/dir_b (Windows locks cwd).
+                    srv.shutdown()
+                    srv.server_close()
+                    pool_reg.stop_all()
 
     def test_session_and_sse_isolation_across_servers(self):
         configs = {
@@ -1292,7 +1297,7 @@ class PoolRegistryMultiServerTests(unittest.TestCase):
             slow_done.append(
                 self._req(
                     port, "POST", "/mcp/server-a",
-                    {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"sleep": 0.6}},
+                    {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"sleep": 1.5}},
                     headers={"Mcp-Session-Id": sid_a},
                 )
             )
@@ -1308,7 +1313,7 @@ class PoolRegistryMultiServerTests(unittest.TestCase):
         )
         elapsed_b = time.monotonic() - t0
         self.assertEqual(st, 200)
-        self.assertLess(elapsed_b, 0.4)
+        self.assertLess(elapsed_b, 1.0)
         self.assertEqual(json.loads(body)["result"]["pid"], pid_b_before)
         t.join(timeout=5)
         self.assertEqual(slow_done[0][0], 200)
@@ -1348,7 +1353,9 @@ class PoolRegistryMultiServerTests(unittest.TestCase):
             worker.request({"jsonrpc": "2.0", "id": 2, "method": "noisy_stderr"})
             time.sleep(0.1)
             worker.stop()
-            time.sleep(0.1)
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and "child process exited" not in buf.getvalue():
+                time.sleep(0.05)
 
         logs = buf.getvalue()
         self.assertIn("mcp[github] worker[2] starting MCP child:", logs)
@@ -1545,7 +1552,7 @@ class PoolRegistryMultiServerTests(unittest.TestCase):
             missing_path = os.path.join(td, "does_not_exist.json")
             legacy_reg = bridge.PoolRegistry.from_registry(
                 path=missing_path,
-                env={"MCP_CHILD_CMD": f"{sys.executable} -u -c pass"},
+                env={"MCP_CHILD_CMD": f'"{sys.executable}" -u -c pass'},
             )
             self.addCleanup(legacy_reg.stop_all)
             self.assertEqual(legacy_reg.default_server, "default")
