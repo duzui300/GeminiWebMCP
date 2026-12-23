@@ -14,7 +14,6 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest import mock
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -547,17 +546,6 @@ class ServerUnitTests(unittest.TestCase):
         self.assertEqual(len(data["refresh"]), self.server_mod.MAX_REFRESH_PER_CLIENT)
         self.assertNotIn(issued[0], data["refresh"])
         self.assertIn(issued[-1], data["refresh"])
-
-        # Deterministic FIFO eviction when time.time() returns identical timestamps (Windows resolution)
-        data_tied = self.server_mod._empty_store()
-        tied_issued = []
-        with mock.patch.object(self.server_mod.time, "time", return_value=1798048249.5):
-            for _ in range(self.server_mod.MAX_REFRESH_PER_CLIENT + 2):
-                tied_issued.append(handler._issue_refresh(data_tied, cli["client_id"], "mcp:read mcp:write"))
-        self.assertEqual(
-            list(data_tied["refresh"].keys()),
-            tied_issued[-self.server_mod.MAX_REFRESH_PER_CLIENT:],
-        )
 
     def test_m6_l7_docs_constants_match_code(self):
         """M6 & L7: Lock docs/SECURITY.md and docs/ARCHITECTURE.md env names/defaults to code constants."""

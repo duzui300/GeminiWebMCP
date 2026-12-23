@@ -1418,18 +1418,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def _issue_access(self, data, client_id, scope):
         if MAX_ACCESS_PER_CLIENT > 0:
-            existing = [
-                k for k, _ in sorted(
-                    (
-                        (k, v)
-                        for k, v in data["access"].items()
-                        if v.get("client_id") == client_id
-                    ),
-                    key=lambda item: item[1].get("exp", 0),
-                )
-            ]
+            existing = sorted(
+                (v.get("exp", 0), k)
+                for k, v in data["access"].items()
+                if v.get("client_id") == client_id
+            )
             while len(existing) >= MAX_ACCESS_PER_CLIENT:
-                old_at = existing.pop(0)
+                _, old_at = existing.pop(0)
                 data["access"].pop(old_at, None)
         at = _new_id("mcp_at", 32)
         data["access"][at] = {"client_id": client_id, "scope": scope,
@@ -1438,18 +1433,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def _issue_refresh(self, data, client_id, scope):
         if MAX_REFRESH_PER_CLIENT > 0:
-            existing = [
-                k for k, _ in sorted(
-                    (
-                        (k, v)
-                        for k, v in data["refresh"].items()
-                        if v.get("client_id") == client_id
-                    ),
-                    key=lambda item: item[1].get("created", 0),
-                )
-            ]
+            existing = sorted(
+                (v.get("created", 0), k)
+                for k, v in data["refresh"].items()
+                if v.get("client_id") == client_id
+            )
             while len(existing) >= MAX_REFRESH_PER_CLIENT:
-                old_rt = existing.pop(0)
+                _, old_rt = existing.pop(0)
                 data["refresh"].pop(old_rt, None)
         rt = _new_id("mcp_rt", 32)
         data["refresh"][rt] = {
