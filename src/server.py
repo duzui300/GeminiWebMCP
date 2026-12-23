@@ -36,7 +36,10 @@ Usability defaults (tuned so MCP clients such as Gemini stay connected):
 Stdlib only. No third-party dependencies.
 """
 import base64
+import collections
+import contextlib
 import copy
+import datetime
 import hashlib
 import hmac
 import html as _htmlmod
@@ -52,6 +55,16 @@ import threading
 import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+try:
+    import fcntl as _fcntl
+except ImportError:
+    _fcntl = None
+
+try:
+    import msvcrt as _msvcrt
+except ImportError:
+    _msvcrt = None
 
 try:
     import registry as _registry_mod
@@ -144,6 +157,8 @@ ACCESS_TTL = _env_int("MCP_ACCESS_TTL", 30 * 86400, minimum=60)  # 30 days
 REFRESH_TTL = _env_int("MCP_REFRESH_TTL", 0, minimum=0)  # 0 = never expires
 REFRESH_ROTATE = os.environ.get("MCP_REFRESH_ROTATE", "0") == "1"
 CODE_TTL = 600             # 10 minutes
+PENDING_TTL = CODE_TTL     # 10 minutes
+MAX_PENDING_REQUESTS = _env_int("MCP_MAX_PENDING_REQUESTS", 100, minimum=10)
 CSRF_TTL = 900             # 15 minutes
 # One-click (cookie-only) approval is allowed ONLY when the client's redirect_uri
 # host is on this list (exact host match, comma separated). Dynamic client
@@ -590,6 +605,28 @@ _lock = threading.Lock()
 _store_cache = None
 _store_sig = None
 
+_store_path_locks_guard = threading.Lock()
+_store_path_locks = {}
+_store_lock_tls = threading.local()
+
+LOG_RING_MAX_ENTRIES = 500
+LOG_RING_MAX_LINE_LEN = 2048
+_log_ring_lock = threading.Lock()
+_log_ring = collections.deque(maxlen=LOG_RING_MAX_ENTRIES)
+_log_seq = 0
+_LOG_REDACT_TOKENS = (
+    "bearer",
+    "basic ",
+    "code=",
+    "code%3d",
+    "secret",
+    "token=",
+    "code_verifier=",
+    "mcp_at_",
+    "mcp_rt_",
+    "mcp_code_",
+)
+
 
 class StoreCorruptError(RuntimeError):
     """Raised when store.json exists but cannot be parsed as a JSON object."""
@@ -795,7 +832,98 @@ def _new_id(prefix, nbytes=24):
 
 
 def _empty_store():
-    return {"clients": {}, "codes": {}, "access": {}, "refresh": {}}
+    return {"clients": {}, "codes": {}, "access": {}, "refresh": {}, "pending": {}}
+
+
+def _get_store_path_rlock(lock_path):
+    with _store_path_locks_guard:
+        rlock = _store_path_locks.get(lock_path)
+        if rlock is None:
+            rlock = threading.RLock()
+            _store_path_locks[lock_path] = rlock
+        return rlock
+
+
+def _acquire_os_file_lock(fd):
+    if _fcntl is not None:
+        _fcntl.flock(fd, _fcntl.LOCK_EX)
+        return
+    if _msvcrt is not None:
+        deadline = time.monotonic() + 30.0
+        while True:
+            try:
+                os.lseek(fd, 0, os.SEEK_SET)
+                _msvcrt.locking(fd, _msvcrt.LK_NBLCK, 1)
+                return
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.01)
+
+
+def _release_os_file_lock(fd):
+    if _fcntl is not None:
+        try:
+            _fcntl.flock(fd, _fcntl.LOCK_UN)
+        except OSError:
+            pass
+        return
+    if _msvcrt is not None:
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            _msvcrt.locking(fd, _msvcrt.LK_UNLCK, 1)
+        except OSError:
+            pass
+
+
+@contextlib.contextmanager
+def store_file_lock(conf_dir=None):
+    """Cross-process advisory file lock for store.json (re-entrant per thread)."""
+    base_dir = (
+        os.path.abspath(conf_dir)
+        if conf_dir is not None
+        else os.path.dirname(os.path.abspath(STORE_FILE))
+    )
+    os.makedirs(base_dir, mode=0o700, exist_ok=True)
+    try:
+        os.chmod(base_dir, 0o700)
+    except OSError:
+        pass
+    lock_path = os.path.abspath(os.path.join(base_dir, "store.json.lock"))
+    depths = getattr(_store_lock_tls, "depths", None)
+    if depths is None:
+        depths = {}
+        _store_lock_tls.depths = depths
+
+    rlock = _get_store_path_rlock(lock_path)
+    with rlock:
+        current_depth = depths.get(lock_path, 0)
+        if current_depth > 0:
+            depths[lock_path] = current_depth + 1
+            try:
+                yield
+            finally:
+                depths[lock_path] = current_depth
+            return
+
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            try:
+                os.chmod(lock_path, 0o600)
+            except OSError:
+                pass
+            _acquire_os_file_lock(fd)
+            depths[lock_path] = 1
+            try:
+                yield
+            finally:
+                depths.pop(lock_path, None)
+                _release_os_file_lock(fd)
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 def _load_store_readonly():
@@ -816,7 +944,7 @@ def _load_store_readonly():
         raise StoreCorruptError(f"corrupt store.json: {e}") from e
     if not isinstance(data, dict):
         raise StoreCorruptError("corrupt store.json: root is not a JSON object")
-    for bucket in ("clients", "codes", "access", "refresh"):
+    for bucket in ("clients", "codes", "access", "refresh", "pending"):
         val = data.setdefault(bucket, {})
         if not isinstance(val, dict):
             raise StoreCorruptError(f"corrupt store.json: bucket '{bucket}' is not an object")
@@ -897,34 +1025,57 @@ def _ensure_secret_file(path, factory=None):
 
 def _save_store(data):
     global _store_cache, _store_sig
-    tmp = STORE_FILE + ".tmp"
-    _write_secret_file(tmp, json.dumps(data))
-    last_exc = None
-    for attempt in range(3):
+    store_dir = os.path.dirname(os.path.abspath(STORE_FILE))
+    with store_file_lock(store_dir):
+        tmp = (
+            f"{STORE_FILE}.{os.getpid()}.{threading.get_ident()}"
+            f".{secrets.token_hex(6)}.tmp"
+        )
         try:
-            os.replace(tmp, STORE_FILE)
-            break
-        except OSError as e:
-            last_exc = e
-            if attempt < 2:
-                time.sleep(0.05)
-    else:
-        raise last_exc
-    _store_cache = copy.deepcopy(data)
-    try:
-        st = os.stat(STORE_FILE)
-        _store_sig = (st.st_mtime_ns, st.st_size, st.st_ino)
-    except OSError:
-        _store_sig = None
+            _write_secret_file(tmp, json.dumps(data))
+            last_exc = None
+            for attempt in range(5):
+                try:
+                    os.replace(tmp, STORE_FILE)
+                    break
+                except OSError as e:
+                    last_exc = e
+                    if attempt < 4:
+                        time.sleep(0.05)
+            else:
+                raise last_exc
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+        _store_cache = copy.deepcopy(data)
+        try:
+            st = os.stat(STORE_FILE)
+            _store_sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+        except OSError:
+            _store_sig = None
 
 
 def _purge_expired(data):
     now = time.time()
     changed = False
     for bucket in ("codes", "access", "refresh"):
-        for k in [k for k, v in data[bucket].items() if v.get("exp", 0) < now]:
-            del data[bucket][k]
+        bucket_map = data.setdefault(bucket, {})
+        for k in [
+            k for k, v in bucket_map.items()
+            if not v.get("non_expiring") and v.get("exp", 0) < now
+        ]:
+            del bucket_map[k]
             changed = True
+    pending_map = data.setdefault("pending", {})
+    for k in [
+        k for k, v in pending_map.items()
+        if v.get("expires_at", 0) < now
+    ]:
+        del pending_map[k]
+        changed = True
     return changed
 
 
@@ -1090,9 +1241,106 @@ def _mcp_scope_error(method, body_bytes, scopes, headers=None, allowed_scopes=No
     return None
 
 
-def _log(msg):
+def _sanitize_log_message(raw_msg, max_len=LOG_RING_MAX_LINE_LEN):
+    text = str(raw_msg)
+    escaped = "".join(
+        f"\\x{ord(c):02x}" if (ord(c) < 0x20 or 0x7f <= ord(c) <= 0x9f)
+        else (f"\\u{ord(c):04x}" if c in "\u2028\u2029" else c)
+        for c in text
+    )
+    low = escaped.lower()
+    if any(tok in low for tok in _LOG_REDACT_TOKENS):
+        escaped = "[redacted]"
+    if len(escaped) > max_len:
+        escaped = escaped[:max_len]
+    return escaped
+
+
+def _append_log_ring(message, level="INFO"):
+    global _log_seq
+    ts_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    with _log_ring_lock:
+        _log_seq += 1
+        entry = {
+            "seq": _log_seq,
+            "ts": ts_iso,
+            "service": "proxy",
+            "level": str(level or "INFO").upper(),
+            "message": message,
+        }
+        _log_ring.append(entry)
+        return entry
+
+
+def _get_log_entries(after=0, limit=100):
+    with _log_ring_lock:
+        entries = [e for e in _log_ring if e["seq"] > after]
+        if limit is not None:
+            entries = entries[:limit]
+        next_seq = entries[-1]["seq"] if entries else _log_seq
+        return {"entries": entries, "next_seq": next_seq}
+
+
+def _log(msg, level="INFO", record_ring=True):
+    sanitized = _sanitize_log_message(msg)
+    if record_ring:
+        _append_log_ring(sanitized, level=level)
     ts = time.strftime("%Y-%m-%d %H:%M:%S")
-    print(f"{ts} {msg}", flush=True)
+    print(f"{ts} {sanitized}", flush=True)
+
+
+def _token_id(kind, raw_token):
+    prefix = "at" if kind == "access" else "rt"
+    digest = hashlib.sha256(str(raw_token).encode("utf-8")).hexdigest()[:24]
+    return f"{prefix}_{digest}"
+
+
+def _token_preview(raw_token):
+    tok = str(raw_token or "")
+    if len(tok) > 16:
+        return f"{tok[:10]}...{tok[-4:]}"
+    if len(tok) > 6:
+        return f"{tok[:4]}..."
+    return "***"
+
+
+_TUNNEL_FORWARD_HEADERS = (
+    "X-Forwarded-Host",
+    "X-Forwarded-For",
+    "CF-Connecting-IP",
+    "Forwarded",
+)
+
+
+def _check_internal_admin_request(handler):
+    """Enforce strict loopback-only + X-Bridge-Token guard for /internal/* routes.
+
+    Returns (status_code, error_payload) on rejection, or None if allowed.
+    """
+    if getattr(handler, "client_address", None):
+        peer = str(handler.client_address[0] or "").strip()
+        if peer and not _is_loopback_bind(peer):
+            return 404, {"error": "not_found"}
+    hosts = handler.headers.get_all("Host") or []
+    if len(hosts) != 1:
+        return 404, {"error": "not_found"}
+    host = _host_header_hostname(hosts[0])
+    if not host or not _is_loopback_bind(host):
+        return 404, {"error": "not_found"}
+    for hdr_name in _TUNNEL_FORWARD_HEADERS:
+        if handler.headers.get_all(hdr_name):
+            return 404, {"error": "not_found"}
+    if CLIENT_IP_HEADER and handler.headers.get_all(CLIENT_IP_HEADER):
+        return 404, {"error": "not_found"}
+    origins = handler.headers.get_all("Origin") or []
+    if origins:
+        return 403, {"error": "forbidden_origin"}
+    expected = _get_bridge_token()
+    tok_vals = handler.headers.get_all("X-Bridge-Token") or []
+    provided = tok_vals[0].strip() if len(tok_vals) == 1 else ""
+    if not expected or not provided or not _ct_eq(provided, expected):
+        return 401, {"error": "unauthorized"}
+    return None
 
 
 def _send_json(handler, status, obj, extra_headers=None):
@@ -1132,15 +1380,10 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         # Never log Authorization headers, tokens, or raw control/line-break characters.
         raw_msg = " ".join(str(a) for a in args)
-        msg = "".join(
-            f"\\x{ord(c):02x}" if (ord(c) < 0x20 or 0x7f <= ord(c) <= 0x9f)
-            else (f"\\u{ord(c):04x}" if c in "\u2028\u2029" else c)
-            for c in raw_msg
-        )
-        low = msg.lower()
-        if any(tok in low for tok in ("bearer", "basic ", "code=", "code%3d", "secret", "token=", "code_verifier=")):
-            msg = "[redacted]"
-        _log(f"{self.address_string()} {msg}")
+        msg = _sanitize_log_message(raw_msg)
+        req_path = (getattr(self, "path", "") or "").split("?", 1)[0]
+        skip_ring = getattr(self, "command", "") == "GET" and req_path == "/internal/logs"
+        _log(f"{self.address_string()} {msg}", record_ring=not skip_ring)
 
     # ---- generic helpers ----
     def _body(self, max_bytes=None):
@@ -1223,8 +1466,15 @@ class Handler(BaseHTTPRequestHandler):
             path = urllib.parse.urlparse(self.path).path
         except ValueError:
             return _send_json(self, 400, {"error": "invalid_request"})
+        if path.startswith("/internal/"):
+            rejected = _check_internal_admin_request(self)
+            if rejected is not None:
+                return _send_json(self, rejected[0], rejected[1])
         self.send_response(204)
-        if path not in ("/oauth/authorize", "/oauth/register", "/oauth/token"):
+        if (
+            path not in ("/oauth/authorize", "/oauth/authorize/status", "/oauth/register", "/oauth/token")
+            and not path.startswith("/internal/")
+        ):
             _cors(self)
         self.send_header("Content-Length", "0")
         self.end_headers()
@@ -1383,10 +1633,16 @@ class Handler(BaseHTTPRequestHandler):
                 self._authorize_submit()
             else:
                 _send_json(self, 405, {"error": "method_not_allowed"})
+        elif path == "/oauth/authorize/status":
+            if self.command != "GET":
+                return _send_json(self, 405, {"error": "method_not_allowed"})
+            self._authorize_status(parsed)
         elif path == "/oauth/token":
             if self.command != "POST":
                 return _send_json(self, 405, {"error": "method_not_allowed"})
             self._token()
+        elif path.startswith("/internal/"):
+            self._handle_internal(parsed)
         else:
             pr_route = _resolve_protected_resource_route(path)
             if pr_route is not None:
@@ -1437,7 +1693,7 @@ class Handler(BaseHTTPRequestHandler):
                               {"Retry-After": str(retry_after)})
         client_id = _new_id("mcp_cli", 12)
         client_secret = "" if auth_method == "none" else secrets.token_urlsafe(32)
-        with _lock:
+        with _lock, store_file_lock():
             data = _load_store()
             _purge_expired(data)
             if len(data["clients"]) >= DCR_MAX_CLIENTS:
@@ -1538,6 +1794,38 @@ class Handler(BaseHTTPRequestHandler):
         cookie_val = _get_valid_owner_cookie(self)
         trusted = _redirect_trusted(redirect_uri)
         rhost = _redirect_host(redirect_uri)
+        request_id = _new_id("mcp_req", 18)
+        now = time.time()
+        with _lock, store_file_lock():
+            data = _load_store()
+            _purge_expired(data)
+            pending_map = data.setdefault("pending", {})
+            if len(pending_map) >= MAX_PENDING_REQUESTS:
+                evictable = sorted(
+                    (v.get("created_at", 0), idx, k)
+                    for idx, (k, v) in enumerate(pending_map.items())
+                )
+                while len(pending_map) >= MAX_PENDING_REQUESTS and evictable:
+                    _, _, old_req_id = evictable.pop(0)
+                    pending_map.pop(old_req_id, None)
+            pending_map[request_id] = {
+                "request_id": request_id,
+                "client_id": client_id,
+                "client_name": cli_name,
+                "redirect_uri": redirect_uri,
+                "redirect_host_trusted": trusted,
+                "scope": norm_scope,
+                "resource": route.resource,
+                "server_id": route.server_id,
+                "code_challenge": challenge or None,
+                "code_challenge_method": method,
+                "state": state,
+                "created_at": now,
+                "expires_at": now + PENDING_TTL,
+                "status": "pending",
+                "redirect_url": None,
+            }
+            _save_store(data)
         if cookie_val and trusted:
             auth_block = "<p>You are already signed in on this browser. Click below to approve.</p>"
         else:
@@ -1562,6 +1850,7 @@ class Handler(BaseHTTPRequestHandler):
 {warn}
 <form method="post" action="/oauth/authorize">
 {auth_block}
+<input type="hidden" name="request_id" value="{esc(request_id)}">
 <input type="hidden" name="csrf_token" value="{esc(csrf)}">
 <input type="hidden" name="client_id" value="{esc(client_id)}">
 <input type="hidden" name="redirect_uri" value="{esc(redirect_uri)}">
@@ -1586,6 +1875,29 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(page)
 
+    def _authorize_status(self, parsed):
+        if not _valid_authorize_origin(self):
+            return _send_json(self, 403, {"error": "forbidden_origin"})
+        q = urllib.parse.parse_qs(parsed.query)
+        req_id = (q.get("id") or [""])[0].strip()
+        if not req_id:
+            return _send_json(self, 400, {"error": "invalid_request"})
+        with _lock:
+            data = _load_store_readonly()
+            rec = data.get("pending", {}).get(req_id)
+            now = time.time()
+            if rec is None or rec.get("expires_at", 0) < now:
+                return _send_json(self, 200, {"status": "expired"})
+            status = rec.get("status", "pending")
+            if status == "approved" and rec.get("redirect_url"):
+                return _send_json(self, 200, {
+                    "status": "approved",
+                    "redirect_url": rec["redirect_url"],
+                })
+            if status not in ("pending", "denied"):
+                status = "expired"
+            return _send_json(self, 200, {"status": status})
+
     def _authorize_submit(self):
         if not _valid_authorize_origin(self):
             return _send_json(self, 403, {"error": "forbidden_origin"})
@@ -1596,6 +1908,7 @@ class Handler(BaseHTTPRequestHandler):
         g = lambda k: (form.get(k) or [""])[0]
         client_id, redirect_uri = g("client_id"), g("redirect_uri")
         state = g("state")
+        request_id = g("request_id").strip()
         challenge, method, resource = g("code_challenge"), g("code_challenge_method") or "S256", g("resource")
         route = _resolve_target_resource(resource)
         if route is None:
@@ -1632,7 +1945,7 @@ class Handler(BaseHTTPRequestHandler):
                 if AUTH_FAIL_DELAY > 0:
                     time.sleep(AUTH_FAIL_DELAY)
                 return _send_json(self, 403, {"error": "access_denied"})
-        with _lock:
+        with _lock, store_file_lock():
             data = _load_store()
             cli = data["clients"].get(client_id)
             if cli is None or redirect_uri not in cli.get("redirect_uris", []):
@@ -1654,13 +1967,16 @@ class Handler(BaseHTTPRequestHandler):
                 "server_id": route.server_id,
                 "exp": time.time() + CODE_TTL,
             }
+            dest = redirect_uri + ("&" if "?" in redirect_uri else "?") + urllib.parse.urlencode(
+                {"code": code, "state": state} if state else {"code": code})
+            if request_id and request_id in data.get("pending", {}):
+                data["pending"][request_id]["status"] = "approved"
+                data["pending"][request_id]["redirect_url"] = dest
             _save_store(data)
         _log(f"{self.address_string()} approved client={client_id} "
              f"redirect_host={_redirect_host(redirect_uri)} "
              f"via={'cookie' if one_click else 'owner_code'} "
              f"source_ip={source_ip}")
-        dest = redirect_uri + ("&" if "?" in redirect_uri else "?") + urllib.parse.urlencode(
-            {"code": code, "state": state} if state else {"code": code})
         self.send_response(302)
         self.send_header("Location", dest)
         self.send_header("Cache-Control", "no-store")
@@ -1755,11 +2071,13 @@ class Handler(BaseHTTPRequestHandler):
                 _, _, old_at = existing.pop(0)
                 data["access"].pop(old_at, None)
         at = _new_id("mcp_at", 32)
+        now = time.time()
         data["access"][at] = {
             "client_id": client_id,
             "scope": scope,
             "resource": canon_resource,
-            "exp": time.time() + ACCESS_TTL,
+            "exp": now + ACCESS_TTL,
+            "created": now,
         }
         return at
 
@@ -1782,6 +2100,7 @@ class Handler(BaseHTTPRequestHandler):
             "resource": canon_resource,
             "exp": _refresh_exp(),
             "created": time.time(),
+            "non_expiring": REFRESH_TTL == 0,
         }
         return rt
 
@@ -1796,7 +2115,7 @@ class Handler(BaseHTTPRequestHandler):
             req_route = _resolve_target_resource(raw_resource)
             if req_route is None:
                 return _send_json(self, 400, {"error": "invalid_target"})
-        with _lock:
+        with _lock, store_file_lock():
             data = _load_store()
             _purge_expired(data)
             rec = data["codes"].get(code)
@@ -1844,7 +2163,7 @@ class Handler(BaseHTTPRequestHandler):
             req_route = _resolve_target_resource(raw_resource)
             if req_route is None:
                 return _send_json(self, 400, {"error": "invalid_target"})
-        with _lock:
+        with _lock, store_file_lock():
             data = _load_store()
             _purge_expired(data)
             rec = data["refresh"].get(rt)
@@ -1881,6 +2200,323 @@ class Handler(BaseHTTPRequestHandler):
         return _send_json(self, 200, {
             "access_token": at, "token_type": "Bearer", "expires_in": ACCESS_TTL,
             "refresh_token": rt, "scope": scope,
+        })
+
+    # ---- internal loopback-only admin endpoints ----
+    def _handle_internal(self, parsed):
+        rejected = _check_internal_admin_request(self)
+        if rejected is not None:
+            return _send_json(self, rejected[0], rejected[1])
+        parts = [urllib.parse.unquote(p) for p in parsed.path.split("/") if p]
+        if parts == ["internal", "logs"]:
+            if self.command != "GET":
+                return _send_json(self, 405, {"error": "method_not_allowed"})
+            return self._internal_logs(parsed)
+        if parts == ["internal", "oauth", "state"]:
+            if self.command != "GET":
+                return _send_json(self, 405, {"error": "method_not_allowed"})
+            return self._internal_oauth_state()
+        if (
+            len(parts) == 5
+            and parts[0] == "internal"
+            and parts[1] == "oauth"
+            and parts[2] == "pending"
+            and parts[4] in ("approve", "deny")
+        ):
+            if self.command != "POST":
+                return _send_json(self, 405, {"error": "method_not_allowed"})
+            if parts[4] == "approve":
+                return self._internal_oauth_pending_approve(parts[3])
+            return self._internal_oauth_pending_deny(parts[3])
+        if (
+            len(parts) == 5
+            and parts[0] == "internal"
+            and parts[1] == "oauth"
+            and parts[2] == "clients"
+            and parts[4] == "revoke"
+        ):
+            if self.command != "POST":
+                return _send_json(self, 405, {"error": "method_not_allowed"})
+            return self._internal_oauth_client_revoke(parts[3])
+        if parts == ["internal", "oauth", "tokens", "revoke"]:
+            if self.command != "POST":
+                return _send_json(self, 405, {"error": "method_not_allowed"})
+            return self._internal_oauth_tokens_revoke()
+        return _send_json(self, 404, {"error": "not_found"})
+
+    def _internal_logs(self, parsed):
+        q = urllib.parse.parse_qs(parsed.query)
+        raw_after = (q.get("after") or ["0"])[0].strip()
+        raw_limit = (q.get("limit") or ["100"])[0].strip()
+        try:
+            after = int(raw_after) if raw_after else 0
+            limit = int(raw_limit) if raw_limit else 100
+        except ValueError:
+            return _send_json(self, 400, {"error": "invalid_request"})
+        if after < 0 or limit < 1:
+            return _send_json(self, 400, {"error": "invalid_request"})
+        limit = min(limit, LOG_RING_MAX_ENTRIES)
+        return _send_json(self, 200, _get_log_entries(after=after, limit=limit))
+
+    def _internal_oauth_state(self):
+        now = time.time()
+        with _lock:
+            data = _load_store_readonly()
+            pending_out = []
+            for req_id, rec in data.get("pending", {}).items():
+                if rec.get("expires_at", 0) < now or rec.get("status") != "pending":
+                    continue
+                pending_out.append({
+                    "request_id": req_id,
+                    "client_id": rec.get("client_id", ""),
+                    "client_name": rec.get("client_name", ""),
+                    "redirect_uri": rec.get("redirect_uri", ""),
+                    "redirect_host_trusted": bool(rec.get("redirect_host_trusted", False)),
+                    "scope": rec.get("scope", ""),
+                    "resource": _record_resource(rec),
+                    "code_challenge_method": rec.get("code_challenge_method", "S256"),
+                    "created_at": rec.get("created_at", 0),
+                    "expires_at": rec.get("expires_at", 0),
+                    "status": rec.get("status", "pending"),
+                })
+            pending_out.sort(key=lambda item: item.get("created_at", 0), reverse=True)
+
+            clients_out = []
+            for cid, cli in data.get("clients", {}).items():
+                clients_out.append({
+                    "client_id": cid,
+                    "client_name": cli.get("name", ""),
+                    "auth_method": cli.get("auth_method", "client_secret_post"),
+                    "redirect_uris": list(cli.get("redirect_uris", [])),
+                    "has_secret": bool((cli.get("secret") or "").strip()),
+                    "created_at": cli.get("created", 0),
+                })
+            clients_out.sort(key=lambda item: item.get("created_at", 0), reverse=True)
+
+            tokens_out = []
+            for raw_tok, rec in data.get("access", {}).items():
+                exp = rec.get("exp", 0)
+                if exp < now:
+                    continue
+                tokens_out.append({
+                    "token_id": _token_id("access", raw_tok),
+                    "token_preview": _token_preview(raw_tok),
+                    "type": "access",
+                    "client_id": rec.get("client_id", ""),
+                    "scope": rec.get("scope", ""),
+                    "resource": _record_resource(rec),
+                    "created_at": rec.get("created", 0),
+                    "expires_at": exp,
+                    "non_expiring": False,
+                })
+            for raw_tok, rec in data.get("refresh", {}).items():
+                exp = rec.get("exp", 0)
+                is_non_expiring = (
+                    bool(rec.get("non_expiring"))
+                    or exp == 0
+                    or (REFRESH_TTL == 0 and exp > now + 50 * 365 * 86400)
+                )
+                if not is_non_expiring and exp < now:
+                    continue
+                tokens_out.append({
+                    "token_id": _token_id("refresh", raw_tok),
+                    "token_preview": _token_preview(raw_tok),
+                    "type": "refresh",
+                    "client_id": rec.get("client_id", ""),
+                    "scope": rec.get("scope", ""),
+                    "resource": _record_resource(rec),
+                    "created_at": rec.get("created", 0),
+                    "expires_at": 0 if is_non_expiring else exp,
+                    "non_expiring": is_non_expiring,
+                })
+            tokens_out.sort(key=lambda item: item.get("created_at", 0), reverse=True)
+        return _send_json(self, 200, {
+            "pending": pending_out,
+            "clients": clients_out,
+            "tokens": tokens_out,
+        })
+
+    def _internal_oauth_pending_approve(self, request_id):
+        with _lock, store_file_lock():
+            data = _load_store()
+            _purge_expired(data)
+            rec = data.get("pending", {}).get(request_id)
+            if rec is None or rec.get("expires_at", 0) < time.time():
+                return _send_json(self, 404, {
+                    "error": "not_found",
+                    "error_description": "pending request not found or expired",
+                })
+            if rec.get("status") != "pending":
+                return _send_json(self, 409, {
+                    "error": "invalid_state",
+                    "error_description": f"request already {rec.get('status')}",
+                })
+            client_id = rec.get("client_id", "")
+            redirect_uri = rec.get("redirect_uri", "")
+            cli = data["clients"].get(client_id)
+            if cli is None or redirect_uri not in cli.get("redirect_uris", []):
+                return _send_json(self, 400, {"error": "invalid_client"})
+            route = _resolve_target_resource(_record_resource(rec))
+            if route is None:
+                return _send_json(self, 400, {"error": "invalid_target"})
+            challenge = rec.get("code_challenge")
+            method = rec.get("code_challenge_method") or "S256"
+            if challenge and method != "S256":
+                return _send_json(self, 400, {"error": "invalid_request"})
+            if not (cli.get("secret") or "").strip() and not challenge:
+                return _send_json(self, 400, {"error": "invalid_request"})
+            norm_scope = _normalize_scope(
+                rec.get("scope", " ".join(route.scopes)),
+                allowed_scopes=route.scopes,
+            )
+            if norm_scope is None:
+                return _send_json(self, 400, {"error": "invalid_scope"})
+            code = _new_id("mcp_code", 24)
+            data["codes"][code] = {
+                "client_id": client_id,
+                "redirect_uri": redirect_uri,
+                "challenge": challenge or None,
+                "method": method,
+                "scope": norm_scope,
+                "resource": route.resource,
+                "server_id": route.server_id,
+                "exp": time.time() + CODE_TTL,
+            }
+            state = rec.get("state") or ""
+            q_params = {"code": code, "state": state} if state else {"code": code}
+            redirect_url = (
+                redirect_uri
+                + ("&" if "?" in redirect_uri else "?")
+                + urllib.parse.urlencode(q_params)
+            )
+            rec["status"] = "approved"
+            rec["redirect_url"] = redirect_url
+            _save_store(data)
+        _log(
+            f"{self.address_string()} approved client={client_id} "
+            f"redirect_host={_redirect_host(redirect_uri)} "
+            f"via=internal_admin request_id={request_id}"
+        )
+        return _send_json(self, 200, {
+            "ok": True,
+            "status": "approved",
+            "redirect_url": redirect_url,
+        })
+
+    def _internal_oauth_pending_deny(self, request_id):
+        with _lock, store_file_lock():
+            data = _load_store()
+            _purge_expired(data)
+            rec = data.get("pending", {}).get(request_id)
+            if rec is None or rec.get("expires_at", 0) < time.time():
+                return _send_json(self, 404, {
+                    "error": "not_found",
+                    "error_description": "pending request not found or expired",
+                })
+            if rec.get("status") != "pending":
+                return _send_json(self, 409, {
+                    "error": "invalid_state",
+                    "error_description": f"request already {rec.get('status')}",
+                })
+            rec["status"] = "denied"
+            rec["redirect_url"] = None
+            client_id = rec.get("client_id", "")
+            _save_store(data)
+        _log(
+            f"{self.address_string()} denied client={client_id} "
+            f"via=internal_admin request_id={request_id}"
+        )
+        return _send_json(self, 200, {"ok": True, "status": "denied"})
+
+    def _internal_oauth_client_revoke(self, client_id):
+        with _lock, store_file_lock():
+            data = _load_store()
+            _purge_expired(data)
+            if client_id not in data["clients"]:
+                return _send_json(self, 404, {
+                    "error": "not_found",
+                    "error_description": "client not found",
+                })
+            del data["clients"][client_id]
+            counts = {}
+            for bucket in ("codes", "access", "refresh", "pending"):
+                bucket_map = data.setdefault(bucket, {})
+                keys = [k for k, v in bucket_map.items() if v.get("client_id") == client_id]
+                for k in keys:
+                    del bucket_map[k]
+                counts[bucket] = len(keys)
+            _save_store(data)
+        _log(f"{self.address_string()} revoked client={client_id} via=internal_admin")
+        return _send_json(self, 200, {
+            "ok": True,
+            "client_id": client_id,
+            "revoked": counts,
+        })
+
+    def _internal_oauth_tokens_revoke(self):
+        raw, err = self._body(max_bytes=FORM_MAX_BYTES)
+        if raw is None:
+            return _send_json(self, err, {"error": "too_large" if err == 413 else "invalid_request"})
+        try:
+            req = json.loads(raw.decode("utf-8") or "{}")
+        except (ValueError, UnicodeDecodeError, RecursionError):
+            return _send_json(self, 400, {"error": "invalid_request"})
+        if not isinstance(req, dict):
+            return _send_json(self, 400, {"error": "invalid_request"})
+        if req.get("all") is True:
+            with _lock, store_file_lock():
+                data = _load_store()
+                counts = {
+                    "codes": len(data.get("codes", {})),
+                    "access": len(data.get("access", {})),
+                    "refresh": len(data.get("refresh", {})),
+                }
+                data["codes"] = {}
+                data["access"] = {}
+                data["refresh"] = {}
+                _save_store(data)
+            _log(
+                f"{self.address_string()} revoked all tokens via=internal_admin "
+                f"codes={counts['codes']} access={counts['access']} refresh={counts['refresh']}"
+            )
+            return _send_json(self, 200, {
+                "ok": True,
+                "revoked_all": True,
+                "revoked": counts,
+            })
+        target_id = req.get("token_id")
+        if not isinstance(target_id, str) or not target_id.strip():
+            return _send_json(self, 400, {"error": "invalid_request"})
+        target_id = target_id.strip()
+        found_type = None
+        with _lock, store_file_lock():
+            data = _load_store()
+            _purge_expired(data)
+            for kind in ("access", "refresh"):
+                bucket_map = data.get(kind, {})
+                match_key = None
+                for raw_tok in bucket_map:
+                    if _ct_eq(_token_id(kind, raw_tok), target_id):
+                        match_key = raw_tok
+                        break
+                if match_key is not None:
+                    del bucket_map[match_key]
+                    found_type = kind
+                    break
+            if found_type is None:
+                return _send_json(self, 404, {
+                    "error": "not_found",
+                    "error_description": "token not found",
+                })
+            _save_store(data)
+        _log(
+            f"{self.address_string()} revoked token_id={target_id} "
+            f"type={found_type} via=internal_admin"
+        )
+        return _send_json(self, 200, {
+            "ok": True,
+            "token_id": target_id,
+            "type": found_type,
         })
 
     # ---- MCP proxy ----
@@ -2010,7 +2646,7 @@ def main():
         _, created = _ensure_secret_file(name)
         if created:
             _log(f"generated {name}")
-    with _lock:
+    with _lock, store_file_lock():
         data = _load_store()
         _save_store(data)
     srv = ProxyServer((LISTEN_HOST, LISTEN_PORT), Handler)
