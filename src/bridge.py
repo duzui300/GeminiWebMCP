@@ -939,7 +939,12 @@ class MCPChildWorker:
             def _do_write():
                 try:
                     proc.stdin.write(raw)
-                    proc.stdin.flush()
+                    try:
+                        proc.stdin.flush()
+                    except ValueError:
+                        # Child may exit and _stdout_loop may close pipes right after write().
+                        if proc.poll() is None:
+                            raise
                 except Exception as exc:
                     err_box.append(exc)
                 finally:
@@ -1076,6 +1081,8 @@ class MCPChildWorker:
                     state = self._proc_states.get(proc)
                     if state:
                         state["pending"].pop(iid, None)
+                if ev.is_set() and "resp" in box:
+                    return box["resp"]
                 raise RuntimeError(f"failed writing to child: {e}") from e
             if not ev.wait(timeout):
                 with self._pending_lock:

@@ -831,6 +831,36 @@ class BridgeUnitTests(unittest.TestCase):
             self.assertEqual(parsed["error"]["code"], -32600)
             self.assertIn("Batch size exceeds maximum", parsed["error"]["message"])
 
+    def test_stdin_flush_race_when_child_exits_returns_jsonrpc_error(self):
+        """Race: _stdout_loop closing pipes before stdin.flush() returns -32002 instead of raising."""
+        sessions = bridge.SessionManager()
+        worker = bridge.MCPChildWorker(0, sessions, cmd_resolver=_mock_cmd)
+        self.addCleanup(worker.stop)
+        proc, _ = worker.ensure_ready()
+        real_stdin = proc.stdin
+
+        class DelayedFlushStdin:
+            def write(self, data):
+                return real_stdin.write(data)
+
+            def flush(self):
+                # Wait until the crashed child exits and _stdout_loop closes real_stdin.
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline and not real_stdin.closed:
+                    time.sleep(0.01)
+                return real_stdin.flush()
+
+            def close(self):
+                return real_stdin.close()
+
+        proc.stdin = DelayedFlushStdin()
+        resp = worker.request({"jsonrpc": "2.0", "id": 1, "method": "crash"}, timeout=5.0)
+        self.assertEqual(resp["error"]["code"], -32002)
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and worker._proc is not None:
+            time.sleep(0.05)
+        self.assertIsNone(worker._proc)
+
 
 if __name__ == "__main__":
     unittest.main()

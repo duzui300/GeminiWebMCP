@@ -8,8 +8,8 @@ on:
 
 jobs:
   unit-py39:
-    name: ubuntu-latest (Python 3.9)
-    runs-on: ubuntu-latest
+    name: ubuntu-24.04 (Python 3.9)
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
