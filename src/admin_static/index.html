@@ -1,0 +1,503 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>ASTROLABE — GeminiWebMCP Local Admin</title>
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+  <!-- Login Gate (shown when unauthenticated) -->
+  <div id="login-gate" class="login-gate hidden" role="dialog" aria-labelledby="login-title">
+    <div class="login-card">
+      <div class="login-emblem">
+        <svg viewBox="0 0 64 64" width="48" height="48" aria-hidden="true">
+          <circle cx="32" cy="32" r="28" fill="none" stroke="#4A4228" stroke-width="1"/>
+          <circle cx="32" cy="32" r="20" fill="none" stroke="#D4AF37" stroke-width="1.25" stroke-dasharray="4 3"/>
+          <circle cx="32" cy="32" r="8" fill="none" stroke="#D4AF37" stroke-width="1.5"/>
+          <polygon points="32,12 36,16 32,20 28,16" fill="#D4AF37"/>
+          <line x1="32" y1="2" x2="32" y2="62" stroke="#272A34" stroke-width="0.75"/>
+          <line x1="2" y1="32" x2="62" y2="32" stroke="#272A34" stroke-width="0.75"/>
+        </svg>
+      </div>
+      <h1 id="login-title" class="ceremonial-title">ASTROLABE</h1>
+      <p class="login-subtitle mono">SEALED LOOPBACK CONTROL · 127.0.0.1</p>
+      <form id="login-form" class="login-form" autocomplete="off">
+        <label for="owner-code-input" class="field-label mono">HOST OWNER CODE</label>
+        <input id="owner-code-input" name="owner_code" type="password" class="input-field mono" placeholder="Enter owner_code" required>
+        <div id="login-error" class="alert-error mono hidden" role="alert"></div>
+        <button type="submit" class="btn btn-brass btn-full ceremonial">UNLOCK SESSION</button>
+      </form>
+      <p class="login-footnote mono">Zero external requests · HttpOnly SameSite=Strict · CSRF guarded</p>
+    </div>
+  </div>
+
+  <!-- Main Authenticated Shell -->
+  <div id="app-shell" class="app-shell hidden">
+    <!-- Top Header Bar -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand">
+          <svg class="brand-icon" viewBox="0 0 28 28" width="22" height="22" aria-hidden="true">
+            <circle cx="14" cy="14" r="12" fill="none" stroke="#D4AF37" stroke-width="1.25"/>
+            <circle cx="14" cy="14" r="5" fill="none" stroke="#D4AF37" stroke-width="1"/>
+            <polygon points="14,2 16,5 14,8 12,5" fill="#D4AF37"/>
+            <polygon points="14,20 16,23 14,26 12,23" fill="#4A4228"/>
+            <polygon points="2,14 5,12 8,14 5,16" fill="#4A4228"/>
+            <polygon points="20,14 23,12 26,14 23,16" fill="#4A4228"/>
+          </svg>
+          <span class="brand-title ceremonial">ASTROLABE</span>
+        </div>
+        <div class="topbar-divider"></div>
+        <div class="server-switcher-wrap">
+          <label class="sr-only" for="mcp-switcher">MCP Server Selector</label>
+          <select id="mcp-switcher" class="select-field mono" aria-label="Select MCP server">
+            <option value="default">/mcp/default</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="topbar-center">
+        <div class="status-badge" id="badge-admin-sealed">
+          <span class="badge-dot dot-brass"></span>
+          <span class="mono" id="badge-admin-text">SEALED 127.0.0.1:8030 Local Only</span>
+        </div>
+        <div class="status-badge" id="badge-tunnel-isolated">
+          <span class="badge-dot dot-brass" id="dot-proxy"></span>
+          <span class="mono" id="badge-proxy-text">Port 8020 Tunnel Isolated</span>
+        </div>
+        <div class="status-badge" id="badge-bridge-health">
+          <span class="badge-dot dot-muted" id="dot-bridge"></span>
+          <span class="mono" id="badge-bridge-text">BRIDGE :8010</span>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <button id="widget-view-btn" type="button" class="btn btn-outline mono">WIDGET VIEW</button>
+        <button id="logout-btn" type="button" class="btn btn-brass-outline ceremonial">Lock Session</button>
+      </div>
+    </header>
+
+    <!-- Toast / Global Status Banner -->
+    <div id="global-toast" class="toast hidden mono" role="status" aria-live="polite"></div>
+
+    <!-- Main Split Two-Pane Workspace -->
+    <main id="workspace" class="workspace">
+      <!-- Left Pane: Concentric Astrolabe Dial & Telemetry Counters -->
+      <section class="pane pane-left" aria-label="Orbital Telemetry">
+        <div class="pane-header">
+          <h2 class="ceremonial-label">ORBITAL TELEMETRY</h2>
+          <span id="telemetry-epoch" class="mono text-brass">EPOCH —</span>
+        </div>
+
+        <div class="astrolabe-stage">
+          <svg id="astrolabe-svg" class="astrolabe-svg" viewBox="0 0 400 400" role="img" aria-label="Astrolabe Gateway and Bridge Dial">
+            <defs>
+              <filter id="brass-glow" x="-30%" y="-30%" width="160%" height="160%">
+                <feGaussianBlur stdDeviation="3" result="blur"/>
+                <feComposite in="SourceGraphic" in2="blur" operator="over"/>
+              </filter>
+            </defs>
+            <!-- Sacred Geometry Crosshairs -->
+            <line x1="200" y1="16" x2="200" y2="384" stroke="#272A34" stroke-width="0.75" stroke-dasharray="2 4"/>
+            <line x1="16" y1="200" x2="384" y2="200" stroke="#272A34" stroke-width="0.75" stroke-dasharray="2 4"/>
+            <circle cx="200" cy="200" r="184" fill="none" stroke="#272A34" stroke-width="0.6"/>
+
+            <!-- Outer Ring: 8020 Public OAuth Gateway -->
+            <circle id="ring-outer-base" cx="200" cy="200" r="160" fill="none" stroke="#4A4228" stroke-width="1"/>
+            <circle id="ring-outer-arc" cx="200" cy="200" r="160" fill="none" stroke="#D4AF37" stroke-width="2"
+                    stroke-dasharray="251 1005" stroke-dashoffset="0" transform="rotate(-90 200 200)"/>
+
+            <!-- Outer Ring Labels -->
+            <text id="svg-outer-label" x="200" y="28" text-anchor="middle" fill="#F3F4F6" class="svg-mono-label">8020 · OAUTH GATEWAY</text>
+            <text id="svg-outer-sublabel" x="200" y="384" text-anchor="middle" fill="#D4AF37" class="svg-mono-sub">PROXY STANDBY · 0 PENDING</text>
+
+            <!-- 8 Subtle Handshake Nodes on Outer Ring -->
+            <g id="svg-handshake-nodes" fill="#12141A" stroke="#4A4228" stroke-width="1.25">
+              <circle cx="200" cy="40" r="4"/>
+              <circle cx="313.1" cy="86.9" r="3.5"/>
+              <circle cx="360" cy="200" r="3.5"/>
+              <circle cx="313.1" cy="313.1" r="3.5"/>
+              <circle cx="200" cy="360" r="3.5"/>
+              <circle cx="86.9" cy="313.1" r="3.5"/>
+              <circle cx="40" cy="200" r="3.5"/>
+              <circle cx="86.9" cy="86.9" r="3.5"/>
+            </g>
+
+            <!-- Inner Ring: 8010 Protected Loopback Bridge -->
+            <circle id="ring-inner-base" cx="200" cy="200" r="96" fill="none" stroke="#4A4228" stroke-width="1.25"/>
+            <circle cx="200" cy="200" r="88" fill="none" stroke="#272A34" stroke-width="0.75" stroke-dasharray="4 4"/>
+            <text id="svg-core-title" x="200" y="186" text-anchor="middle" fill="#F3F4F6" class="svg-serif-core">BRIDGE</text>
+            <text id="svg-core-addr" x="200" y="205" text-anchor="middle" fill="#9CA3AF" class="svg-mono-core">127.0.0.1:8010</text>
+            <text id="svg-core-state" x="200" y="222" text-anchor="middle" fill="#D4AF37" class="svg-mono-tiny">LOOPBACK SEALED</text>
+
+            <!-- Dynamic 0..N-1 Worker Satellite Runes (populated via polar coordinates in app.js) -->
+            <g id="svg-worker-runes"></g>
+          </svg>
+        </div>
+
+        <!-- Bottom Telemetry Counters -->
+        <div class="kpi-strip">
+          <div class="kpi-cell">
+            <div class="kpi-label mono">Active Sessions</div>
+            <div id="kpi-sessions" class="kpi-value mono">00</div>
+          </div>
+          <div class="kpi-cell">
+            <div class="kpi-label mono">Pool Capacity</div>
+            <div id="kpi-capacity" class="kpi-value mono text-brass">0 / 0</div>
+          </div>
+          <div class="kpi-cell">
+            <div class="kpi-label mono">Polling Status</div>
+            <div id="kpi-polling" class="kpi-value mono text-brass">LIVE</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Right Pane: 4 Administration Tabs -->
+      <section class="pane pane-right" aria-label="Administration Console">
+        <nav class="tab-bar" role="tablist" aria-label="Administration Tabs">
+          <button class="tab-btn active ceremonial" role="tab" aria-selected="true" data-tab="workers" type="button">Workers &amp; Wire Log</button>
+          <button class="tab-btn ceremonial" role="tab" aria-selected="false" data-tab="servers" type="button">MCP Servers</button>
+          <button class="tab-btn ceremonial" role="tab" aria-selected="false" data-tab="oauth" type="button">OAuth &amp; Clients <span id="tab-oauth-badge" class="pill-count hidden">0</span></button>
+          <button class="tab-btn ceremonial" role="tab" aria-selected="false" data-tab="tester" type="button">Endpoint Tester</button>
+        </nav>
+
+        <!-- TAB 1: Workers & Wire Log -->
+        <div id="panel-workers" class="tab-panel" role="tabpanel">
+          <div class="section-block">
+            <div class="section-head">
+              <h3 class="ceremonial-label">DYNAMIC WORKER SLOTS</h3>
+              <span id="workers-meta" class="mono text-muted">/mcp/default · 0 slots</span>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table mono">
+                <thead>
+                  <tr>
+                    <th>Slot</th>
+                    <th>PID</th>
+                    <th>State</th>
+                    <th>In-Flight</th>
+                    <th>Streams</th>
+                    <th>Last RPC Age</th>
+                    <th>Requests</th>
+                    <th>Restarts</th>
+                    <th>Protocol</th>
+                  </tr>
+                </thead>
+                <tbody id="workers-tbody">
+                  <tr><td colspan="9" class="empty-cell">Waiting for bridge telemetry...</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="section-block">
+            <div class="section-head">
+              <h3 class="ceremonial-label">ACTIVE SESSIONS</h3>
+              <span id="sessions-meta" class="mono text-muted">0 active</span>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table mono">
+                <thead>
+                  <tr>
+                    <th>Session (Masked)</th>
+                    <th>Worker</th>
+                    <th>Age</th>
+                    <th>Idle</th>
+                    <th>SSE Queues</th>
+                  </tr>
+                </thead>
+                <tbody id="sessions-tbody">
+                  <tr><td colspan="5" class="empty-cell">No active sessions</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="section-block log-section">
+            <div class="section-head log-controls-head">
+              <h3 class="ceremonial-label">RAW WIRE LOG</h3>
+              <div class="log-toolbar">
+                <div class="segmented" role="group" aria-label="Log source filter">
+                  <button class="seg-btn active mono" data-log-service="all" type="button">All</button>
+                  <button class="seg-btn mono" data-log-service="bridge" type="button">Bridge</button>
+                  <button class="seg-btn mono" data-log-service="proxy" type="button">Proxy</button>
+                </div>
+                <select id="log-level-filter" class="select-sm mono" aria-label="Log level filter">
+                  <option value="">All Levels</option>
+                  <option value="INFO">INFO</option>
+                  <option value="WARN">WARN</option>
+                  <option value="ERROR">ERROR</option>
+                </select>
+                <input id="log-search-input" type="search" class="input-sm mono" placeholder="Search logs..." aria-label="Search logs">
+                <button id="pause-polling-btn" type="button" class="btn btn-outline-sm mono">Pause Polling</button>
+                <button id="clear-logs-btn" type="button" class="btn btn-outline-sm mono">Clear</button>
+              </div>
+            </div>
+            <div id="wire-log-stream" class="wire-log mono" aria-live="off">
+              <div class="empty-cell">Awaiting live bridge &amp; proxy log entries...</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- TAB 2: MCP Servers -->
+        <div id="panel-servers" class="tab-panel hidden" role="tabpanel">
+          <div class="section-head">
+            <h3 class="ceremonial-label">REGISTERED MCP SERVERS</h3>
+            <div class="action-row">
+              <button id="btn-new-server" type="button" class="btn btn-outline-sm mono">+ New Server</button>
+              <button id="btn-toggle-import" type="button" class="btn btn-outline-sm mono">Import mcpServers JSON</button>
+              <button id="btn-reload-bridge" type="button" class="btn btn-brass-outline-sm mono">Reload Bridge</button>
+            </div>
+          </div>
+
+          <div id="servers-reload-banner" class="banner hidden mono"></div>
+
+          <!-- Import mcpServers JSON Panel -->
+          <div id="import-panel" class="card-panel hidden">
+            <div class="section-head">
+              <h4 class="ceremonial-label">IMPORT MCPSERVERS JSON</h4>
+              <button id="btn-close-import" type="button" class="btn btn-outline-sm mono">Close</button>
+            </div>
+            <p class="help-text mono">Paste a Claude Desktop or Cursor <code>{"mcpServers": {...}}</code> JSON object.</p>
+            <textarea id="import-json-input" class="textarea-field mono" rows="7" placeholder='{"mcpServers": {"my-server": {"command": "npx", "args": ["-y", "example-mcp"]}}}'></textarea>
+            <div class="form-row-inline">
+              <label class="field-label mono" for="import-mode">Mode</label>
+              <select id="import-mode" class="select-sm mono">
+                <option value="merge">Merge with existing</option>
+                <option value="replace">Replace entire registry</option>
+              </select>
+              <button id="btn-import-preview" type="button" class="btn btn-outline-sm mono">Preview (Dry-Run)</button>
+              <button id="btn-import-apply" type="button" class="btn btn-brass-sm ceremonial">Import &amp; Hot-Reload</button>
+            </div>
+            <div id="import-result" class="mono help-text hidden"></div>
+          </div>
+
+          <!-- Server List -->
+          <div id="servers-list" class="servers-list"></div>
+
+          <!-- Add / Edit Server Form -->
+          <form id="server-form" class="card-panel" autocomplete="off">
+            <div class="section-head">
+              <h4 id="server-form-title" class="ceremonial-label">ADD / EDIT MCP SERVER</h4>
+              <span id="server-form-mode-badge" class="badge-tag mono">CREATE</span>
+            </div>
+            <div class="form-grid">
+              <div class="form-group">
+                <label class="field-label mono" for="srv-id">Server ID (/mcp/&lt;id&gt;)</label>
+                <input id="srv-id" type="text" class="input-field mono" placeholder="e.g. desktop-commander" required>
+              </div>
+              <div class="form-group">
+                <label class="field-label mono" for="srv-command">Command</label>
+                <input id="srv-command" type="text" class="input-field mono" placeholder="e.g. npx or /usr/bin/node" required>
+              </div>
+              <div class="form-group form-span-2">
+                <label class="field-label mono" for="srv-args">Arguments (one per line)</label>
+                <textarea id="srv-args" class="textarea-field mono" rows="3" placeholder="-y&#10;@wonderwhy-er/desktop-commander"></textarea>
+              </div>
+              <div class="form-group">
+                <label class="field-label mono" for="srv-cwd">Working Directory (cwd, optional)</label>
+                <input id="srv-cwd" type="text" class="input-field mono" placeholder="/path/to/workspace">
+              </div>
+              <div class="form-group">
+                <label class="field-label mono" for="srv-description">Description (optional)</label>
+                <input id="srv-description" type="text" class="input-field mono" placeholder="Short description">
+              </div>
+              <div class="form-group">
+                <label class="field-label mono" for="srv-pool-size">Pool Size</label>
+                <input id="srv-pool-size" type="number" min="1" max="64" value="4" class="input-field mono">
+              </div>
+              <div class="form-group">
+                <label class="field-label mono" for="srv-idle-ttl">Idle TTL (seconds)</label>
+                <input id="srv-idle-ttl" type="number" min="0" step="1" value="300" class="input-field mono">
+              </div>
+            </div>
+
+            <div class="checkbox-row mono">
+              <label class="check-label"><input id="srv-enabled" type="checkbox" checked> Enabled</label>
+              <label class="check-label"><input id="srv-default" type="checkbox"> Set as Default Server</label>
+            </div>
+
+            <div class="env-editor">
+              <div class="section-head">
+                <span class="field-label mono">ENVIRONMENT VARIABLES (MASKED AT REST · 0600)</span>
+                <button id="btn-add-env" type="button" class="btn btn-outline-sm mono">+ Add Env Var</button>
+              </div>
+              <div id="env-rows" class="env-rows"></div>
+            </div>
+
+            <div class="form-actions">
+              <button type="submit" class="btn btn-brass ceremonial">Save &amp; Hot-Reload</button>
+              <button id="btn-reset-server-form" type="button" class="btn btn-outline mono">Reset</button>
+            </div>
+          </form>
+        </div>
+
+        <!-- TAB 3: OAuth & Clients -->
+        <div id="panel-oauth" class="tab-panel hidden" role="tabpanel">
+          <div class="section-head">
+            <h3 class="ceremonial-label">OAUTH COVENANTS &amp; CLIENTS</h3>
+            <div class="action-row">
+              <span id="oauth-source-badge" class="badge-tag mono">SOURCE: PROXY</span>
+              <button id="btn-refresh-oauth" type="button" class="btn btn-outline-sm mono">Refresh</button>
+              <button id="btn-revoke-all-tokens" type="button" class="btn btn-eclipse-sm mono">Revoke All Tokens</button>
+            </div>
+          </div>
+
+          <div id="oauth-redirect-banner" class="banner hidden mono"></div>
+
+          <!-- Pending OAuth Covenant Tarot Cards -->
+          <div class="section-block">
+            <div class="section-head">
+              <h4 class="ceremonial-label">PENDING OAUTH COVENANTS</h4>
+              <span id="oauth-pending-count" class="mono text-brass">0 pending</span>
+            </div>
+            <div id="oauth-pending-grid" class="covenant-grid">
+              <div class="empty-cell mono">No pending OAuth authorization requests.</div>
+            </div>
+          </div>
+
+          <!-- Registered OAuth Clients -->
+          <div class="section-block">
+            <div class="section-head">
+              <h4 class="ceremonial-label">REGISTERED OAUTH CLIENTS</h4>
+              <span id="oauth-clients-count" class="mono text-muted">0 clients</span>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table mono">
+                <thead>
+                  <tr>
+                    <th>Client</th>
+                    <th>Auth Method</th>
+                    <th>Secret</th>
+                    <th>Redirect URIs</th>
+                    <th>Action</th>
+                  </tr>
+                </thead>
+                <tbody id="oauth-clients-tbody">
+                  <tr><td colspan="5" class="empty-cell">No registered clients</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- Active Access & Refresh Tokens -->
+          <div class="section-block">
+            <div class="section-head">
+              <h4 class="ceremonial-label">ACTIVE ACCESS &amp; REFRESH TOKENS</h4>
+              <span id="oauth-tokens-count" class="mono text-muted">0 tokens</span>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table mono">
+                <thead>
+                  <tr>
+                    <th>Token Preview</th>
+                    <th>Type</th>
+                    <th>Client</th>
+                    <th>Resource</th>
+                    <th>Scope</th>
+                    <th>Expiry</th>
+                    <th>Action</th>
+                  </tr>
+                </thead>
+                <tbody id="oauth-tokens-tbody">
+                  <tr><td colspan="7" class="empty-cell">No active tokens</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <!-- TAB 4: Endpoint Tester -->
+        <div id="panel-tester" class="tab-panel hidden" role="tabpanel">
+          <div class="section-head">
+            <h3 class="ceremonial-label">MCP ENDPOINT TESTER</h3>
+            <span id="tester-endpoint-preview" class="mono text-brass">127.0.0.1:8010/mcp/default</span>
+          </div>
+
+          <div class="card-panel tester-controls">
+            <div class="form-grid">
+              <div class="form-group">
+                <label class="field-label mono" for="tester-target">Target Service</label>
+                <div class="segmented" role="group" aria-label="Test Target">
+                  <button class="seg-btn active mono" data-test-target="bridge" type="button">Local Bridge :8010</button>
+                  <button class="seg-btn mono" data-test-target="proxy" type="button">Local Proxy :8020</button>
+                </div>
+              </div>
+              <div class="form-group">
+                <label class="field-label mono" for="tester-protocol">Protocol Version</label>
+                <input id="tester-protocol" type="text" class="input-field mono" value="2025-03-26">
+              </div>
+              <div class="form-group">
+                <label class="field-label mono" for="tester-accept">Accept Header</label>
+                <select id="tester-accept" class="select-field mono">
+                  <option value="application/json, text/event-stream">application/json, text/event-stream</option>
+                  <option value="application/json">application/json</option>
+                  <option value="text/event-stream">text/event-stream</option>
+                </select>
+              </div>
+              <div class="form-group tester-run-wrap">
+                <button id="btn-run-smoke" type="button" class="btn btn-brass ceremonial">Run Smoke Test (initialize + tools/list)</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Guarded tools/call Section -->
+          <div class="card-panel">
+            <div class="section-head">
+              <h4 class="ceremonial-label">DISCOVERED TOOLS &amp; GUARDED CALL</h4>
+              <span id="tester-tools-count" class="mono text-muted">0 tools discovered</span>
+            </div>
+            <div class="form-grid">
+              <div class="form-group">
+                <label class="field-label mono" for="tester-tool-select">Tool Name</label>
+                <select id="tester-tool-select" class="select-field mono">
+                  <option value="">-- Run Smoke Test to discover tools --</option>
+                </select>
+              </div>
+              <div class="form-group">
+                <label class="field-label mono" for="tester-tool-args">Arguments (JSON object)</label>
+                <textarea id="tester-tool-args" class="textarea-field mono" rows="2">{}</textarea>
+              </div>
+            </div>
+            <div class="form-row-inline">
+              <label class="check-label mono">
+                <input id="tester-confirm-call" type="checkbox">
+                I confirm executing <code>tools/call</code> on this MCP server (may have host side effects)
+              </label>
+              <button id="btn-run-tool-call" type="button" class="btn btn-brass-outline-sm ceremonial">Call Selected Tool</button>
+            </div>
+          </div>
+
+          <!-- Protocol Lifecycle Timeline + Redacted Inspector -->
+          <div class="tester-results-grid">
+            <div class="section-block">
+              <div class="section-head">
+                <h4 class="ceremonial-label">PROTOCOL LIFECYCLE TIMELINE</h4>
+                <span id="tester-cleanup-badge" class="badge-tag mono hidden">SESSION CLEANED</span>
+              </div>
+              <div id="tester-steps-list" class="steps-list mono">
+                <div class="empty-cell">Click "Run Smoke Test" to execute MCP handshake &amp; cleanup.</div>
+              </div>
+            </div>
+
+            <div class="section-block">
+              <div class="section-head">
+                <h4 class="ceremonial-label">REDACTED JSON-RPC INSPECTOR</h4>
+                <div class="segmented" role="group" aria-label="Inspector view">
+                  <button class="seg-btn active mono" data-inspector-tab="response" type="button">Response</button>
+                  <button class="seg-btn mono" data-inspector-tab="request" type="button">Request</button>
+                  <button class="seg-btn mono" data-inspector-tab="headers" type="button">Headers</button>
+                </div>
+              </div>
+              <pre id="tester-inspector-body" class="inspector-pre mono">Select a lifecycle step to inspect redacted payloads and headers.</pre>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/static/app.js" defer></script>
+</body>
+</html>
