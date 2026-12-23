@@ -28,9 +28,12 @@ Env:
   MCP_INIT_TIMEOUT         (default 60, seconds for child initialize handshake)
   MCP_SESSION_TIMEOUT      (default 1800, idle virtual session TTL in seconds)
   MCP_MAX_SESSIONS         (default 256, max virtual sessions in memory)
+  MCP_MAX_SSE_STREAMS      (default 16, max concurrent GET /mcp SSE streams; < MCP_MAX_CONNECTIONS)
   MCP_SSE_KEEPALIVE        (default 25, SSE comment keepalive interval in seconds)
   MCP_BRIDGE_CLIENT_TIMEOUT (default 30, client socket timeout in seconds)
   MCP_MAX_BODY_BYTES       (default 4194304, max HTTP request body size in bytes)
+  MCP_MAX_STDIO_LINE_BYTES (default 4194304, max bytes per line read from child stdout)
+  MCP_MAX_BATCH_SIZE       (default 64, max JSON-RPC messages per POST batch)
   MCP_LOG_MAX_BYTES        (default 10485760, rotate MCP_LOG_FILE after this many bytes)
 """
 import glob
@@ -114,10 +117,131 @@ INIT_TIMEOUT = _env_float("MCP_INIT_TIMEOUT", 60.0, minimum=1.0)
 SESSION_TIMEOUT = _env_float("MCP_SESSION_TIMEOUT", 1800.0, minimum=1.0)
 MAX_SESSIONS = _env_int("MCP_MAX_SESSIONS", 256, minimum=1)
 MAX_CONNECTIONS = _env_int("MCP_MAX_CONNECTIONS", 64, minimum=4)
+MAX_SSE_STREAMS = _env_int("MCP_MAX_SSE_STREAMS", 16, minimum=1, maximum=max(1, MAX_CONNECTIONS - 1))
 SSE_KEEPALIVE = _env_float("MCP_SSE_KEEPALIVE", 25.0, minimum=1.0)
 CLIENT_SOCKET_TIMEOUT = _env_float("MCP_BRIDGE_CLIENT_TIMEOUT", 30.0, minimum=0.0)
 MAX_BODY_BYTES = _env_int("MCP_MAX_BODY_BYTES", 4 * 1024 * 1024, minimum=1024)
+MAX_STDIO_LINE_BYTES = _env_int("MCP_MAX_STDIO_LINE_BYTES", 4 * 1024 * 1024, minimum=1024)
+MAX_BATCH_SIZE = _env_int("MCP_MAX_BATCH_SIZE", 64, minimum=1)
 _HEX_CHUNK_RE = re.compile(rb"^[0-9a-fA-F]{1,8}$")
+
+_CHILD_ENV_STRIP_PREFIXES = (
+    "MCP_BRIDGE_",
+    "MCP_PROXY_",
+    "MCP_OAUTH_",
+    "MCP_OWNER_",
+    "MCP_AUTH_",
+    "MCP_UPSTREAM_",
+)
+_CHILD_ENV_STRIP_EXACT = frozenset({
+    "MCP_ALLOW_REMOTE",
+    "MCP_PUBLIC_HOST",
+    "MCP_ACCESS_TTL",
+    "MCP_REFRESH_TTL",
+    "MCP_REFRESH_ROTATE",
+    "MCP_TRUSTED_REDIRECT_HOSTS",
+    "MCP_CHILD_CMD",
+    "MCP_CHILD_POOL_SIZE",
+    "MCP_CHILD_IDLE_TTL",
+    "MCP_WORKER_ACTIVE_WINDOW",
+    "MCP_RPC_TIMEOUT",
+    "MCP_INIT_TIMEOUT",
+    "MCP_SESSION_TIMEOUT",
+    "MCP_MAX_SESSIONS",
+    "MCP_MAX_CONNECTIONS",
+    "MCP_MAX_SSE_STREAMS",
+    "MCP_MAX_BATCH_SIZE",
+    "MCP_MAX_STDIO_LINE_BYTES",
+    "MCP_SSE_KEEPALIVE",
+    "MCP_MAX_BODY_BYTES",
+    "MCP_LOG_FILE",
+    "MCP_LOG_MAX_BYTES",
+    "MCP_DC_VERSION",
+    "MCP_PROTOCOL_VERSION",
+    "MCP_TOKEN",
+    "MCP_SECRET",
+})
+
+
+def _sanitized_child_env(base_env=None):
+    """Return a copy of the environment with sensitive bridge/proxy vars stripped."""
+    src = os.environ if base_env is None else base_env
+    return {
+        k: v
+        for k, v in src.items()
+        if not (
+            k.upper().startswith(_CHILD_ENV_STRIP_PREFIXES)
+            or k.upper() in _CHILD_ENV_STRIP_EXACT
+        )
+    }
+
+
+def _iter_bounded_lines(stream, max_bytes, chunk_size=65536):
+    """Yield (line_bytes, oversized) from a binary stream without unbounded buffering.
+
+    Reads in chunks (avoiding 1-byte readline syscalls on unbuffered pipes).
+    If a line exceeds max_bytes before a newline or EOF, yields (prefix_bytes, True)
+    immediately; if the caller keeps iterating, remaining bytes until the next '\\n'
+    are discarded in O(1) memory.
+    """
+    read_fn = getattr(stream, "read1", None) or stream.read
+    limit = max(1, int(max_bytes))
+    read_size = max(1, min(int(chunk_size), max(4096, limit)))
+    buf = bytearray()
+    discarding = False
+
+    while True:
+        chunk = read_fn(read_size)
+        if not chunk:
+            if not discarding and buf:
+                yield bytes(buf), False
+            return
+
+        pos = 0
+        n = len(chunk)
+        while pos < n:
+            if discarding:
+                nl = chunk.find(b"\n", pos)
+                if nl == -1:
+                    break
+                discarding = False
+                pos = nl + 1
+                continue
+
+            nl = chunk.find(b"\n", pos)
+            if nl != -1:
+                seg_len = nl - pos + 1
+                if len(buf) + seg_len > limit:
+                    take = max(0, limit - len(buf))
+                    if take:
+                        buf.extend(chunk[pos:pos + take])
+                    line = bytes(buf)
+                    buf.clear()
+                    pos = nl + 1
+                    yield line, True
+                else:
+                    if buf:
+                        buf.extend(chunk[pos:nl + 1])
+                        line = bytes(buf)
+                        buf.clear()
+                    else:
+                        line = chunk[pos:nl + 1]
+                    pos = nl + 1
+                    yield line, False
+            else:
+                rem = n - pos
+                if len(buf) + rem > limit:
+                    take = max(0, limit - len(buf))
+                    if take:
+                        buf.extend(chunk[pos:pos + take])
+                    line = bytes(buf)
+                    buf.clear()
+                    discarding = True
+                    yield line, True
+                    break
+                else:
+                    buf.extend(chunk[pos:])
+                    break
 
 
 def _ct_eq(a, b):
@@ -815,7 +939,12 @@ class MCPChildWorker:
             def _do_write():
                 try:
                     proc.stdin.write(raw)
-                    proc.stdin.flush()
+                    try:
+                        proc.stdin.flush()
+                    except ValueError:
+                        # Child may exit and _stdout_loop may close pipes right after write().
+                        if proc.poll() is None:
+                            raise
                 except Exception as exc:
                     err_box.append(exc)
                 finally:
@@ -832,8 +961,13 @@ class MCPChildWorker:
             self._stdin_lock.release()
 
     def _stdout_loop(self, proc):
+        fail_reason = None
         try:
-            for raw_line in proc.stdout:
+            for raw_line, oversized in _iter_bounded_lines(proc.stdout, MAX_STDIO_LINE_BYTES):
+                if oversized:
+                    fail_reason = f"MCP child stdout line exceeded {MAX_STDIO_LINE_BYTES} bytes"
+                    _log(f"worker[{self.slot_id}] {fail_reason}; terminating child (pid={proc.pid})")
+                    break
                 line = raw_line.decode("utf-8", errors="replace").strip()
                 if not line:
                     continue
@@ -880,6 +1014,8 @@ class MCPChildWorker:
         except Exception as e:
             _log(f"worker[{self.slot_id}] stdout reader error: {e}")
         finally:
+            if fail_reason is not None and proc.poll() is None:
+                _kill_proc_tree(proc)
             try:
                 proc.wait(timeout=1)
             except Exception:
@@ -888,7 +1024,7 @@ class MCPChildWorker:
                 _kill_proc_tree(proc)
             rc = proc.poll()
             _log(f"worker[{self.slot_id}] child process exited (pid={proc.pid}, rc={rc})")
-            self._fail_proc_pending(proc, f"MCP child process exited (rc={rc})")
+            self._fail_proc_pending(proc, fail_reason or f"MCP child process exited (rc={rc})")
             _close_proc_pipes(proc)
             with self._pending_lock:
                 if self._proc is proc:
@@ -897,10 +1033,12 @@ class MCPChildWorker:
 
     def _stderr_loop(self, proc):
         try:
-            for raw_line in proc.stderr:
+            stderr_limit = min(65536, MAX_STDIO_LINE_BYTES)
+            for raw_line, oversized in _iter_bounded_lines(proc.stderr, stderr_limit):
                 line = raw_line.decode("utf-8", errors="replace").rstrip()
                 if line:
-                    _log(f"worker[{self.slot_id}] child stderr: {line[:300]}")
+                    suffix = " [truncated]" if oversized else ""
+                    _log(f"worker[{self.slot_id}] child stderr: {line[:300]}{suffix}")
         except Exception:
             pass
 
@@ -943,6 +1081,8 @@ class MCPChildWorker:
                     state = self._proc_states.get(proc)
                     if state:
                         state["pending"].pop(iid, None)
+                if ev.is_set() and "resp" in box:
+                    return box["resp"]
                 raise RuntimeError(f"failed writing to child: {e}") from e
             if not ev.wait(timeout):
                 with self._pending_lock:
@@ -1005,6 +1145,7 @@ class MCPChildWorker:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 bufsize=0,
+                env=_sanitized_child_env(),
             )
             if os.name == "nt":
                 popen_kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -1220,12 +1361,29 @@ class BridgeServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, server_address, handler_cls, sessions, pool, bridge_token=None, max_connections=None):
+    def __init__(
+        self,
+        server_address,
+        handler_cls,
+        sessions,
+        pool,
+        bridge_token=None,
+        max_connections=None,
+        max_sse_streams=None,
+    ):
         self.sessions = sessions
         self.pool = pool
         self.bridge_token = _ensure_bridge_token() if bridge_token is None else bridge_token
         cap = MAX_CONNECTIONS if max_connections is None else max(1, int(max_connections))
         self._conn_sem = threading.BoundedSemaphore(cap)
+        sse_limit = max(1, cap - 1)
+        sse_cap = (
+            min(MAX_SSE_STREAMS, sse_limit)
+            if max_sse_streams is None
+            else min(max(1, int(max_sse_streams)), sse_limit)
+        )
+        self._max_sse_streams = sse_cap
+        self._sse_sem = threading.BoundedSemaphore(sse_cap)
         super().__init__(server_address, handler_cls)
 
     def process_request(self, request, client_address):
@@ -1423,10 +1581,21 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 "jsonrpc": "2.0", "id": None,
                 "error": {"code": -32001, "message": "Session not found"},
             })
+        if not self.server._sse_sem.acquire(blocking=False):
+            return self._send_json(
+                503,
+                {
+                    "jsonrpc": "2.0", "id": None,
+                    "error": {"code": -32004, "message": "Too many concurrent SSE streams"},
+                },
+                extra_headers={"Retry-After": "5"},
+            )
         worker = self.server.pool.worker(worker_id)
         q = _SSEStream(maxsize=64)
-        worker.begin_stream()
+        stream_started = False
         try:
+            worker.begin_stream()
+            stream_started = True
             if not self.server.sessions.add_sse_queue(sid, q):
                 return self._send_json(404, {
                     "jsonrpc": "2.0", "id": None,
@@ -1456,9 +1625,11 @@ class BridgeHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
             pass
         finally:
-            worker.end_stream()
+            if stream_started:
+                worker.end_stream()
             q.close()
             self.server.sessions.remove_sse_queue(sid, q)
+            self.server._sse_sem.release()
 
     def do_DELETE(self):
         if not self._check_request_security(require_token=True):
@@ -1507,7 +1678,20 @@ class BridgeHandler(BaseHTTPRequestHandler):
 
         is_batch = isinstance(payload, list)
         if is_batch:
-            if not payload or not all(isinstance(m, dict) for m in payload):
+            if not payload:
+                return self._send_json(400, {
+                    "jsonrpc": "2.0", "id": None,
+                    "error": {"code": -32600, "message": "Invalid Request"},
+                })
+            if len(payload) > MAX_BATCH_SIZE:
+                return self._send_json(400, {
+                    "jsonrpc": "2.0", "id": None,
+                    "error": {
+                        "code": -32600,
+                        "message": f"Batch size exceeds maximum ({MAX_BATCH_SIZE})",
+                    },
+                })
+            if not all(isinstance(m, dict) for m in payload):
                 return self._send_json(400, {
                     "jsonrpc": "2.0", "id": None,
                     "error": {"code": -32600, "message": "Invalid Request"},

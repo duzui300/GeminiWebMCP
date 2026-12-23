@@ -69,6 +69,21 @@ for raw in sys.stdin:
         resp = {"jsonrpc": "2.0", "id": mid, "result": {"ok": True}}
         sys.stdout.write(json.dumps(resp) + "\n")
         sys.stdout.flush()
+    elif method == "env":
+        resp = {"jsonrpc": "2.0", "id": mid, "result": {"env": dict(__import__("os").environ)}}
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+    elif method == "oversized_stdout":
+        size = int((msg.get("params") or {}).get("size", 8192))
+        sys.stdout.write("x" * size + "\n")
+        sys.stdout.flush()
+    elif method == "oversized_stderr":
+        size = int((msg.get("params") or {}).get("size", 8192))
+        sys.stderr.write("e" * size + "\n")
+        sys.stderr.flush()
+        resp = {"jsonrpc": "2.0", "id": mid, "result": {"ok": True}}
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
     elif mid is not None:
         resp = {"jsonrpc": "2.0", "id": mid, "result": {"echo": method}}
         sys.stdout.write(json.dumps(resp) + "\n")
@@ -83,7 +98,15 @@ def _mock_cmd(delay_init=0.0):
 class BridgeUnitTests(unittest.TestCase):
     BRIDGE_TOKEN = "unit-test-bridge-token-123456"
 
-    def _start_bridge(self, pool_size=2, idle_ttl=60.0, delay_init=0.0, bridge_token=None):
+    def _start_bridge(
+        self,
+        pool_size=2,
+        idle_ttl=60.0,
+        delay_init=0.0,
+        bridge_token=None,
+        max_connections=None,
+        max_sse_streams=None,
+    ):
         sessions = bridge.SessionManager()
         pool = bridge.MCPChildPool(
             sessions,
@@ -92,7 +115,15 @@ class BridgeUnitTests(unittest.TestCase):
             cmd_resolver=lambda: _mock_cmd(delay_init),
         )
         tok = self.BRIDGE_TOKEN if bridge_token is None else bridge_token
-        srv = bridge.BridgeServer(("127.0.0.1", 0), bridge.BridgeHandler, sessions, pool, bridge_token=tok)
+        srv = bridge.BridgeServer(
+            ("127.0.0.1", 0),
+            bridge.BridgeHandler,
+            sessions,
+            pool,
+            bridge_token=tok,
+            max_connections=max_connections,
+            max_sse_streams=max_sse_streams,
+        )
         t = threading.Thread(target=srv.serve_forever, daemon=True)
         t.start()
         self.addCleanup(lambda: (srv.shutdown(), srv.server_close(), sessions.close_all(), pool.stop()))
@@ -563,6 +594,272 @@ class BridgeUnitTests(unittest.TestCase):
         ).encode()
         data = self._raw(port, bad_path)
         self.assertIn(b" 400", data.split(b"\r\n", 1)[0])
+
+    def test_sanitized_child_env_strips_sensitive_vars_and_preserves_runtime(self):
+        """Child process env strips bridge/proxy secrets while preserving standard OS vars."""
+        sample_env = {
+            "PATH": "/usr/bin:/bin",
+            "HOME": "/home/tester",
+            "USER": "tester",
+            "LANG": "en_US.UTF-8",
+            "TMPDIR": "/tmp",
+            "SystemRoot": "C:\\Windows",
+            "APPDATA": "C:\\Users\\tester\\AppData\\Roaming",
+            "LOCALAPPDATA": "C:\\Users\\tester\\AppData\\Local",
+            "MCP_BRIDGE_TOKEN": "super-secret-bridge-token",
+            "mcp_bridge_token_file": "/secret/path",
+            "MCP_PROXY_CONF": "/home/tester/.config/mcp-auth-proxy",
+            "MCP_OWNER_CODE": "owner-secret-code",
+            "MCP_OAUTH_CLIENT_SECRET": "oauth-secret",
+            "MCP_AUTH_SECRET": "auth-secret",
+            "MCP_ALLOW_REMOTE": "1",
+            "MCP_CHILD_CMD": "python -u child.py",
+        }
+        cleaned = bridge._sanitized_child_env(sample_env)
+        for keep in ("PATH", "HOME", "USER", "LANG", "TMPDIR", "SystemRoot", "APPDATA", "LOCALAPPDATA"):
+            self.assertEqual(cleaned.get(keep), sample_env[keep])
+        for strip in (
+            "MCP_BRIDGE_TOKEN",
+            "mcp_bridge_token_file",
+            "MCP_PROXY_CONF",
+            "MCP_OWNER_CODE",
+            "MCP_OAUTH_CLIENT_SECRET",
+            "MCP_AUTH_SECRET",
+            "MCP_ALLOW_REMOTE",
+            "MCP_CHILD_CMD",
+        ):
+            self.assertNotIn(strip, cleaned)
+
+        # End-to-end check with a real spawned MCP child process.
+        with mock.patch.dict(
+            os.environ,
+            {
+                "MCP_BRIDGE_TOKEN": "leaked-token-must-not-appear",
+                "MCP_OWNER_CODE": "leaked-owner-code",
+                "MCP_OAUTH_SECRET": "leaked-oauth-secret",
+                "MCP_PROXY_CONF": "/tmp/leaked-proxy-conf",
+                "TEST_SAFE_RUNTIME_VAR": "keep-me",
+            },
+            clear=False,
+        ):
+            sessions = bridge.SessionManager()
+            worker = bridge.MCPChildWorker(0, sessions, cmd_resolver=_mock_cmd)
+            self.addCleanup(worker.stop)
+            resp = worker.request({"jsonrpc": "2.0", "id": 1, "method": "env", "params": {}})
+            child_env = resp["result"]["env"]
+            self.assertNotIn("MCP_BRIDGE_TOKEN", child_env)
+            self.assertNotIn("MCP_OWNER_CODE", child_env)
+            self.assertNotIn("MCP_OAUTH_SECRET", child_env)
+            self.assertNotIn("MCP_PROXY_CONF", child_env)
+            self.assertEqual(child_env.get("TEST_SAFE_RUNTIME_VAR"), "keep-me")
+            self.assertTrue(child_env.get("PATH") or child_env.get("Path"))
+
+    def test_sse_stream_cap_enforced_and_released_on_disconnect(self):
+        """Global SSE stream cap stays below MAX_CONNECTIONS, returns 503 at cap, and releases cleanly."""
+        self.assertLess(bridge.MAX_SSE_STREAMS, bridge.MAX_CONNECTIONS)
+        srv, _, _ = self._start_bridge(pool_size=1, max_connections=6, max_sse_streams=99)
+        self.assertEqual(srv._max_sse_streams, 5)
+
+        srv2, _, _ = self._start_bridge(pool_size=1, max_connections=8, max_sse_streams=2)
+        port = srv2.server_address[1]
+        sids = []
+        for i in range(3):
+            st, hdrs, _ = self._req(port, "POST", "/mcp", {
+                "jsonrpc": "2.0", "id": i + 1, "method": "initialize", "params": {},
+            })
+            self.assertEqual(st, 200)
+            sids.append(hdrs["mcp-session-id"])
+
+        def open_sse(sid):
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("GET", "/mcp", headers={
+                "X-Bridge-Token": self.BRIDGE_TOKEN,
+                "Mcp-Session-Id": sid,
+                "Accept": "text/event-stream",
+            })
+            resp = conn.getresponse()
+            if resp.status == 200:
+                self.assertEqual(resp.fp.readline(), b": connected\n")
+                self.assertEqual(resp.fp.readline(), b"\n")
+            return conn, resp
+
+        conns = []
+        try:
+            with mock.patch.object(bridge, "SSE_KEEPALIVE", 0.05):
+                c1, r1 = open_sse(sids[0])
+                conns.append(c1)
+                self.assertEqual(r1.status, 200)
+
+                c2, r2 = open_sse(sids[1])
+                conns.append(c2)
+                self.assertEqual(r2.status, 200)
+
+                # Third concurrent SSE stream must be rejected with 503.
+                c3, r3 = open_sse(sids[2])
+                try:
+                    self.assertEqual(r3.status, 503)
+                    err_body = json.loads(r3.read().decode("utf-8"))
+                    self.assertEqual(err_body["error"]["code"], -32004)
+                finally:
+                    c3.close()
+
+                # Normal POST /mcp and /healthz must not be starved while SSE cap is full.
+                st, _, _ = self._req(port, "GET", "/healthz", include_token=False)
+                self.assertEqual(st, 200)
+                st, _, body = self._req(
+                    port, "POST", "/mcp",
+                    {"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {}},
+                    headers={"Mcp-Session-Id": sids[2]},
+                )
+                self.assertEqual(st, 200)
+                self.assertTrue(json.loads(body)["result"]["ok"])
+
+                # Deleting session 0 closes its SSE stream and releases a slot immediately.
+                st, _, _ = self._req(port, "DELETE", "/mcp", headers={"Mcp-Session-Id": sids[0]})
+                self.assertEqual(st, 200)
+                c1.close()
+
+                deadline = time.monotonic() + 3.0
+                c4 = None
+                while time.monotonic() < deadline:
+                    c_try, r_try = open_sse(sids[2])
+                    if r_try.status == 200:
+                        c4 = c_try
+                        conns.append(c4)
+                        break
+                    c_try.close()
+                    time.sleep(0.05)
+                self.assertIsNotNone(c4, "SSE slot was not released after session delete")
+
+                # Abrupt client socket disconnect releases slot on next keepalive write.
+                c2.close()
+                deadline = time.monotonic() + 3.0
+                c5 = None
+                while time.monotonic() < deadline:
+                    c_try, r_try = open_sse(sids[1])
+                    if r_try.status == 200:
+                        c5 = c_try
+                        conns.append(c5)
+                        break
+                    c_try.close()
+                    time.sleep(0.05)
+                self.assertIsNotNone(c5, "SSE slot was not released after client disconnect")
+        finally:
+            for c in conns:
+                try:
+                    c.close()
+                except Exception:
+                    pass
+
+    def test_iter_bounded_lines_chunking_and_oversized_handling(self):
+        """_iter_bounded_lines bounds memory per line and handles multi-chunk and oversized input."""
+        raw = b"ok1\n0123456789ABCDEF\nok2\n" + (b"Z" * 50) + b"\nlast"
+        out = list(bridge._iter_bounded_lines(io.BytesIO(raw), max_bytes=10, chunk_size=7))
+        self.assertEqual(
+            out,
+            [
+                (b"ok1\n", False),
+                (b"0123456789", True),
+                (b"ok2\n", False),
+                (b"ZZZZZZZZZZ", True),
+                (b"last", False),
+            ],
+        )
+
+    def test_oversized_stdio_line_terminates_runaway_child_and_recovers(self):
+        """Oversized child stdout line kills runaway child, fails RPC promptly, and recovers."""
+        sessions = bridge.SessionManager()
+        worker = bridge.MCPChildWorker(0, sessions, cmd_resolver=_mock_cmd)
+        self.addCleanup(worker.stop)
+
+        with mock.patch.object(bridge, "MAX_STDIO_LINE_BYTES", 1024):
+            proc, _ = worker.ensure_ready()
+            old_pid = proc.pid
+
+            # Oversized stderr line is truncated/drained without killing the healthy worker.
+            resp_err = worker.request(
+                {"jsonrpc": "2.0", "id": 1, "method": "oversized_stderr", "params": {"size": 4096}},
+                timeout=5.0,
+            )
+            self.assertTrue(resp_err["result"]["ok"])
+            self.assertTrue(worker.is_alive())
+
+            # Oversized stdout line terminates the runaway child and fails the pending RPC.
+            t0 = time.monotonic()
+            resp = worker.request(
+                {"jsonrpc": "2.0", "id": 2, "method": "oversized_stdout", "params": {"size": 4096}},
+                timeout=5.0,
+            )
+            self.assertLess(time.monotonic() - t0, 3.0)
+            self.assertEqual(resp["error"]["code"], -32002)
+            self.assertIn("exceeded", resp["error"]["message"])
+
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and worker._proc is not None:
+                time.sleep(0.05)
+            self.assertIsNone(worker._proc)
+
+            # Next request respawns a fresh worker and succeeds.
+            resp2 = worker.request(
+                {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {}},
+                timeout=5.0,
+            )
+            self.assertTrue(resp2["result"]["ok"])
+            self.assertNotEqual(resp2["result"]["pid"], old_pid)
+
+    def test_jsonrpc_batch_size_limit_enforced(self):
+        """POST /mcp rejects JSON-RPC batches exceeding MAX_BATCH_SIZE with 400 and -32600."""
+        srv, _, _ = self._start_bridge(pool_size=1)
+        port = srv.server_address[1]
+        st, hdrs, _ = self._req(port, "POST", "/mcp", {
+            "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {},
+        })
+        self.assertEqual(st, 200)
+        sid = hdrs["mcp-session-id"]
+
+        with mock.patch.object(bridge, "MAX_BATCH_SIZE", 3):
+            ok_batch = [{"jsonrpc": "2.0", "id": i, "method": "ping"} for i in range(3)]
+            st, _, body = self._req(port, "POST", "/mcp", ok_batch, headers={"Mcp-Session-Id": sid})
+            self.assertEqual(st, 200)
+            parsed = json.loads(body)
+            self.assertEqual(len(parsed), 3)
+
+            too_big = [{"jsonrpc": "2.0", "id": i, "method": "ping"} for i in range(4)]
+            st, _, body = self._req(port, "POST", "/mcp", too_big, headers={"Mcp-Session-Id": sid})
+            self.assertEqual(st, 400)
+            parsed = json.loads(body)
+            self.assertEqual(parsed["error"]["code"], -32600)
+            self.assertIn("Batch size exceeds maximum", parsed["error"]["message"])
+
+    def test_stdin_flush_race_when_child_exits_returns_jsonrpc_error(self):
+        """Race: _stdout_loop closing pipes before stdin.flush() returns -32002 instead of raising."""
+        sessions = bridge.SessionManager()
+        worker = bridge.MCPChildWorker(0, sessions, cmd_resolver=_mock_cmd)
+        self.addCleanup(worker.stop)
+        proc, _ = worker.ensure_ready()
+        real_stdin = proc.stdin
+
+        class DelayedFlushStdin:
+            def write(self, data):
+                return real_stdin.write(data)
+
+            def flush(self):
+                # Wait until the crashed child exits and _stdout_loop closes real_stdin.
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline and not real_stdin.closed:
+                    time.sleep(0.01)
+                return real_stdin.flush()
+
+            def close(self):
+                return real_stdin.close()
+
+        proc.stdin = DelayedFlushStdin()
+        resp = worker.request({"jsonrpc": "2.0", "id": 1, "method": "crash"}, timeout=5.0)
+        self.assertEqual(resp["error"]["code"], -32002)
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and worker._proc is not None:
+            time.sleep(0.05)
+        self.assertIsNone(worker._proc)
 
 
 if __name__ == "__main__":
