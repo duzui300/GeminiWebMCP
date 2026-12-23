@@ -755,6 +755,42 @@ class ServerUnitTests(unittest.TestCase):
         self.assertEqual(self.server_mod.UPSTREAM_TIMEOUT, 135.0)
         self.assertGreater(self.server_mod.UPSTREAM_TIMEOUT, bridge_mod.RPC_TIMEOUT)
 
+    def test_eviction_tie_breaking_uses_insertion_order(self):
+        """Identical timestamps (e.g. coarse Windows clock) still evict oldest-issued tokens."""
+        from unittest import mock
+
+        cli = self._dcr()
+        data = self.server_mod._empty_store()
+        handler = object.__new__(self.server_mod.Handler)
+
+        refresh_total = self.server_mod.MAX_REFRESH_PER_CLIENT + 2
+        # Reverse lexicographical order so key-based tie-breaking would keep the oldest token.
+        refresh_ids = [f"mcp_rt_{chr(ord('z') - i)}" for i in range(refresh_total)]
+        with mock.patch.object(self.server_mod.time, "time", return_value=1700000000.0), \
+             mock.patch.object(self.server_mod, "_new_id", side_effect=refresh_ids):
+            issued_rt = [
+                handler._issue_refresh(data, cli["client_id"], "mcp:read mcp:write")
+                for _ in range(refresh_total)
+            ]
+        self.assertEqual(
+            list(data["refresh"].keys()),
+            issued_rt[-self.server_mod.MAX_REFRESH_PER_CLIENT:],
+        )
+
+        old_max_access = self.server_mod.MAX_ACCESS_PER_CLIENT
+        try:
+            self.server_mod.MAX_ACCESS_PER_CLIENT = 3
+            access_ids = [f"mcp_at_{chr(ord('z') - i)}" for i in range(5)]
+            with mock.patch.object(self.server_mod.time, "time", return_value=1700000000.0), \
+                 mock.patch.object(self.server_mod, "_new_id", side_effect=access_ids):
+                issued_at = [
+                    handler._issue_access(data, cli["client_id"], "mcp:read mcp:write")
+                    for _ in range(5)
+                ]
+            self.assertEqual(list(data["access"].keys()), issued_at[-3:])
+        finally:
+            self.server_mod.MAX_ACCESS_PER_CLIENT = old_max_access
+
 
 if __name__ == "__main__":
     unittest.main()
