@@ -1134,11 +1134,12 @@ class Handler(BaseHTTPRequestHandler):
                     | {v.get("client_id") for v in data["codes"].values()}
                 )
                 evictable = sorted(
-                    (v.get("created", 0), k)
-                    for k, v in data["clients"].items() if k not in active_cids
+                    (v.get("created", 0), idx, k)
+                    for idx, (k, v) in enumerate(data["clients"].items())
+                    if k not in active_cids
                 )
                 while len(data["clients"]) >= DCR_MAX_CLIENTS and evictable:
-                    _, old_cid = evictable.pop(0)
+                    _, _, old_cid = evictable.pop(0)
                     del data["clients"][old_cid]
                 if len(data["clients"]) >= DCR_MAX_CLIENTS:
                     return _send_json(self, 429, {
@@ -1419,12 +1420,12 @@ class Handler(BaseHTTPRequestHandler):
     def _issue_access(self, data, client_id, scope):
         if MAX_ACCESS_PER_CLIENT > 0:
             existing = sorted(
-                (v.get("exp", 0), k)
-                for k, v in data["access"].items()
+                (v.get("exp", 0), idx, k)
+                for idx, (k, v) in enumerate(data["access"].items())
                 if v.get("client_id") == client_id
             )
             while len(existing) >= MAX_ACCESS_PER_CLIENT:
-                _, old_at = existing.pop(0)
+                _, _, old_at = existing.pop(0)
                 data["access"].pop(old_at, None)
         at = _new_id("mcp_at", 32)
         data["access"][at] = {"client_id": client_id, "scope": scope,
@@ -1434,12 +1435,12 @@ class Handler(BaseHTTPRequestHandler):
     def _issue_refresh(self, data, client_id, scope):
         if MAX_REFRESH_PER_CLIENT > 0:
             existing = sorted(
-                (v.get("created", 0), k)
-                for k, v in data["refresh"].items()
+                (v.get("created", 0), idx, k)
+                for idx, (k, v) in enumerate(data["refresh"].items())
                 if v.get("client_id") == client_id
             )
             while len(existing) >= MAX_REFRESH_PER_CLIENT:
-                _, old_rt = existing.pop(0)
+                _, _, old_rt = existing.pop(0)
                 data["refresh"].pop(old_rt, None)
         rt = _new_id("mcp_rt", 32)
         data["refresh"][rt] = {
