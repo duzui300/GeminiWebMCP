@@ -54,7 +54,49 @@ import threading
 import time
 import urllib.parse
 import uuid
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+try:
+    import registry as mcp_registry
+except ImportError:
+    try:
+        from . import registry as mcp_registry  # type: ignore[no-redef]
+    except ImportError:
+        mcp_registry = None
+
+_FALLBACK_SERVER_ID_RE = re.compile(r"\A[a-z0-9][a-z0-9_-]{0,63}\Z")
+_FALLBACK_RESERVED_SERVER_IDS = frozenset({
+    ".",
+    "..",
+    ".well-known",
+    "well-known",
+    "healthz",
+    "oauth",
+    "mcp",
+    "approve",
+    "register",
+    "authorize",
+    "token",
+    "admin",
+    "metrics",
+    "status",
+})
+
+
+def _is_valid_server_id(server_id):
+    """Return True iff server_id is a valid non-reserved URL-safe slug."""
+    if not isinstance(server_id, str) or not server_id:
+        return False
+    if mcp_registry is not None:
+        try:
+            mcp_registry.validate_server_id(server_id)
+            return True
+        except mcp_registry.RegistryValidationError:
+            return False
+    if server_id in _FALLBACK_RESERVED_SERVER_IDS or server_id.lower() in _FALLBACK_RESERVED_SERVER_IDS:
+        return False
+    return bool(_FALLBACK_SERVER_ID_RE.match(server_id))
 
 
 def _env_int(name, default, minimum=None, maximum=None):
@@ -158,22 +200,35 @@ _CHILD_ENV_STRIP_EXACT = frozenset({
     "MCP_LOG_MAX_BYTES",
     "MCP_DC_VERSION",
     "MCP_PROTOCOL_VERSION",
+    "MCP_REGISTRY_FILE",
     "MCP_TOKEN",
     "MCP_SECRET",
 })
 
 
-def _sanitized_child_env(base_env=None):
-    """Return a copy of the environment with sensitive bridge/proxy vars stripped."""
+def _is_stripped_child_env_key(key):
+    upper = key.upper()
+    return upper.startswith(_CHILD_ENV_STRIP_PREFIXES) or upper in _CHILD_ENV_STRIP_EXACT
+
+
+def _sanitized_child_env(base_env=None, extra_env=None):
+    """Return a copy of the environment with sensitive bridge/proxy vars stripped.
+
+    When ``extra_env`` is supplied (per-server env overrides), non-sensitive keys
+    are merged on top of the sanitized base environment while bridge/proxy secret
+    keys remain blocked.
+    """
     src = os.environ if base_env is None else base_env
-    return {
+    cleaned = {
         k: v
         for k, v in src.items()
-        if not (
-            k.upper().startswith(_CHILD_ENV_STRIP_PREFIXES)
-            or k.upper() in _CHILD_ENV_STRIP_EXACT
-        )
+        if not _is_stripped_child_env_key(k)
     }
+    if extra_env:
+        for k, v in extra_env.items():
+            if isinstance(k, str) and isinstance(v, str) and not _is_stripped_child_env_key(k):
+                cleaned[k] = v
+    return cleaned
 
 
 def _iter_bounded_lines(stream, max_bytes, chunk_size=65536):
@@ -664,7 +719,8 @@ class _SSEStream:
 class SessionManager:
     """Lightweight in-memory virtual sessions (no OS process per session)."""
 
-    def __init__(self, ttl=SESSION_TIMEOUT, max_sessions=MAX_SESSIONS):
+    def __init__(self, ttl=SESSION_TIMEOUT, max_sessions=MAX_SESSIONS, mcp_id="default"):
+        self.mcp_id = mcp_id
         self._lock = threading.Lock()
         self._sessions = {}
         self._ttl = ttl
@@ -810,10 +866,26 @@ class SessionManager:
 class MCPChildWorker:
     """Manages one stdio MCP child slot and multiplexes JSON-RPC IDs."""
 
-    def __init__(self, slot_id, sessions, cmd_resolver=resolve_child_cmd):
+    def __init__(
+        self,
+        slot_id,
+        sessions,
+        cmd_resolver=resolve_child_cmd,
+        *,
+        mcp_id="default",
+        env=None,
+        cwd=None,
+        rpc_timeout=None,
+        init_timeout=None,
+    ):
+        self.mcp_id = mcp_id
         self.slot_id = slot_id
         self._sessions = sessions
         self._cmd_resolver = cmd_resolver
+        self._env = dict(env) if env else None
+        self._cwd = cwd
+        self._rpc_timeout = float(rpc_timeout) if rpc_timeout is not None else None
+        self._init_timeout = float(init_timeout) if init_timeout is not None else None
         self._lifecycle_lock = threading.Lock()
         self._stdin_lock = threading.Lock()
         self._pending_lock = threading.Lock()
@@ -829,6 +901,16 @@ class MCPChildWorker:
         self._active_streams = 0
         self._last_rpc_at = 0.0
         self._stopping = False
+
+    @property
+    def _log_prefix(self):
+        return f"mcp[{self.mcp_id}] worker[{self.slot_id}]"
+
+    def _effective_rpc_timeout(self):
+        return RPC_TIMEOUT if self._rpc_timeout is None else self._rpc_timeout
+
+    def _effective_init_timeout(self):
+        return INIT_TIMEOUT if self._init_timeout is None else self._init_timeout
 
     def is_alive(self):
         with self._pending_lock:
@@ -918,11 +1000,13 @@ class MCPChildWorker:
                 self._proc = None
                 self._init_result = None
             self._restarts += 1
-        _log(f"worker[{self.slot_id}] killing stalled child (pid={proc.pid}): {reason}")
+        _log(f"{self._log_prefix} killing stalled child (pid={proc.pid}): {reason}")
         self._fail_proc_pending(proc, reason)
         _kill_proc_tree(proc)
 
-    def _write_line(self, proc, obj, timeout=RPC_TIMEOUT):
+    def _write_line(self, proc, obj, timeout=None):
+        if timeout is None:
+            timeout = self._effective_rpc_timeout()
         raw = (json.dumps(obj, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
         if len(raw) > MAX_BODY_BYTES:
             raise ValueError(f"JSON-RPC payload exceeds limit ({len(raw)} > {MAX_BODY_BYTES} bytes)")
@@ -966,18 +1050,18 @@ class MCPChildWorker:
             for raw_line, oversized in _iter_bounded_lines(proc.stdout, MAX_STDIO_LINE_BYTES):
                 if oversized:
                     fail_reason = f"MCP child stdout line exceeded {MAX_STDIO_LINE_BYTES} bytes"
-                    _log(f"worker[{self.slot_id}] {fail_reason}; terminating child (pid={proc.pid})")
+                    _log(f"{self._log_prefix} {fail_reason}; terminating child (pid={proc.pid})")
                     break
                 line = raw_line.decode("utf-8", errors="replace").strip()
                 if not line:
                     continue
                 if not line.startswith("{"):
-                    _log(f"child stdout (non-json): {line[:200]}")
+                    _log(f"{self._log_prefix} child stdout (non-json): {line[:200]}")
                     continue
                 try:
                     msg = json.loads(line)
                 except ValueError:
-                    _log(f"child stdout (bad json): {line[:200]}")
+                    _log(f"{self._log_prefix} child stdout (bad json): {line[:200]}")
                     continue
                 if not isinstance(msg, dict):
                     continue
@@ -1012,7 +1096,7 @@ class MCPChildWorker:
                     # Notification from child (e.g. notifications/message)
                     self._sessions.broadcast(msg, worker_id=self.slot_id)
         except Exception as e:
-            _log(f"worker[{self.slot_id}] stdout reader error: {e}")
+            _log(f"{self._log_prefix} stdout reader error: {e}")
         finally:
             if fail_reason is not None and proc.poll() is None:
                 _kill_proc_tree(proc)
@@ -1023,7 +1107,7 @@ class MCPChildWorker:
             if proc.poll() is None:
                 _kill_proc_tree(proc)
             rc = proc.poll()
-            _log(f"worker[{self.slot_id}] child process exited (pid={proc.pid}, rc={rc})")
+            _log(f"{self._log_prefix} child process exited (pid={proc.pid}, rc={rc})")
             self._fail_proc_pending(proc, fail_reason or f"MCP child process exited (rc={rc})")
             _close_proc_pipes(proc)
             with self._pending_lock:
@@ -1038,7 +1122,7 @@ class MCPChildWorker:
                 line = raw_line.decode("utf-8", errors="replace").rstrip()
                 if line:
                     suffix = " [truncated]" if oversized else ""
-                    _log(f"worker[{self.slot_id}] child stderr: {line[:300]}{suffix}")
+                    _log(f"{self._log_prefix} child stderr: {line[:300]}{suffix}")
         except Exception:
             pass
 
@@ -1107,7 +1191,7 @@ class MCPChildWorker:
         requested = client_params.get("protocolVersion")
         cached = init_result.get("protocolVersion")
         if isinstance(requested, str) and isinstance(cached, str) and requested != cached:
-            _log(f"worker[{self.slot_id}] protocolVersion mismatch: "
+            _log(f"{self._log_prefix} protocolVersion mismatch: "
                  f"requested={requested!r} cached={cached!r}")
 
     def ensure_ready(self, client_params=None):
@@ -1138,15 +1222,17 @@ class MCPChildWorker:
                         self._proc = None
                         self._init_result = None
                 self._restarts += 1
-            cmd = self._cmd_resolver()
-            _log(f"worker[{self.slot_id}] starting MCP child: {' '.join(cmd)}")
+            cmd = list(self._cmd_resolver())
+            _log(f"{self._log_prefix} starting MCP child: {' '.join(cmd)}")
             popen_kw = dict(
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 bufsize=0,
-                env=_sanitized_child_env(),
+                env=_sanitized_child_env(extra_env=self._env),
             )
+            if self._cwd is not None:
+                popen_kw["cwd"] = self._cwd
             if os.name == "nt":
                 popen_kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             else:
@@ -1176,7 +1262,7 @@ class MCPChildWorker:
                 resp = self._send_rpc_to(
                     proc,
                     {"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": init_params},
-                    timeout=INIT_TIMEOUT,
+                    timeout=self._effective_init_timeout(),
                 )
                 if self._stopping or "result" not in resp:
                     raise RuntimeError(
@@ -1201,16 +1287,17 @@ class MCPChildWorker:
                 raise
             self._warn_protocol_mismatch(client_params, init_res)
             info = init_res.get("serverInfo") or {}
-            _log(f"worker[{self.slot_id}] ready (pid={proc.pid}, server={info.get('name')} {info.get('version')})")
+            _log(f"{self._log_prefix} ready (pid={proc.pid}, server={info.get('name')} {info.get('version')})")
             return proc, init_res
 
-    def request(self, msg, timeout=RPC_TIMEOUT):
+    def request(self, msg, timeout=None):
+        effective_timeout = self._effective_rpc_timeout() if timeout is None else timeout
         with self._pending_lock:
             self._in_flight += 1
             self._last_rpc_at = time.monotonic()
         try:
             proc, _ = self.ensure_ready()
-            return self._send_rpc_to(proc, msg, timeout=timeout, track_in_flight=False)
+            return self._send_rpc_to(proc, msg, timeout=effective_timeout, track_in_flight=False)
         finally:
             with self._pending_lock:
                 self._in_flight = max(0, self._in_flight - 1)
@@ -1248,7 +1335,7 @@ class MCPChildWorker:
             self._reaps += 1
         self._fail_proc_pending(proc_to_kill, "MCP worker reaped after idle TTL")
         _kill_proc_tree(proc_to_kill)
-        _log(f"worker[{self.slot_id}] reaped after {idle_sec:.1f}s idle (pid={proc_to_kill.pid})")
+        _log(f"{self._log_prefix} reaped after {idle_sec:.1f}s idle (pid={proc_to_kill.pid})")
         return True
 
     def stop(self):
@@ -1279,30 +1366,52 @@ class MCPChildPool:
         idle_ttl=CHILD_IDLE_TTL,
         active_window=WORKER_ACTIVE_WINDOW,
         cmd_resolver=resolve_child_cmd,
+        *,
+        mcp_id="default",
+        env=None,
+        cwd=None,
+        rpc_timeout=None,
+        init_timeout=None,
+        reap_slot0=False,
     ):
+        self.mcp_id = mcp_id
         self._sessions = sessions
         self._pool_size = max(1, int(pool_size))
         self._idle_ttl = max(0.0, float(idle_ttl))
         self._active_window = max(1.0, float(active_window))
+        self._reap_slot0 = bool(reap_slot0)
         self._pool_lock = threading.Lock()
-        self._workers = [MCPChildWorker(i, sessions, cmd_resolver=cmd_resolver) for i in range(self._pool_size)]
+        self._workers = [
+            MCPChildWorker(
+                i,
+                sessions,
+                cmd_resolver=cmd_resolver,
+                mcp_id=mcp_id,
+                env=env,
+                cwd=cwd,
+                rpc_timeout=rpc_timeout,
+                init_timeout=init_timeout,
+            )
+            for i in range(self._pool_size)
+        ]
         self._stop_event = threading.Event()
         self._reaper_thread = None
-        if self._pool_size > 1 and self._idle_ttl > 0:
+        if self._idle_ttl > 0 and (self._reap_slot0 or self._pool_size > 1):
             self._reaper_thread = threading.Thread(target=self._reaper_loop, daemon=True)
             self._reaper_thread.start()
 
     def _reaper_loop(self):
-        interval = min(30.0, max(0.5, self._idle_ttl / 4.0))
+        interval = min(30.0, max(0.05, self._idle_ttl / 4.0))
         while not self._stop_event.wait(interval):
-            for w in self._workers[1:]:
+            targets = self._workers if self._reap_slot0 else self._workers[1:]
+            for w in targets:
                 if self._stop_event.is_set():
                     break
                 if w.is_alive():
                     try:
                         w.reap_if_idle(self._idle_ttl)
                     except Exception as e:
-                        _log(f"worker[{w.slot_id}] reap error: {e}")
+                        _log(f"mcp[{self.mcp_id}] worker[{w.slot_id}] reap error: {e}")
 
     def prewarm(self):
         self._workers[0].ensure_ready()
@@ -1338,6 +1447,7 @@ class MCPChildPool:
         primary = workers[0]
         return {
             "ok": True,
+            "mcp_id": self.mcp_id,
             "child_pid": primary["pid"],
             "child_alive": primary["alive"],
             "initialized": primary["initialized"],
@@ -1357,6 +1467,454 @@ class MCPChildPool:
             w.stop()
 
 
+@dataclass(frozen=True)
+class ServerPoolConfig:
+    """Immutable bridge runtime configuration for a single MCP server."""
+
+    id: str
+    command: tuple = ()
+    cmd_resolver: object = None
+    env: tuple = ()
+    cwd: object = None
+    enabled: bool = True
+    description: str = ""
+    pool_size: int = CHILD_POOL_SIZE
+    idle_ttl: float = CHILD_IDLE_TTL
+    rpc_timeout: object = None
+    init_timeout: object = None
+    prewarm: bool = False
+    synthetic: bool = False
+
+    def make_cmd_resolver(self):
+        if self.cmd_resolver is not None:
+            return self.cmd_resolver
+        argv = list(self.command)
+        return lambda: list(argv)
+
+    def runtime_signature(self):
+        return (
+            self.command,
+            self.cmd_resolver,
+            self.env,
+            self.cwd,
+            self.pool_size,
+            self.idle_ttl,
+            self.rpc_timeout,
+            self.init_timeout,
+            self.prewarm,
+        )
+
+    def __repr__(self):
+        env_keys = tuple(k for k, _ in self.env)
+        return (
+            f"ServerPoolConfig(id={self.id!r}, command={self.command!r}, "
+            f"env_keys={env_keys!r}, cwd={self.cwd!r}, enabled={self.enabled!r}, "
+            f"pool_size={self.pool_size!r}, idle_ttl={self.idle_ttl!r}, "
+            f"rpc_timeout={self.rpc_timeout!r}, init_timeout={self.init_timeout!r}, "
+            f"prewarm={self.prewarm!r})"
+        )
+
+
+def _normalize_server_config(server_id, raw):
+    """Normalize a ServerSpec, ServerPoolConfig, or dict into a ServerPoolConfig."""
+    if not _is_valid_server_id(server_id):
+        raise ValueError(f"Invalid server_id: {server_id!r}")
+
+    if isinstance(raw, ServerPoolConfig):
+        if raw.id == server_id:
+            return raw
+        return ServerPoolConfig(
+            id=server_id,
+            command=raw.command,
+            cmd_resolver=raw.cmd_resolver,
+            env=raw.env,
+            cwd=raw.cwd,
+            enabled=raw.enabled,
+            description=raw.description,
+            pool_size=raw.pool_size,
+            idle_ttl=raw.idle_ttl,
+            rpc_timeout=raw.rpc_timeout,
+            init_timeout=raw.init_timeout,
+            prewarm=raw.prewarm,
+            synthetic=raw.synthetic,
+        )
+
+    if isinstance(raw, dict):
+        cmd_resolver = raw.get("cmd_resolver")
+        raw_cmd = raw.get("command")
+        raw_args = raw.get("args") or ()
+        if cmd_resolver is not None:
+            command = ()
+        elif isinstance(raw_cmd, (list, tuple)):
+            command = tuple(str(x) for x in raw_cmd) + tuple(str(x) for x in raw_args)
+        elif isinstance(raw_cmd, str) and raw_cmd.strip():
+            command = (raw_cmd,) + tuple(str(x) for x in raw_args)
+        else:
+            raise ValueError(f"Server {server_id!r} requires 'command' or 'cmd_resolver'")
+
+        raw_env = raw.get("env") or {}
+        if not isinstance(raw_env, dict):
+            raise ValueError(f"Server {server_id!r} env must be a dict")
+        env_items = tuple(sorted((str(k), str(v)) for k, v in raw_env.items()))
+
+        pool_cfg = raw.get("pool") if isinstance(raw.get("pool"), dict) else {}
+        pool_size = raw.get("pool_size", pool_cfg.get("pool_size", CHILD_POOL_SIZE))
+        idle_ttl = raw.get("idle_ttl", pool_cfg.get("idle_ttl", CHILD_IDLE_TTL))
+        rpc_timeout = raw.get("rpc_timeout", pool_cfg.get("rpc_timeout"))
+        init_timeout = raw.get("init_timeout", pool_cfg.get("init_timeout"))
+        synthetic = bool(raw.get("synthetic", False))
+        prewarm = bool(raw.get("prewarm", synthetic))
+        return ServerPoolConfig(
+            id=server_id,
+            command=command,
+            cmd_resolver=cmd_resolver,
+            env=env_items,
+            cwd=raw.get("cwd"),
+            enabled=bool(raw.get("enabled", True)),
+            description=str(raw.get("description", "") or ""),
+            pool_size=max(1, int(pool_size)),
+            idle_ttl=max(0.0, float(idle_ttl)),
+            rpc_timeout=float(rpc_timeout) if rpc_timeout is not None else None,
+            init_timeout=float(init_timeout) if init_timeout is not None else None,
+            prewarm=prewarm,
+            synthetic=synthetic,
+        )
+
+    # Duck-type src/registry.py ServerSpec
+    if hasattr(raw, "command") and hasattr(raw, "args") and hasattr(raw, "pool"):
+        argv = tuple(getattr(raw, "argv", (raw.command,) + tuple(raw.args)))
+        env_map = getattr(raw, "env", None) or {}
+        env_items = tuple(sorted((str(k), str(v)) for k, v in env_map.items()))
+        synthetic = bool(getattr(raw, "synthetic", False))
+        prewarm = bool(getattr(raw, "prewarm", synthetic))
+        rpc_timeout = getattr(raw, "rpc_timeout", None)
+        init_timeout = getattr(raw, "init_timeout", None)
+        return ServerPoolConfig(
+            id=server_id,
+            command=argv,
+            cmd_resolver=None,
+            env=env_items,
+            cwd=getattr(raw, "cwd", None),
+            enabled=bool(getattr(raw, "enabled", True)),
+            description=str(getattr(raw, "description", "") or ""),
+            pool_size=max(1, int(raw.pool.pool_size)),
+            idle_ttl=max(0.0, float(raw.pool.idle_ttl)),
+            rpc_timeout=float(rpc_timeout) if rpc_timeout is not None else None,
+            init_timeout=float(init_timeout) if init_timeout is not None else None,
+            prewarm=prewarm,
+            synthetic=synthetic,
+        )
+
+    raise TypeError(f"Unsupported server config type for {server_id!r}: {type(raw).__name__}")
+
+
+def _extract_configs_and_default(configs, default_server=None):
+    """Normalize RegistrySnapshot or Mapping into ({id: ServerPoolConfig}, default_id)."""
+    if hasattr(configs, "servers") and hasattr(configs, "default_server"):
+        raw_servers = configs.servers
+        inferred_default = configs.default_server
+    elif isinstance(configs, dict):
+        raw_servers = configs
+        inferred_default = default_server
+    else:
+        raise TypeError(f"Unsupported configs type: {type(configs).__name__}")
+
+    normalized = {}
+    for sid, raw in raw_servers.items():
+        normalized[sid] = _normalize_server_config(sid, raw)
+
+    chosen_default = default_server if default_server is not None else inferred_default
+    if chosen_default is not None:
+        if not _is_valid_server_id(chosen_default):
+            raise ValueError(f"Invalid default_server: {chosen_default!r}")
+    else:
+        for sid, cfg in normalized.items():
+            if cfg.enabled:
+                chosen_default = sid
+                break
+
+    return normalized, chosen_default
+
+
+class PoolRegistry:
+    """Thread-safe lazy registry mapping server_id -> (MCPChildPool, SessionManager)."""
+
+    def __init__(
+        self,
+        configs=None,
+        default_server=None,
+        *,
+        session_timeout=SESSION_TIMEOUT,
+        max_sessions=MAX_SESSIONS,
+        active_window=WORKER_ACTIVE_WINDOW,
+        registry_path=None,
+    ):
+        self._lock = threading.Lock()
+        self._session_timeout = session_timeout
+        self._max_sessions = max_sessions
+        self._active_window = active_window
+        self._registry_path = registry_path
+        self._configs = {}
+        self._default_server = None
+        self._entries = {}  # server_id -> (MCPChildPool, SessionManager)
+        self._stopped = False
+
+        if configs is not None:
+            normalized, chosen_default = _extract_configs_and_default(configs, default_server)
+            self._configs = normalized
+            self._default_server = chosen_default
+
+    @classmethod
+    def from_snapshot(cls, snapshot, **kwargs):
+        return cls(configs=snapshot, **kwargs)
+
+    @classmethod
+    def from_registry(cls, path=None, env=None, **kwargs):
+        if mcp_registry is not None:
+            snapshot = mcp_registry.load_registry(path=path, env=env)
+            return cls(configs=snapshot, registry_path=path, **kwargs)
+        default_cfg = ServerPoolConfig(
+            id="default",
+            command=(),
+            cmd_resolver=resolve_child_cmd,
+            pool_size=CHILD_POOL_SIZE,
+            idle_ttl=CHILD_IDLE_TTL,
+            prewarm=True,
+            synthetic=True,
+        )
+        return cls(configs={"default": default_cfg}, default_server="default", **kwargs)
+
+    @classmethod
+    def from_single_pool(cls, sessions, pool, server_id="default"):
+        cfg = ServerPoolConfig(
+            id=server_id,
+            command=(),
+            cmd_resolver=resolve_child_cmd,
+            pool_size=getattr(pool, "_pool_size", CHILD_POOL_SIZE),
+            idle_ttl=getattr(pool, "_idle_ttl", CHILD_IDLE_TTL),
+            prewarm=not getattr(pool, "_reap_slot0", False),
+            synthetic=True,
+        )
+        reg = cls(configs={server_id: cfg}, default_server=server_id)
+        reg._entries[server_id] = (pool, sessions)
+        return reg
+
+    @property
+    def default_server(self):
+        with self._lock:
+            return self._default_server
+
+    def server_ids(self):
+        with self._lock:
+            return tuple(self._configs.keys())
+
+    def resolve_id(self, server_id=None):
+        """Resolve an optional server_id (None -> default) if registered and enabled, else None."""
+        with self._lock:
+            sid = self._default_server if server_id is None else server_id
+            if not sid or not _is_valid_server_id(sid):
+                return None
+            cfg = self._configs.get(sid)
+            if cfg is None or not cfg.enabled:
+                return None
+            return sid
+
+    def get_existing(self, server_id=None):
+        """Return (pool, sessions) if already instantiated, without triggering lazy creation."""
+        with self._lock:
+            sid = self._default_server if server_id is None else server_id
+            if not sid or not _is_valid_server_id(sid):
+                return None
+            cfg = self._configs.get(sid)
+            if cfg is None or not cfg.enabled:
+                return None
+            return self._entries.get(sid)
+
+    def get_or_create(self, server_id=None):
+        """Return (pool, sessions) for an enabled server, lazily creating the pool on first use."""
+        with self._lock:
+            if self._stopped:
+                return None
+            sid = self._default_server if server_id is None else server_id
+            if not sid or not _is_valid_server_id(sid):
+                return None
+            cfg = self._configs.get(sid)
+            if cfg is None or not cfg.enabled:
+                return None
+            entry = self._entries.get(sid)
+            if entry is None:
+                sessions = SessionManager(
+                    ttl=self._session_timeout,
+                    max_sessions=self._max_sessions,
+                    mcp_id=sid,
+                )
+                pool = MCPChildPool(
+                    sessions,
+                    pool_size=cfg.pool_size,
+                    idle_ttl=cfg.idle_ttl,
+                    active_window=self._active_window,
+                    cmd_resolver=cfg.make_cmd_resolver(),
+                    mcp_id=sid,
+                    env=dict(cfg.env),
+                    cwd=cfg.cwd,
+                    rpc_timeout=cfg.rpc_timeout,
+                    init_timeout=cfg.init_timeout,
+                    reap_slot0=not cfg.prewarm,
+                )
+                entry = (pool, sessions)
+                self._entries[sid] = entry
+            return entry
+
+    def prewarm_configured(self):
+        """Prewarm slot 0 only for enabled servers explicitly configured with prewarm=True."""
+        with self._lock:
+            to_prewarm = [
+                sid for sid, cfg in self._configs.items()
+                if cfg.enabled and cfg.prewarm
+            ]
+        for sid in to_prewarm:
+            entry = self.get_or_create(sid)
+            if entry is None:
+                continue
+            pool, _ = entry
+            try:
+                pool.prewarm()
+            except Exception as e:
+                _log(f"mcp[{sid}] prewarm failed (will retry on first initialize): {e}")
+
+    @staticmethod
+    def _format_server_health(cfg, entry):
+        if entry is None:
+            return {
+                "ok": True,
+                "mcp_id": cfg.id,
+                "enabled": cfg.enabled,
+                "instantiated": False,
+                "state": "disabled" if not cfg.enabled else "idle",
+                "child_pid": None,
+                "child_alive": False,
+                "initialized": False,
+                "pool_size": cfg.pool_size,
+                "alive_workers": 0,
+                "in_flight": 0,
+                "active_sessions": 0,
+                "total_requests": 0,
+                "restarts": 0,
+                "reaps": 0,
+                "workers": [],
+            }
+        pool, _ = entry
+        st = pool.stats()
+        st["enabled"] = cfg.enabled
+        st["instantiated"] = True
+        if not cfg.enabled:
+            st["state"] = "disabled"
+        elif st["initialized"]:
+            st["state"] = "ready"
+        elif st["alive_workers"] > 0:
+            st["state"] = "running"
+        else:
+            st["state"] = "idle"
+        return st
+
+    def server_health_stats(self, server_id):
+        """Return health stats for a single configured server_id, or None if unknown/malformed."""
+        if not _is_valid_server_id(server_id):
+            return None
+        with self._lock:
+            cfg = self._configs.get(server_id)
+            if cfg is None:
+                return None
+            entry = self._entries.get(server_id)
+        return self._format_server_health(cfg, entry)
+
+    def health_stats(self):
+        """Return /healthz payload preserving legacy default fields plus a per-server map."""
+        with self._lock:
+            default_id = self._default_server
+            snapshot_items = [
+                (sid, cfg, self._entries.get(sid))
+                for sid, cfg in self._configs.items()
+            ]
+
+        servers = {}
+        default_stats = None
+        for sid, cfg, entry in snapshot_items:
+            st = self._format_server_health(cfg, entry)
+            servers[sid] = st
+            if sid == default_id:
+                default_stats = st
+
+        if default_stats is not None:
+            result = dict(default_stats)
+        else:
+            result = {
+                "ok": True,
+                "child_pid": None,
+                "child_alive": False,
+                "initialized": False,
+                "pool_size": 0,
+                "alive_workers": 0,
+                "in_flight": 0,
+                "active_sessions": 0,
+                "total_requests": 0,
+                "restarts": 0,
+                "reaps": 0,
+                "workers": [],
+            }
+        result["default_server"] = default_id
+        result["servers"] = servers
+        return result
+
+    def reload(self, configs=None, default_server=None):
+        """Atomically update server configs, stopping removed/modified pools and keeping unchanged ones."""
+        if configs is None:
+            if mcp_registry is None:
+                raise RuntimeError("Cannot reload from disk without registry module")
+            configs = mcp_registry.load_registry(path=self._registry_path)
+
+        new_configs, new_default = _extract_configs_and_default(configs, default_server)
+        to_stop = []
+
+        with self._lock:
+            if default_server is None and not hasattr(configs, "default_server"):
+                if self._default_server in new_configs and new_configs[self._default_server].enabled:
+                    new_default = self._default_server
+
+            for sid in list(self._entries.keys()):
+                old_cfg = self._configs.get(sid)
+                new_cfg = new_configs.get(sid)
+                if (
+                    new_cfg is None
+                    or not new_cfg.enabled
+                    or old_cfg is None
+                    or old_cfg.runtime_signature() != new_cfg.runtime_signature()
+                ):
+                    to_stop.append((sid, self._entries.pop(sid)))
+
+            self._configs = new_configs
+            self._default_server = new_default
+
+        for sid, (pool, sessions) in to_stop:
+            _log(f"mcp[{sid}] stopping pool on registry reload")
+            try:
+                sessions.close_all()
+            finally:
+                pool.stop()
+
+    def stop_all(self):
+        """Cleanly close all sessions and stop all active worker pools."""
+        with self._lock:
+            self._stopped = True
+            entries = list(self._entries.items())
+            self._entries.clear()
+        for _, (pool, sessions) in entries:
+            try:
+                sessions.close_all()
+            finally:
+                pool.stop()
+
+
 class BridgeServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
@@ -1365,14 +1923,24 @@ class BridgeServer(ThreadingHTTPServer):
         self,
         server_address,
         handler_cls,
-        sessions,
-        pool,
+        sessions=None,
+        pool=None,
         bridge_token=None,
         max_connections=None,
         max_sse_streams=None,
+        registry=None,
     ):
-        self.sessions = sessions
-        self.pool = pool
+        if registry is not None:
+            self.registry = registry
+            default_entry = registry.get_existing(None)
+            self.pool = default_entry[0] if default_entry else pool
+            self.sessions = default_entry[1] if default_entry else sessions
+        else:
+            if sessions is None or pool is None:
+                raise ValueError("BridgeServer requires either registry or (sessions, pool)")
+            self.sessions = sessions
+            self.pool = pool
+            self.registry = PoolRegistry.from_single_pool(sessions, pool)
         self.bridge_token = _ensure_bridge_token() if bridge_token is None else bridge_token
         cap = MAX_CONNECTIONS if max_connections is None else max(1, int(max_connections))
         self._conn_sem = threading.BoundedSemaphore(cap)
@@ -1556,6 +2124,20 @@ class BridgeHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", "0")
         self.end_headers()
 
+    @staticmethod
+    def _resolve_mcp_route(path):
+        """Parse MCP_PATH or MCP_PATH/<id> into (matched, server_id_or_None)."""
+        base = MCP_PATH.rstrip("/") or "/mcp"
+        if path == base:
+            return True, None
+        prefix = base + "/"
+        if path.startswith(prefix):
+            rest = path[len(prefix):]
+            if not rest or "/" in rest or "%" in rest or not _is_valid_server_id(rest):
+                return False, None
+            return True, rest
+        return False, None
+
     def do_GET(self):
         try:
             path = urllib.parse.urlparse(self.path).path
@@ -1564,10 +2146,24 @@ class BridgeHandler(BaseHTTPRequestHandler):
         if path == "/healthz":
             if not self._check_request_security(require_token=False):
                 return
-            return self._send_json(200, self.server.pool.stats())
+            return self._send_json(200, self.server.registry.health_stats())
+        if path.startswith("/healthz/"):
+            if not self._check_request_security(require_token=False):
+                return
+            rest = path[len("/healthz/"):]
+            if not rest or "/" in rest or "%" in rest or not _is_valid_server_id(rest):
+                return self._send_json(404, {"error": "not_found"})
+            stats = self.server.registry.server_health_stats(rest)
+            if stats is None:
+                return self._send_json(404, {"error": "not_found"})
+            return self._send_json(200, stats)
         if not self._check_request_security(require_token=True):
             return
-        if path != MCP_PATH:
+        matched, route_server_id = self._resolve_mcp_route(path)
+        if not matched:
+            return self._send_json(404, {"error": "not_found"})
+        target_id = self.server.registry.resolve_id(route_server_id)
+        if target_id is None:
             return self._send_json(404, {"error": "not_found"})
         sid = (self.headers.get("Mcp-Session-Id") or "").strip()
         if not sid:
@@ -1575,7 +2171,14 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 "jsonrpc": "2.0", "id": None,
                 "error": {"code": -32000, "message": "Missing Mcp-Session-Id header"},
             })
-        worker_id = self.server.sessions.touch_worker(sid)
+        entry = self.server.registry.get_existing(target_id)
+        if entry is None:
+            return self._send_json(404, {
+                "jsonrpc": "2.0", "id": None,
+                "error": {"code": -32001, "message": "Session not found"},
+            })
+        pool, sessions = entry
+        worker_id = sessions.touch_worker(sid)
         if worker_id is None:
             return self._send_json(404, {
                 "jsonrpc": "2.0", "id": None,
@@ -1590,13 +2193,13 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 },
                 extra_headers={"Retry-After": "5"},
             )
-        worker = self.server.pool.worker(worker_id)
+        worker = pool.worker(worker_id)
         q = _SSEStream(maxsize=64)
         stream_started = False
         try:
             worker.begin_stream()
             stream_started = True
-            if not self.server.sessions.add_sse_queue(sid, q):
+            if not sessions.add_sse_queue(sid, q):
                 return self._send_json(404, {
                     "jsonrpc": "2.0", "id": None,
                     "error": {"code": -32001, "message": "Session not found"},
@@ -1628,7 +2231,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
             if stream_started:
                 worker.end_stream()
             q.close()
-            self.server.sessions.remove_sse_queue(sid, q)
+            sessions.remove_sse_queue(sid, q)
             self.server._sse_sem.release()
 
     def do_DELETE(self):
@@ -1638,7 +2241,11 @@ class BridgeHandler(BaseHTTPRequestHandler):
             path = urllib.parse.urlparse(self.path).path
         except ValueError:
             return self._send_json(400, {"error": "invalid_request"})
-        if path != MCP_PATH:
+        matched, route_server_id = self._resolve_mcp_route(path)
+        if not matched:
+            return self._send_json(404, {"error": "not_found"})
+        target_id = self.server.registry.resolve_id(route_server_id)
+        if target_id is None:
             return self._send_json(404, {"error": "not_found"})
         sid = (self.headers.get("Mcp-Session-Id") or "").strip()
         if not sid:
@@ -1646,7 +2253,14 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 "jsonrpc": "2.0", "id": None,
                 "error": {"code": -32000, "message": "Missing Mcp-Session-Id header"},
             })
-        if not self.server.sessions.delete(sid):
+        entry = self.server.registry.get_existing(target_id)
+        if entry is None:
+            return self._send_json(404, {
+                "jsonrpc": "2.0", "id": None,
+                "error": {"code": -32001, "message": "Session not found"},
+            })
+        _, sessions = entry
+        if not sessions.delete(sid):
             return self._send_json(404, {
                 "jsonrpc": "2.0", "id": None,
                 "error": {"code": -32001, "message": "Session not found"},
@@ -1660,7 +2274,11 @@ class BridgeHandler(BaseHTTPRequestHandler):
             path = urllib.parse.urlparse(self.path).path
         except ValueError:
             return self._send_json(400, {"error": "invalid_request"})
-        if path != MCP_PATH:
+        matched, route_server_id = self._resolve_mcp_route(path)
+        if not matched:
+            return self._send_json(404, {"error": "not_found"})
+        target_id = self.server.registry.resolve_id(route_server_id)
+        if target_id is None:
             return self._send_json(404, {"error": "not_found"})
         raw, err = self._read_body()
         if raw is None:
@@ -1713,10 +2331,14 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     "jsonrpc": "2.0", "id": messages[0].get("id"),
                     "error": {"code": -32602, "message": "Invalid params: expected object"},
                 })
+            entry = self.server.registry.get_or_create(target_id)
+            if entry is None:
+                return self._send_json(404, {"error": "not_found"})
+            pool, _ = entry
             try:
-                sid, init_result = self.server.pool.initialize_session(init_params)
+                sid, init_result = pool.initialize_session(init_params)
             except Exception as e:
-                _log(f"initialize error: {e}")
+                _log(f"mcp[{target_id}] initialize error: {e}")
                 return self._send_json(502, {
                     "jsonrpc": "2.0", "id": messages[0].get("id"),
                     "error": {"code": -32002, "message": str(e)},
@@ -1732,13 +2354,20 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 "jsonrpc": "2.0", "id": None,
                 "error": {"code": -32000, "message": "Missing Mcp-Session-Id header"},
             })
-        worker_id = self.server.sessions.touch_worker(sid)
+        entry = self.server.registry.get_existing(target_id)
+        if entry is None:
+            return self._send_json(404, {
+                "jsonrpc": "2.0", "id": None,
+                "error": {"code": -32001, "message": "Session not found"},
+            })
+        pool, sessions = entry
+        worker_id = sessions.touch_worker(sid)
         if worker_id is None:
             return self._send_json(404, {
                 "jsonrpc": "2.0", "id": None,
                 "error": {"code": -32001, "message": "Session not found"},
             })
-        worker = self.server.pool.worker(worker_id)
+        worker = pool.worker(worker_id)
 
         responses = []
         for msg in messages:
@@ -1780,7 +2409,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
             try:
                 responses.append(worker.request(msg))
             except Exception as e:
-                _log(f"request error ({method}): {e}")
+                _log(f"mcp[{target_id}] request error ({method}): {e}")
                 responses.append({
                     "jsonrpc": "2.0", "id": msg["id"],
                     "error": {"code": -32002, "message": str(e)},
@@ -1804,9 +2433,13 @@ def main():
         sys.stdout = log_fh
         sys.stderr = log_fh
     bridge_token = _ensure_bridge_token()
-    sessions = SessionManager()
-    pool = MCPChildPool(sessions)
-    srv = BridgeServer((LISTEN_HOST, LISTEN_PORT), BridgeHandler, sessions, pool, bridge_token=bridge_token)
+    pool_registry = PoolRegistry.from_registry()
+    srv = BridgeServer(
+        (LISTEN_HOST, LISTEN_PORT),
+        BridgeHandler,
+        bridge_token=bridge_token,
+        registry=pool_registry,
+    )
 
     shutdown_event = threading.Event()
     shutdown_triggered = False
@@ -1831,23 +2464,17 @@ def main():
         except (ValueError, OSError):
             pass
 
-    # Pre-warm slot 0 asynchronously so the first MCP initialize is fast.
-    def _prewarm():
-        try:
-            pool.prewarm()
-        except Exception as e:
-            _log(f"prewarm failed (will retry on first initialize): {e}")
-
-    threading.Thread(target=_prewarm, daemon=True).start()
+    # Pre-warm slot 0 asynchronously only for servers configured with prewarm enabled.
+    threading.Thread(target=pool_registry.prewarm_configured, daemon=True).start()
     _log(
         f"listening on {LISTEN_HOST}:{LISTEN_PORT}{MCP_PATH} "
-        f"(pool_size={CHILD_POOL_SIZE}, idle_ttl={CHILD_IDLE_TTL:.0f}s)"
+        f"(default={pool_registry.default_server}, servers={len(pool_registry.server_ids())}, "
+        f"pool_size={CHILD_POOL_SIZE}, idle_ttl={CHILD_IDLE_TTL:.0f}s)"
     )
     try:
         srv.serve_forever()
     finally:
-        sessions.close_all()
-        pool.stop()
+        pool_registry.stop_all()
 
 
 if __name__ == "__main__":

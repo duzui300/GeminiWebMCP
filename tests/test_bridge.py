@@ -18,6 +18,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "src"))
 
 import bridge  # noqa: E402
+import registry  # noqa: E402
 
 
 MOCK_CHILD_CODE = r"""
@@ -66,6 +67,35 @@ for raw in sys.stdin:
         }
         sys.stdout.write(json.dumps(note) + "\n")
         sys.stdout.flush()
+        resp = {"jsonrpc": "2.0", "id": mid, "result": {"ok": True}}
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+    elif method == "emit_custom":
+        data = (msg.get("params") or {}).get("data", "hello")
+        note = {
+            "jsonrpc": "2.0",
+            "method": "notifications/message",
+            "params": {"level": "info", "data": data},
+        }
+        sys.stdout.write(json.dumps(note) + "\n")
+        sys.stdout.flush()
+        resp = {"jsonrpc": "2.0", "id": mid, "result": {"ok": True}}
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+    elif method == "cwd":
+        resp = {"jsonrpc": "2.0", "id": mid, "result": {"cwd": __import__("os").getcwd()}}
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+    elif method == "noisy_stdout":
+        sys.stdout.write("plain non-json banner\n")
+        sys.stdout.write("{bad json line\n")
+        sys.stdout.flush()
+        resp = {"jsonrpc": "2.0", "id": mid, "result": {"ok": True}}
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+    elif method == "noisy_stderr":
+        sys.stderr.write("diagnostic stderr line\n")
+        sys.stderr.flush()
         resp = {"jsonrpc": "2.0", "id": mid, "result": {"ok": True}}
         sys.stdout.write(json.dumps(resp) + "\n")
         sys.stdout.flush()
@@ -860,6 +890,674 @@ class BridgeUnitTests(unittest.TestCase):
         while time.monotonic() < deadline and worker._proc is not None:
             time.sleep(0.05)
         self.assertIsNone(worker._proc)
+
+
+class PoolRegistryMultiServerTests(unittest.TestCase):
+    BRIDGE_TOKEN = "unit-test-multi-bridge-token-987654"
+
+    def _start_registry_bridge(self, configs, default_server=None, bridge_token=None):
+        pool_reg = bridge.PoolRegistry(configs=configs, default_server=default_server)
+        tok = self.BRIDGE_TOKEN if bridge_token is None else bridge_token
+        srv = bridge.BridgeServer(
+            ("127.0.0.1", 0),
+            bridge.BridgeHandler,
+            bridge_token=tok,
+            registry=pool_reg,
+        )
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        self.addCleanup(lambda: (srv.shutdown(), srv.server_close(), pool_reg.stop_all()))
+        return srv, pool_reg
+
+    def _req(self, port, method, path, body=None, headers=None, include_token=True):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        hdrs = dict(headers or {})
+        if include_token and "X-Bridge-Token" not in hdrs:
+            hdrs["X-Bridge-Token"] = self.BRIDGE_TOKEN
+        raw = None
+        if body is not None:
+            raw = body if isinstance(body, bytes) else json.dumps(body).encode("utf-8")
+            hdrs.setdefault("Content-Type", "application/json")
+        conn.request(method, path, body=raw, headers=hdrs)
+        resp = conn.getresponse()
+        data = resp.read()
+        out_hdrs = {k.lower(): v for k, v in resp.getheaders()}
+        conn.close()
+        return resp.status, out_hdrs, data
+
+    def _init_session(self, port, path):
+        st, hdrs, body = self._req(
+            port,
+            "POST",
+            path,
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+        )
+        return st, hdrs, json.loads(body.decode("utf-8"))
+
+    def test_routing_mcp_id_default_and_404_for_unknown_malformed_disabled(self):
+        configs = {
+            "server-a": {"command": _mock_cmd(), "env": {"SRV_NAME": "alpha"}, "pool_size": 1},
+            "server-b": {"command": _mock_cmd(), "env": {"SRV_NAME": "beta"}, "pool_size": 1},
+            "disabled-srv": {"command": _mock_cmd(), "enabled": False, "pool_size": 1},
+        }
+        srv, _ = self._start_registry_bridge(configs, default_server="server-a")
+        port = srv.server_address[1]
+
+        # Bare /mcp routes to default server (server-a)
+        st, hdrs, _ = self._init_session(port, "/mcp")
+        self.assertEqual(st, 200)
+        sid_default = hdrs["mcp-session-id"]
+        st, _, body = self._req(
+            port, "POST", "/mcp",
+            {"jsonrpc": "2.0", "id": 2, "method": "env", "params": {}},
+            headers={"Mcp-Session-Id": sid_default},
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(body)["result"]["env"]["SRV_NAME"], "alpha")
+
+        # /mcp/server-b routes to server-b
+        st, hdrs, _ = self._init_session(port, "/mcp/server-b")
+        self.assertEqual(st, 200)
+        sid_b = hdrs["mcp-session-id"]
+        st, _, body = self._req(
+            port, "POST", "/mcp/server-b",
+            {"jsonrpc": "2.0", "id": 3, "method": "env", "params": {}},
+            headers={"Mcp-Session-Id": sid_b},
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(body)["result"]["env"]["SRV_NAME"], "beta")
+
+        # DELETE /mcp/server-b closes only server-b's session
+        st, _, _ = self._req(port, "DELETE", "/mcp/server-b", headers={"Mcp-Session-Id": sid_b})
+        self.assertEqual(st, 200)
+        st, _, body = self._req(
+            port, "POST", "/mcp/server-b",
+            {"jsonrpc": "2.0", "id": 4, "method": "ping"},
+            headers={"Mcp-Session-Id": sid_b},
+        )
+        self.assertEqual(st, 404)
+        self.assertEqual(json.loads(body)["error"]["code"], -32001)
+
+        # Unknown, malformed, reserved, and disabled IDs return 404 {"error":"not_found"} across POST/GET/DELETE
+        bad_paths = [
+            "/mcp/unknown-srv",
+            "/mcp/disabled-srv",
+            "/mcp/",
+            "/mcp/UPPERCASE",
+            "/mcp/a/b",
+            "/mcp/../etc",
+            "/mcp/healthz",
+            "/mcp/bad%20id",
+        ]
+        for bad_path in bad_paths:
+            for method in ("POST", "GET", "DELETE"):
+                req_body = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}} if method == "POST" else None
+                st, _, body = self._req(port, method, bad_path, body=req_body, headers={"Mcp-Session-Id": sid_default})
+                self.assertEqual(st, 404, f"{method} {bad_path} expected 404, got {st}")
+                self.assertEqual(json.loads(body), {"error": "not_found"})
+
+    def test_lazy_instantiation_and_prewarm_behavior(self):
+        configs = {
+            f"srv-{i}": {"command": _mock_cmd(), "pool_size": 1, "idle_ttl": 60.0}
+            for i in range(1, 6)
+        }
+        srv, pool_reg = self._start_registry_bridge(configs, default_server="srv-1")
+        port = srv.server_address[1]
+
+        # Initially zero pools instantiated and zero alive workers
+        pool_reg.prewarm_configured()
+        st, _, body = self._req(port, "GET", "/healthz", include_token=False)
+        self.assertEqual(st, 200)
+        health = json.loads(body)
+        for i in range(1, 6):
+            s = health["servers"][f"srv-{i}"]
+            self.assertFalse(s["instantiated"])
+            self.assertEqual(s["alive_workers"], 0)
+
+        # Initialize only srv-3 -> only srv-3 spawns a worker
+        st, _, _ = self._init_session(port, "/mcp/srv-3")
+        self.assertEqual(st, 200)
+        st, _, body = self._req(port, "GET", "/healthz", include_token=False)
+        health = json.loads(body)
+        self.assertTrue(health["servers"]["srv-3"]["instantiated"])
+        self.assertEqual(health["servers"]["srv-3"]["alive_workers"], 1)
+        for i in (1, 2, 4, 5):
+            self.assertFalse(health["servers"][f"srv-{i}"]["instantiated"])
+            self.assertEqual(health["servers"][f"srv-{i}"]["alive_workers"], 0)
+
+        # Explicitly prewarmed server spawns slot 0 on prewarm_configured()
+        prewarm_reg = bridge.PoolRegistry(
+            configs={
+                "warm": {"command": _mock_cmd(), "pool_size": 1, "prewarm": True},
+                "cold": {"command": _mock_cmd(), "pool_size": 1, "prewarm": False},
+            },
+            default_server="warm",
+        )
+        self.addCleanup(prewarm_reg.stop_all)
+        prewarm_reg.prewarm_configured()
+        h = prewarm_reg.health_stats()
+        self.assertEqual(h["servers"]["warm"]["alive_workers"], 1)
+        self.assertEqual(h["servers"]["cold"]["alive_workers"], 0)
+        self.assertFalse(h["servers"]["cold"]["instantiated"])
+
+    def test_idle_reaping_of_lazy_server_including_slot0_and_respawn(self):
+        configs = {
+            "lazy-srv": {"command": _mock_cmd(), "pool_size": 1, "idle_ttl": 0.25, "prewarm": False},
+            "warm-srv": {"command": _mock_cmd(), "pool_size": 1, "idle_ttl": 0.25, "prewarm": True},
+        }
+        srv, pool_reg = self._start_registry_bridge(configs, default_server="lazy-srv")
+        port = srv.server_address[1]
+
+        st, hdrs_lazy, _ = self._init_session(port, "/mcp/lazy-srv")
+        self.assertEqual(st, 200)
+        sid_lazy = hdrs_lazy["mcp-session-id"]
+        st, _, body = self._req(
+            port, "POST", "/mcp/lazy-srv",
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {}},
+            headers={"Mcp-Session-Id": sid_lazy},
+        )
+        self.assertEqual(st, 200)
+        pid1 = json.loads(body)["result"]["pid"]
+
+        st, _, _ = self._init_session(port, "/mcp/warm-srv")
+        self.assertEqual(st, 200)
+
+        # Wait for lazy-srv slot 0 to be reaped after idle_ttl
+        deadline = time.monotonic() + 5.0
+        reaped = False
+        while time.monotonic() < deadline:
+            st_lazy = pool_reg.server_health_stats("lazy-srv")
+            if st_lazy["alive_workers"] == 0 and st_lazy["reaps"] >= 1:
+                reaped = True
+                break
+            time.sleep(0.05)
+        self.assertTrue(reaped, "lazy server slot 0 was not reaped after idle_ttl")
+        # Prewarmed server slot 0 stays alive
+        self.assertEqual(pool_reg.server_health_stats("warm-srv")["alive_workers"], 1)
+
+        # Subsequent request on the existing lazy session transparently respawns slot 0
+        st, _, body = self._req(
+            port, "POST", "/mcp/lazy-srv",
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {}},
+            headers={"Mcp-Session-Id": sid_lazy},
+        )
+        self.assertEqual(st, 200)
+        pid2 = json.loads(body)["result"]["pid"]
+        self.assertNotEqual(pid1, pid2)
+
+    def test_per_server_env_sanitization_cwd_and_timeouts(self):
+        with tempfile.TemporaryDirectory() as dir_a, tempfile.TemporaryDirectory() as dir_b:
+            configs = {
+                "server-a": {
+                    "command": _mock_cmd(),
+                    "env": {
+                        "SERVER_TAG": "alpha",
+                        "MCP_BRIDGE_TOKEN": "attempted-override-secret",
+                        "MCP_OWNER_CODE": "attempted-owner-leak",
+                    },
+                    "cwd": dir_a,
+                    "pool_size": 1,
+                    "rpc_timeout": 0.3,
+                    "init_timeout": 5.0,
+                },
+                "server-b": {
+                    "command": _mock_cmd(delay_init=3.0),
+                    "env": {"SERVER_TAG": "beta"},
+                    "cwd": dir_b,
+                    "pool_size": 1,
+                    "init_timeout": 0.3,
+                },
+            }
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "MCP_BRIDGE_TOKEN": "host-bridge-secret",
+                    "MCP_OWNER_CODE": "host-owner-secret",
+                    "MCP_REGISTRY_FILE": "/tmp/should-not-leak.json",
+                    "SAFE_HOST_VAR": "visible-to-child",
+                },
+                clear=False,
+            ):
+                srv, pool_reg = self._start_registry_bridge(configs, default_server="server-a")
+                port = srv.server_address[1]
+                try:
+                    st, hdrs_a, _ = self._init_session(port, "/mcp/server-a")
+                    self.assertEqual(st, 200)
+                    sid_a = hdrs_a["mcp-session-id"]
+
+                    # Check env sanitization + per-server env merge
+                    st, _, body = self._req(
+                        port, "POST", "/mcp/server-a",
+                        {"jsonrpc": "2.0", "id": 2, "method": "env", "params": {}},
+                        headers={"Mcp-Session-Id": sid_a},
+                    )
+                    self.assertEqual(st, 200)
+                    child_env = json.loads(body)["result"]["env"]
+                    self.assertEqual(child_env.get("SERVER_TAG"), "alpha")
+                    self.assertEqual(child_env.get("SAFE_HOST_VAR"), "visible-to-child")
+                    self.assertNotIn("MCP_BRIDGE_TOKEN", child_env)
+                    self.assertNotIn("MCP_OWNER_CODE", child_env)
+                    self.assertNotIn("MCP_REGISTRY_FILE", child_env)
+
+                    # Check per-server cwd (samefile handles Windows 8.3 short paths & case)
+                    st, _, body = self._req(
+                        port, "POST", "/mcp/server-a",
+                        {"jsonrpc": "2.0", "id": 3, "method": "cwd", "params": {}},
+                        headers={"Mcp-Session-Id": sid_a},
+                    )
+                    self.assertEqual(st, 200)
+                    self.assertTrue(os.path.samefile(json.loads(body)["result"]["cwd"], dir_a))
+
+                    # Check per-server rpc_timeout
+                    t0 = time.monotonic()
+                    st, _, body = self._req(
+                        port, "POST", "/mcp/server-a",
+                        {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"sleep": 3.0}},
+                        headers={"Mcp-Session-Id": sid_a},
+                    )
+                    self.assertEqual(st, 200)
+                    self.assertLess(time.monotonic() - t0, 2.5)
+                    self.assertEqual(json.loads(body)["error"]["code"], -32003)
+
+                    # Check per-server init_timeout on server-b
+                    t0 = time.monotonic()
+                    st, _, parsed = self._init_session(port, "/mcp/server-b")
+                    self.assertEqual(st, 502)
+                    self.assertLess(time.monotonic() - t0, 2.5)
+                    self.assertEqual(parsed["error"]["code"], -32002)
+                finally:
+                    # Stop all child processes before TemporaryDirectory removes dir_a/dir_b (Windows locks cwd).
+                    srv.shutdown()
+                    srv.server_close()
+                    pool_reg.stop_all()
+
+    def test_session_and_sse_isolation_across_servers(self):
+        configs = {
+            "server-a": {"command": _mock_cmd(), "pool_size": 1},
+            "server-b": {"command": _mock_cmd(), "pool_size": 1},
+        }
+        srv, _ = self._start_registry_bridge(configs, default_server="server-b")
+        port = srv.server_address[1]
+
+        st, hdrs_a, _ = self._init_session(port, "/mcp/server-a")
+        self.assertEqual(st, 200)
+        sid_a = hdrs_a["mcp-session-id"]
+
+        st, hdrs_b, _ = self._init_session(port, "/mcp/server-b")
+        self.assertEqual(st, 200)
+        sid_b = hdrs_b["mcp-session-id"]
+
+        # Cross-server session IDs return 404 (-32001) on POST, GET, DELETE
+        for target_path in ("/mcp/server-b", "/mcp"):
+            st, _, body = self._req(
+                port, "POST", target_path,
+                {"jsonrpc": "2.0", "id": 10, "method": "ping"},
+                headers={"Mcp-Session-Id": sid_a},
+            )
+            self.assertEqual(st, 404)
+            self.assertEqual(json.loads(body)["error"]["code"], -32001)
+
+            st, _, body = self._req(
+                port, "GET", target_path,
+                headers={"Mcp-Session-Id": sid_a, "Accept": "text/event-stream"},
+            )
+            self.assertEqual(st, 404)
+            self.assertEqual(json.loads(body)["error"]["code"], -32001)
+
+            st, _, body = self._req(
+                port, "DELETE", target_path,
+                headers={"Mcp-Session-Id": sid_a},
+            )
+            self.assertEqual(st, 404)
+            self.assertEqual(json.loads(body)["error"]["code"], -32001)
+
+        # SSE notifications stay strictly isolated per server
+        conn_a = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+        conn_b = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+        try:
+            conn_a.request("GET", "/mcp/server-a", headers={
+                "X-Bridge-Token": self.BRIDGE_TOKEN,
+                "Mcp-Session-Id": sid_a,
+                "Accept": "text/event-stream",
+            })
+            resp_a = conn_a.getresponse()
+            self.assertEqual(resp_a.status, 200)
+            self.assertEqual(resp_a.fp.readline(), b": connected\n")
+            self.assertEqual(resp_a.fp.readline(), b"\n")
+
+            conn_b.request("GET", "/mcp/server-b", headers={
+                "X-Bridge-Token": self.BRIDGE_TOKEN,
+                "Mcp-Session-Id": sid_b,
+                "Accept": "text/event-stream",
+            })
+            resp_b = conn_b.getresponse()
+            self.assertEqual(resp_b.status, 200)
+            self.assertEqual(resp_b.fp.readline(), b": connected\n")
+            self.assertEqual(resp_b.fp.readline(), b"\n")
+
+            # Emit distinct notifications on each server
+            st, _, _ = self._req(
+                port, "POST", "/mcp/server-a",
+                {"jsonrpc": "2.0", "id": 20, "method": "emit_custom", "params": {"data": "only-for-a"}},
+                headers={"Mcp-Session-Id": sid_a},
+            )
+            self.assertEqual(st, 200)
+            st, _, _ = self._req(
+                port, "POST", "/mcp/server-b",
+                {"jsonrpc": "2.0", "id": 21, "method": "emit_custom", "params": {"data": "only-for-b"}},
+                headers={"Mcp-Session-Id": sid_b},
+            )
+            self.assertEqual(st, 200)
+
+            def read_event(resp):
+                chunks = b""
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline and b"data:" not in chunks:
+                    line = resp.fp.readline()
+                    if not line:
+                        break
+                    chunks += line
+                return chunks.decode("utf-8", errors="replace")
+
+            ev_a = read_event(resp_a)
+            ev_b = read_event(resp_b)
+            self.assertIn("only-for-a", ev_a)
+            self.assertNotIn("only-for-b", ev_a)
+            self.assertIn("only-for-b", ev_b)
+            self.assertNotIn("only-for-a", ev_b)
+        finally:
+            conn_a.close()
+            conn_b.close()
+
+    def test_crash_and_stall_isolation_between_servers(self):
+        configs = {
+            "server-a": {"command": _mock_cmd(), "pool_size": 1},
+            "server-b": {"command": _mock_cmd(), "pool_size": 1},
+        }
+        srv, _ = self._start_registry_bridge(configs, default_server="server-a")
+        port = srv.server_address[1]
+
+        _, hdrs_a, _ = self._init_session(port, "/mcp/server-a")
+        sid_a = hdrs_a["mcp-session-id"]
+        _, hdrs_b, _ = self._init_session(port, "/mcp/server-b")
+        sid_b = hdrs_b["mcp-session-id"]
+
+        st, _, body = self._req(
+            port, "POST", "/mcp/server-b",
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {}},
+            headers={"Mcp-Session-Id": sid_b},
+        )
+        self.assertEqual(st, 200)
+        pid_b_before = json.loads(body)["result"]["pid"]
+
+        # Slow call on server-a must not block concurrent fast call on server-b
+        slow_done = []
+
+        def slow_a():
+            slow_done.append(
+                self._req(
+                    port, "POST", "/mcp/server-a",
+                    {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"sleep": 1.5}},
+                    headers={"Mcp-Session-Id": sid_a},
+                )
+            )
+
+        t = threading.Thread(target=slow_a)
+        t.start()
+        time.sleep(0.05)
+        t0 = time.monotonic()
+        st, _, body = self._req(
+            port, "POST", "/mcp/server-b",
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {}},
+            headers={"Mcp-Session-Id": sid_b},
+        )
+        elapsed_b = time.monotonic() - t0
+        self.assertEqual(st, 200)
+        self.assertLess(elapsed_b, 1.0)
+        self.assertEqual(json.loads(body)["result"]["pid"], pid_b_before)
+        t.join(timeout=5)
+        self.assertEqual(slow_done[0][0], 200)
+
+        # Crashing server-a leaves server-b healthy and unaffected
+        st, _, body = self._req(
+            port, "POST", "/mcp/server-a",
+            {"jsonrpc": "2.0", "id": 4, "method": "crash"},
+            headers={"Mcp-Session-Id": sid_a},
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(body)["error"]["code"], -32002)
+
+        st, _, body = self._req(
+            port, "POST", "/mcp/server-b",
+            {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {}},
+            headers={"Mcp-Session-Id": sid_b},
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(body)["result"]["pid"], pid_b_before)
+
+    def test_worker_logs_prefixed_with_mcp_id_and_slot_id_without_env_leak(self):
+        sessions = bridge.SessionManager(mcp_id="github")
+        worker = bridge.MCPChildWorker(
+            2,
+            sessions,
+            cmd_resolver=_mock_cmd,
+            mcp_id="github",
+            env={"GITHUB_SECRET_TOKEN": "ghp_super_secret_value_12345"},
+        )
+        self.addCleanup(worker.stop)
+
+        buf = io.StringIO()
+        with mock.patch("sys.stdout", buf):
+            worker.ensure_ready()
+            worker.request({"jsonrpc": "2.0", "id": 1, "method": "noisy_stdout"})
+            worker.request({"jsonrpc": "2.0", "id": 2, "method": "noisy_stderr"})
+            time.sleep(0.1)
+            worker.stop()
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and "child process exited" not in buf.getvalue():
+                time.sleep(0.05)
+
+        logs = buf.getvalue()
+        self.assertIn("mcp[github] worker[2] starting MCP child:", logs)
+        self.assertIn("mcp[github] worker[2] ready", logs)
+        self.assertIn("mcp[github] worker[2] child stdout (non-json): plain non-json banner", logs)
+        self.assertIn("mcp[github] worker[2] child stdout (bad json): {bad json line", logs)
+        self.assertIn("mcp[github] worker[2] child stderr: diagnostic stderr line", logs)
+        self.assertIn("mcp[github] worker[2] child process exited", logs)
+        self.assertNotIn("ghp_super_secret_value_12345", logs)
+
+    def test_healthz_and_healthz_by_id_backward_compat_and_no_secret_leak(self):
+        configs = {
+            "default-srv": {
+                "command": _mock_cmd(),
+                "env": {"SECRET_ONE": "top-secret-alpha-111"},
+                "pool_size": 2,
+            },
+            "extra-srv": {
+                "command": _mock_cmd(),
+                "env": {"SECRET_TWO": "top-secret-beta-222"},
+                "pool_size": 1,
+            },
+            "off-srv": {
+                "command": _mock_cmd(),
+                "enabled": False,
+                "pool_size": 1,
+            },
+        }
+        srv, _ = self._start_registry_bridge(configs, default_server="default-srv")
+        port = srv.server_address[1]
+
+        st, _, raw = self._req(port, "GET", "/healthz", include_token=False)
+        self.assertEqual(st, 200)
+        text = raw.decode("utf-8")
+        self.assertNotIn("top-secret-alpha-111", text)
+        self.assertNotIn("top-secret-beta-222", text)
+        data = json.loads(text)
+
+        # Legacy top-level fields preserved
+        for key in (
+            "ok", "child_pid", "child_alive", "initialized", "pool_size",
+            "alive_workers", "in_flight", "active_sessions", "total_requests",
+            "restarts", "reaps", "workers", "default_server", "servers",
+        ):
+            self.assertIn(key, data)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["default_server"], "default-srv")
+        self.assertEqual(set(data["servers"].keys()), {"default-srv", "extra-srv", "off-srv"})
+        self.assertEqual(data["servers"]["extra-srv"]["state"], "idle")
+        self.assertFalse(data["servers"]["extra-srv"]["instantiated"])
+        self.assertEqual(data["servers"]["off-srv"]["state"], "disabled")
+
+        # GET /healthz/<id>
+        st, _, raw_extra = self._req(port, "GET", "/healthz/extra-srv", include_token=False)
+        self.assertEqual(st, 200)
+        self.assertNotIn("top-secret-beta-222", raw_extra.decode("utf-8"))
+        extra_data = json.loads(raw_extra)
+        self.assertEqual(extra_data["mcp_id"], "extra-srv")
+        self.assertFalse(extra_data["instantiated"])
+
+        # Unknown and malformed /healthz/<id> return 404
+        for bad in ("/healthz/unknown", "/healthz/BAD_ID", "/healthz/../etc", "/healthz/a/b"):
+            st, _, body = self._req(port, "GET", bad, include_token=False)
+            self.assertEqual(st, 404)
+            self.assertEqual(json.loads(body), {"error": "not_found"})
+
+    def test_reload_removes_deleted_restarts_modified_keeps_unchanged(self):
+        configs_v1 = {
+            "keep-srv": {"command": _mock_cmd(), "env": {"VER": "1"}, "pool_size": 1},
+            "modify-srv": {"command": _mock_cmd(), "env": {"VER": "1"}, "pool_size": 1},
+            "remove-srv": {"command": _mock_cmd(), "env": {"VER": "1"}, "pool_size": 1},
+        }
+        srv, pool_reg = self._start_registry_bridge(configs_v1, default_server="keep-srv")
+        port = srv.server_address[1]
+
+        _, hdrs_keep, _ = self._init_session(port, "/mcp/keep-srv")
+        sid_keep = hdrs_keep["mcp-session-id"]
+        _, hdrs_mod, _ = self._init_session(port, "/mcp/modify-srv")
+        sid_mod = hdrs_mod["mcp-session-id"]
+        _, hdrs_rem, _ = self._init_session(port, "/mcp/remove-srv")
+        sid_rem = hdrs_rem["mcp-session-id"]
+
+        st, _, body = self._req(
+            port, "POST", "/mcp/keep-srv",
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {}},
+            headers={"Mcp-Session-Id": sid_keep},
+        )
+        self.assertEqual(st, 200)
+        keep_pid_before = json.loads(body)["result"]["pid"]
+
+        # Reload: keep keep-srv identical, modify modify-srv env, remove remove-srv, add added-srv
+        configs_v2 = {
+            "keep-srv": {"command": _mock_cmd(), "env": {"VER": "1"}, "pool_size": 1},
+            "modify-srv": {"command": _mock_cmd(), "env": {"VER": "2"}, "pool_size": 1},
+            "added-srv": {"command": _mock_cmd(), "env": {"VER": "new"}, "pool_size": 1},
+        }
+        pool_reg.reload(configs_v2, default_server="keep-srv")
+
+        # Unchanged server keeps session and worker PID alive
+        st, _, body = self._req(
+            port, "POST", "/mcp/keep-srv",
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {}},
+            headers={"Mcp-Session-Id": sid_keep},
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(body)["result"]["pid"], keep_pid_before)
+
+        # Modified server closed old session and spawns fresh worker with updated env
+        st, _, body = self._req(
+            port, "POST", "/mcp/modify-srv",
+            {"jsonrpc": "2.0", "id": 3, "method": "ping"},
+            headers={"Mcp-Session-Id": sid_mod},
+        )
+        self.assertEqual(st, 404)
+        self.assertEqual(json.loads(body)["error"]["code"], -32001)
+
+        st, hdrs_mod2, _ = self._init_session(port, "/mcp/modify-srv")
+        self.assertEqual(st, 200)
+        st, _, body = self._req(
+            port, "POST", "/mcp/modify-srv",
+            {"jsonrpc": "2.0", "id": 4, "method": "env", "params": {}},
+            headers={"Mcp-Session-Id": hdrs_mod2["mcp-session-id"]},
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(body)["result"]["env"]["VER"], "2")
+
+        # Removed server returns 404 not_found
+        st, _, body = self._req(
+            port, "POST", "/mcp/remove-srv",
+            {"jsonrpc": "2.0", "id": 5, "method": "ping"},
+            headers={"Mcp-Session-Id": sid_rem},
+        )
+        self.assertEqual(st, 404)
+        self.assertEqual(json.loads(body), {"error": "not_found"})
+
+        # Newly added server instantiates lazily
+        self.assertFalse(pool_reg.server_health_stats("added-srv")["instantiated"])
+        st, hdrs_add, _ = self._init_session(port, "/mcp/added-srv")
+        self.assertEqual(st, 200)
+        st, _, body = self._req(
+            port, "POST", "/mcp/added-srv",
+            {"jsonrpc": "2.0", "id": 6, "method": "env", "params": {}},
+            headers={"Mcp-Session-Id": hdrs_add["mcp-session-id"]},
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(body)["result"]["env"]["VER"], "new")
+
+        # Invalid reload fails atomically without disturbing existing servers
+        with self.assertRaises(ValueError):
+            pool_reg.reload({"BAD_UPPER": {"command": _mock_cmd()}})
+        st, _, body = self._req(
+            port, "POST", "/mcp/keep-srv",
+            {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {}},
+            headers={"Mcp-Session-Id": sid_keep},
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(body)["result"]["pid"], keep_pid_before)
+
+    def test_pool_registry_from_registry_file_and_legacy_fallback(self):
+        with tempfile.TemporaryDirectory() as td:
+            reg_path = os.path.join(td, "mcp_servers.json")
+            cmd = _mock_cmd()
+            registry.save_registry(
+                {
+                    "version": 1,
+                    "default_server": "alpha",
+                    "servers": {
+                        "alpha": {
+                            "command": cmd[0],
+                            "args": list(cmd[1:]),
+                            "env": {"WHO": "alpha"},
+                            "pool": {"pool_size": 2, "idle_ttl": 30},
+                        },
+                        "beta": {
+                            "command": cmd[0],
+                            "args": list(cmd[1:]),
+                            "env": {"WHO": "beta"},
+                            "pool": {"pool_size": 1, "idle_ttl": 10},
+                        },
+                    },
+                },
+                path=reg_path,
+            )
+            pool_reg = bridge.PoolRegistry.from_registry(path=reg_path)
+            self.addCleanup(pool_reg.stop_all)
+            self.assertEqual(pool_reg.default_server, "alpha")
+            self.assertEqual(set(pool_reg.server_ids()), {"alpha", "beta"})
+            # Non-synthetic registry servers are lazy by default
+            pool_reg.prewarm_configured()
+            self.assertEqual(pool_reg.health_stats()["servers"]["alpha"]["alive_workers"], 0)
+            self.assertEqual(pool_reg.health_stats()["servers"]["beta"]["alive_workers"], 0)
+
+            # Missing registry file synthesizes legacy default server with prewarm=True
+            missing_path = os.path.join(td, "does_not_exist.json")
+            legacy_reg = bridge.PoolRegistry.from_registry(
+                path=missing_path,
+                env={"MCP_CHILD_CMD": f'"{sys.executable}" -u -c pass'},
+            )
+            self.addCleanup(legacy_reg.stop_all)
+            self.assertEqual(legacy_reg.default_server, "default")
+            self.assertTrue(legacy_reg._configs["default"].prewarm)
+            self.assertTrue(legacy_reg._configs["default"].synthetic)
 
 
 if __name__ == "__main__":
