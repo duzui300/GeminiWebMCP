@@ -53,6 +53,14 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+try:
+    import registry as _registry_mod
+except ImportError:
+    try:
+        from . import registry as _registry_mod
+    except ImportError:
+        _registry_mod = None
+
 
 def _env_int(name, default, minimum=None, maximum=None):
     raw = os.environ.get(name)
@@ -108,6 +116,10 @@ BRIDGE_TOKEN_FILE = (
     or os.path.join(CONF_DIR, "bridge_token")
 )
 STORE_FILE = os.path.join(CONF_DIR, "store.json")
+REGISTRY_FILE = os.path.expanduser(
+    os.environ.get("MCP_REGISTRY_FILE", "").strip()
+    or os.path.join(CONF_DIR, "mcp_servers.json")
+)
 
 PUBLIC_HOST = (
     os.environ.get("MCP_PUBLIC_HOST", "mcp.example.com").strip() or "mcp.example.com"
@@ -402,19 +414,29 @@ def _csrf_binding(cookie_val):
     return hashlib.sha256(cookie_val.encode("utf-8")).hexdigest()
 
 
-def _csrf_token(cookie_val, client_id, redirect_uri):
+def _csrf_token(cookie_val, client_id, redirect_uri, resource=None, scope=""):
     exp = int(time.time()) + CSRF_TTL
     nonce = secrets.token_urlsafe(16)
     key = _read_secret(COOKIE_SECRET_FILE).encode("utf-8")
+    canon_resource = RESOURCE_URL if resource is None else resource
     payload = json.dumps(
-        ["csrf-v2", exp, nonce, _csrf_binding(cookie_val), client_id, redirect_uri],
+        [
+            "csrf-v3",
+            exp,
+            nonce,
+            _csrf_binding(cookie_val),
+            client_id,
+            redirect_uri,
+            canon_resource,
+            scope or "",
+        ],
         separators=(",", ":"), ensure_ascii=True,
     ).encode("utf-8")
     sig = hmac.new(key, payload, hashlib.sha256).hexdigest()
     return f"{exp}.{nonce}.{sig}"
 
 
-def _valid_csrf_token(token, cookie_val, client_id, redirect_uri):
+def _valid_csrf_token(token, cookie_val, client_id, redirect_uri, resource=None, scope=""):
     if not token:
         return False
     parts = token.split(".")
@@ -431,8 +453,18 @@ def _valid_csrf_token(token, cookie_val, client_id, redirect_uri):
         key = _read_secret(COOKIE_SECRET_FILE).encode("utf-8")
     except FileNotFoundError:
         return False
+    canon_resource = RESOURCE_URL if resource is None else resource
     payload = json.dumps(
-        ["csrf-v2", exp, nonce, _csrf_binding(cookie_val), client_id, redirect_uri],
+        [
+            "csrf-v3",
+            exp,
+            nonce,
+            _csrf_binding(cookie_val),
+            client_id,
+            redirect_uri,
+            canon_resource,
+            scope or "",
+        ],
         separators=(",", ":"), ensure_ascii=True,
     ).encode("utf-8")
     expect = hmac.new(key, payload, hashlib.sha256).hexdigest()
@@ -561,6 +593,196 @@ _store_sig = None
 
 class StoreCorruptError(RuntimeError):
     """Raised when store.json exists but cannot be parsed as a JSON object."""
+
+
+_RegistryError = (
+    _registry_mod.RegistryError if _registry_mod is not None else RuntimeError
+)
+_SERVER_ID_RE = (
+    _registry_mod.SERVER_ID_RE
+    if _registry_mod is not None
+    else re.compile(r"\A[a-z0-9][a-z0-9_-]{0,63}\Z")
+)
+_RESERVED_SERVER_IDS = (
+    _registry_mod.RESERVED_SERVER_IDS
+    if _registry_mod is not None
+    else frozenset({
+        ".", "..", ".well-known", "well-known", "healthz", "oauth", "mcp",
+        "approve", "register", "authorize", "token", "admin", "metrics", "status",
+    })
+)
+
+
+class _FallbackAuthConfig:
+    __slots__ = ("scopes",)
+
+    def __init__(self, scopes):
+        self.scopes = tuple(scopes)
+
+
+class _FallbackServerSpec:
+    __slots__ = ("id", "enabled", "auth", "synthetic")
+
+    def __init__(self, server_id, scopes):
+        self.id = server_id
+        self.enabled = True
+        self.auth = _FallbackAuthConfig(scopes)
+        self.synthetic = True
+
+
+class _FallbackRegistrySnapshot:
+    """Single-server fallback snapshot used when registry.py is unavailable."""
+
+    def __init__(self):
+        self.default_server = "default"
+        self.synthetic = True
+        self._default_spec = _FallbackServerSpec("default", SCOPES)
+        self.servers = {"default": self._default_spec}
+
+    def get_server(self, server_id, *, enabled_only=False):
+        spec = self.servers.get(server_id)
+        if spec is None or (enabled_only and not spec.enabled):
+            return None
+        return spec
+
+    def get_default_server(self):
+        return self._default_spec
+
+    def list_enabled_servers(self):
+        return (self._default_spec,)
+
+
+class _McpRoute:
+    __slots__ = ("server_id", "is_default", "resource", "metadata_url", "upstream_path", "scopes")
+
+    def __init__(self, server_id, is_default, resource, metadata_url, upstream_path, scopes):
+        self.server_id = server_id
+        self.is_default = is_default
+        self.resource = resource
+        self.metadata_url = metadata_url
+        self.upstream_path = upstream_path
+        self.scopes = tuple(scopes)
+
+
+def _is_valid_server_id(server_id):
+    if not isinstance(server_id, str) or not server_id:
+        return False
+    if server_id in _RESERVED_SERVER_IDS or server_id.lower() in _RESERVED_SERVER_IDS:
+        return False
+    return bool(_SERVER_ID_RE.match(server_id))
+
+
+def _load_registry_readonly():
+    if _registry_mod is not None:
+        return _registry_mod.load_registry(path=REGISTRY_FILE)
+    return _FallbackRegistrySnapshot()
+
+
+def _resolve_mcp_route(path):
+    """Resolve /mcp or /mcp/<id> to an _McpRoute, or None if invalid/unknown/disabled."""
+    if path == "/mcp":
+        snap = _load_registry_readonly()
+        spec = snap.get_default_server()
+        upstream_path = (
+            UPSTREAM_PATH
+            if (snap.synthetic or UPSTREAM_PATH != "/mcp")
+            else f"/mcp/{spec.id}"
+        )
+        return _McpRoute(
+            server_id=spec.id,
+            is_default=True,
+            resource=RESOURCE_URL,
+            metadata_url=f"{PUBLIC_BASE}/.well-known/oauth-protected-resource",
+            upstream_path=upstream_path,
+            scopes=spec.auth.scopes,
+        )
+    if path.startswith("/mcp/"):
+        server_id = path[len("/mcp/"):]
+        if not _is_valid_server_id(server_id):
+            return None
+        snap = _load_registry_readonly()
+        spec = snap.get_server(server_id, enabled_only=True)
+        if spec is None:
+            return None
+        return _McpRoute(
+            server_id=spec.id,
+            is_default=False,
+            resource=f"{PUBLIC_BASE}/mcp/{spec.id}",
+            metadata_url=f"{PUBLIC_BASE}/.well-known/oauth-protected-resource/mcp/{spec.id}",
+            upstream_path=f"/mcp/{spec.id}",
+            scopes=spec.auth.scopes,
+        )
+    return None
+
+
+def _resolve_protected_resource_route(path):
+    """Resolve RFC 9728 protected-resource metadata paths to an _McpRoute, or None."""
+    if path in (
+        "/.well-known/oauth-protected-resource",
+        "/.well-known/oauth-protected-resource/mcp",
+    ):
+        return _resolve_mcp_route("/mcp")
+    prefix = "/.well-known/oauth-protected-resource/mcp/"
+    if path.startswith(prefix):
+        server_id = path[len(prefix):]
+        return _resolve_mcp_route(f"/mcp/{server_id}")
+    return None
+
+
+def _resolve_target_resource(raw_resource):
+    """Validate and normalize an RFC 8707 resource indicator to an _McpRoute, or None."""
+    if raw_resource is None or raw_resource == "":
+        return _resolve_mcp_route("/mcp")
+    if not isinstance(raw_resource, str):
+        return None
+    cleaned = raw_resource.strip()
+    if not cleaned:
+        return _resolve_mcp_route("/mcp")
+    try:
+        u = urllib.parse.urlsplit(cleaned)
+        _ = u.port
+    except ValueError:
+        return None
+    if (
+        u.scheme.lower() != "https"
+        or u.query
+        or u.fragment
+        or u.username is not None
+        or u.password is not None
+    ):
+        return None
+    pub = urllib.parse.urlsplit(PUBLIC_BASE)
+    if u.netloc.lower() != pub.netloc.lower():
+        return None
+    norm_path = u.path.rstrip("/")
+    if norm_path in ("", "/mcp"):
+        return _resolve_mcp_route("/mcp")
+    if norm_path.startswith("/mcp/"):
+        return _resolve_mcp_route(norm_path)
+    return None
+
+
+def _all_supported_scopes():
+    scopes = list(SCOPES)
+    seen = set(scopes)
+    try:
+        snap = _load_registry_readonly()
+        for spec in snap.list_enabled_servers():
+            for s in spec.auth.scopes:
+                if s not in seen:
+                    seen.add(s)
+                    scopes.append(s)
+    except _RegistryError:
+        pass
+    return scopes
+
+
+def _record_resource(rec):
+    """Return canonical resource for a store.json record; legacy records map strictly to /mcp."""
+    raw = rec.get("resource") if isinstance(rec, dict) else None
+    if not raw or not isinstance(raw, str):
+        return RESOURCE_URL
+    return raw.rstrip("/")
 
 
 def _read_secret(path):
@@ -727,13 +949,29 @@ def _valid_redirect(uri):
     return False
 
 
-def _valid_scope(scope_str):
+def _normalize_scope(scope_str, allowed_scopes=None):
     if not isinstance(scope_str, str) or not scope_str:
-        return False
+        return None
     if any(c in "\r\n\t\v\f" or ord(c) < 0x20 or ord(c) == 0x7f for c in scope_str):
-        return False
-    tokens = [t for t in scope_str.split(" ") if t]
-    return bool(tokens) and all(t in SCOPES for t in tokens)
+        return None
+    allowed = set(SCOPES) if allowed_scopes is None else set(allowed_scopes)
+    tokens = []
+    seen = set()
+    for t in scope_str.split(" "):
+        if not t:
+            continue
+        if t not in allowed:
+            return None
+        if t not in seen:
+            seen.add(t)
+            tokens.append(t)
+    if not tokens:
+        return None
+    return " ".join(tokens)
+
+
+def _valid_scope(scope_str, allowed_scopes=None):
+    return _normalize_scope(scope_str, allowed_scopes=allowed_scopes) is not None
 
 
 def _redirect_host(uri):
@@ -759,33 +997,52 @@ def _bearer_from_headers(headers):
     return auth[7:].strip() or None
 
 
-def _parse_scopes(scope_str):
+def _parse_scopes(scope_str, allowed_scopes=None):
     if not isinstance(scope_str, str):
         return set()
-    return {t for t in scope_str.split(" ") if t in SCOPES}
+    allowed = set(SCOPES) if allowed_scopes is None else set(allowed_scopes)
+    return {t for t in scope_str.split(" ") if t in allowed}
 
 
-def _check_mcp_auth(handler):
+def _check_mcp_auth(handler, expected_resource=None, allowed_scopes=None):
     """Return (ok, client_id_or_master, scopes_set)."""
     token = _bearer_from_headers(handler.headers)
     if not token:
         return False, None, set()
+    target_resource = (
+        RESOURCE_URL if expected_resource is None else expected_resource.rstrip("/")
+    )
     try:
         master = _read_secret(MASTER_BEARER_FILE)
     except FileNotFoundError:
         master = ""
     if master and _ct_eq(token, master):
-        return True, "master", set(SCOPES)
+        master_scopes = set(SCOPES)
+        if allowed_scopes:
+            master_scopes |= set(allowed_scopes)
+        return True, "master", master_scopes
     with _lock:
         data = _load_store_readonly()
         rec = data["access"].get(token)
         if rec and rec.get("exp", 0) >= time.time():
-            return True, rec.get("client_id", "?"), _parse_scopes(rec.get("scope", ""))
+            if _record_resource(rec) != target_resource:
+                return False, None, set()
+            return (
+                True,
+                rec.get("client_id", "?"),
+                _parse_scopes(rec.get("scope", ""), allowed_scopes=allowed_scopes),
+            )
     return False, None, set()
 
 
-def _mcp_scope_error(method, body_bytes, scopes, headers=None):
+def _mcp_scope_error(method, body_bytes, scopes, headers=None, allowed_scopes=None):
     """Return required scope string if scopes are insufficient, else None."""
+    if allowed_scopes is not None:
+        allowed_set = set(allowed_scopes)
+        if not (allowed_set & {"mcp:read", "mcp:write"}):
+            if not (scopes & allowed_set):
+                return allowed_scopes[0] if allowed_scopes else "mcp:read"
+            return None
     if not scopes or not (scopes & {"mcp:read", "mcp:write"}):
         return "mcp:read"
     if method in ("GET", "HEAD"):
@@ -993,9 +1250,20 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", "2")
             self.end_headers()
             return
-        if path == "/mcp":
+        try:
+            route = _resolve_mcp_route(path)
+        except _RegistryError as e:
+            _log(f"{self.address_string()} registry error: {e}")
+            self.close_connection = True
+            self.send_response(500)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if route is not None:
             try:
-                ok, _who, scopes = _check_mcp_auth(self)
+                ok, who, scopes = _check_mcp_auth(
+                    self, expected_resource=route.resource, allowed_scopes=route.scopes
+                )
             except StoreCorruptError as e:
                 _log(f"{self.address_string()} store error: {e}")
                 self.close_connection = True
@@ -1006,13 +1274,18 @@ class Handler(BaseHTTPRequestHandler):
             if not ok:
                 self.close_connection = True
                 self.send_response(401)
-                self.send_header("WWW-Authenticate", 'Bearer resource_metadata="'
-                                 f'{PUBLIC_BASE}/.well-known/oauth-protected-resource"')
+                self.send_header(
+                    "WWW-Authenticate",
+                    f'Bearer resource_metadata="{route.metadata_url}"',
+                )
                 _cors(self)
                 self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
-            missing_scope = _mcp_scope_error("HEAD", b"", scopes)
+            missing_scope = _mcp_scope_error(
+                "HEAD", b"", scopes,
+                allowed_scopes=None if who == "master" else route.scopes,
+            )
             if missing_scope:
                 self.close_connection = True
                 self.send_response(403)
@@ -1055,6 +1328,10 @@ class Handler(BaseHTTPRequestHandler):
             _log(f"{self.address_string()} store error: {e}")
             _send_json(self, 500, {"error": "server_error",
                                    "error_description": "store file is unreadable"})
+        except _RegistryError as e:
+            _log(f"{self.address_string()} registry error: {e}")
+            _send_json(self, 500, {"error": "server_error",
+                                   "error_description": "registry file is unreadable"})
 
     def _dispatch(self):
         if not _valid_host(self):
@@ -1071,14 +1348,16 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
-        elif path in ("/.well-known/oauth-protected-resource",
-                      "/.well-known/oauth-protected-resource/mcp"):
+        elif path == "/health":
+            snap = _load_registry_readonly()
+            enabled_ids = [spec.id for spec in snap.list_enabled_servers()]
             _send_json(self, 200, {
-                "resource": RESOURCE_URL,
-                "authorization_servers": [PUBLIC_BASE],
-                "scopes_supported": SCOPES,
-                "bearer_methods_supported": ["header"],
-            }, {"Access-Control-Allow-Origin": "*"})
+                "ok": True,
+                "status": "ok",
+                "default_server": snap.default_server,
+                "servers": enabled_ids,
+                "synthetic": snap.synthetic,
+            })
         elif path in ("/.well-known/oauth-authorization-server",
                       "/.well-known/openid-configuration"):
             _send_json(self, 200, {
@@ -1091,7 +1370,7 @@ class Handler(BaseHTTPRequestHandler):
                 "code_challenge_methods_supported": ["S256"],
                 "token_endpoint_auth_methods_supported": ["client_secret_basic",
                                                           "client_secret_post", "none"],
-                "scopes_supported": SCOPES,
+                "scopes_supported": _all_supported_scopes(),
             }, {"Access-Control-Allow-Origin": "*"})
         elif path == "/oauth/register":
             if self.command != "POST":
@@ -1108,11 +1387,20 @@ class Handler(BaseHTTPRequestHandler):
             if self.command != "POST":
                 return _send_json(self, 405, {"error": "method_not_allowed"})
             self._token()
-        elif path == "/mcp":
-            if self.command not in ("GET", "POST", "DELETE"):
-                return _send_json(self, 405, {"error": "method_not_allowed"})
-            self._proxy_mcp(parsed)
         else:
+            pr_route = _resolve_protected_resource_route(path)
+            if pr_route is not None:
+                return _send_json(self, 200, {
+                    "resource": pr_route.resource,
+                    "authorization_servers": [PUBLIC_BASE],
+                    "scopes_supported": list(pr_route.scopes),
+                    "bearer_methods_supported": ["header"],
+                }, {"Access-Control-Allow-Origin": "*"})
+            mcp_route = _resolve_mcp_route(path)
+            if mcp_route is not None:
+                if self.command not in ("GET", "POST", "DELETE"):
+                    return _send_json(self, 405, {"error": "method_not_allowed"})
+                return self._proxy_mcp(parsed, mcp_route)
             _send_json(self, 404, {"error": "not_found"})
 
     # ---- DCR ----
@@ -1185,7 +1473,7 @@ class Handler(BaseHTTPRequestHandler):
             "token_endpoint_auth_method": auth_method,
             "grant_types": ["authorization_code", "refresh_token"],
             "response_types": ["code"],
-            "scope": " ".join(SCOPES),
+            "scope": " ".join(_all_supported_scopes()),
         }
         if client_secret:
             resp["client_secret"] = client_secret
@@ -1199,7 +1487,7 @@ class Handler(BaseHTTPRequestHandler):
         client_id = (q.get("client_id") or [""])[0]
         redirect_uri = (q.get("redirect_uri") or [""])[0]
         state = (q.get("state") or [""])[0]
-        scope = (q.get("scope") or [" ".join(SCOPES)])[0]
+        raw_scope = (q.get("scope") or [""])[0]
         challenge = (q.get("code_challenge") or [""])[0]
         method = (q.get("code_challenge_method") or ["S256"])[0]
         rtype = (q.get("response_type") or [""])[0]
@@ -1225,15 +1513,18 @@ class Handler(BaseHTTPRequestHandler):
             })
         if redirect_uri not in cli_redirects:
             return _send_json(self, 400, {"error": "invalid_redirect_uri"})
-        if not _valid_scope(scope):
+        route = _resolve_target_resource(resource)
+        if route is None:
+            return _send_json(self, 400, {"error": "invalid_target"})
+        scope_input = raw_scope if "scope" in q else " ".join(route.scopes)
+        norm_scope = _normalize_scope(scope_input, allowed_scopes=route.scopes)
+        if norm_scope is None:
             return _send_json(self, 400, {"error": "invalid_scope"})
         if challenge and method != "S256":
             return _send_json(self, 400, {
                 "error": "invalid_request",
                 "error_description": "only S256 PKCE is supported",
             })
-        if resource and resource.rstrip("/") not in (RESOURCE_URL, PUBLIC_BASE):
-            return _send_json(self, 400, {"error": "invalid_target"})
         # Public clients without a client_secret must use PKCE (S256).
         if not cli_secret:
             if not challenge or (method or "S256") != "S256":
@@ -1259,12 +1550,14 @@ class Handler(BaseHTTPRequestHandler):
                     f'Warning: redirect host <b>{esc(rhost)}</b> is not in '
                     f'<code>MCP_TRUSTED_REDIRECT_HOSTS</code>. '
                     f'Do not approve unless you expect this site to control your machine.</p>')
-        csrf = _csrf_token(cookie_val, client_id, redirect_uri)
+        target_path = "/mcp" if route.is_default else f"/mcp/{route.server_id}"
+        csrf = _csrf_token(cookie_val, client_id, redirect_uri, route.resource, norm_scope)
         page = f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <title>Approve MCP Access</title></head><body style="font-family:sans-serif;max-width:560px;margin:40px auto">
 <h2>Approve MCP Access</h2>
-<p>Client {who} (self-declared name) is requesting access to <code>/mcp</code>.</p>
-<p>Requested scopes: <code>{esc(scope)}</code></p>
+<p>Client {who} (self-declared name) is requesting access to MCP server <b>{esc(route.server_id)}</b> (<code>{esc(target_path)}</code>).</p>
+<p style="word-break:break-all">Target resource: <code>{esc(route.resource)}</code></p>
+<p>Requested scopes: <code>{esc(norm_scope)}</code></p>
 <p style="word-break:break-all">Redirect host: <b>{esc(rhost)}</b><br><span style="font-size:0.85em;color:#555"><code>{esc(redirect_uri)}</code></span></p>
 {warn}
 <form method="post" action="/oauth/authorize">
@@ -1273,10 +1566,10 @@ class Handler(BaseHTTPRequestHandler):
 <input type="hidden" name="client_id" value="{esc(client_id)}">
 <input type="hidden" name="redirect_uri" value="{esc(redirect_uri)}">
 <input type="hidden" name="state" value="{esc(state)}">
-<input type="hidden" name="scope" value="{esc(scope)}">
+<input type="hidden" name="scope" value="{esc(norm_scope)}">
 <input type="hidden" name="code_challenge" value="{esc(challenge)}">
 <input type="hidden" name="code_challenge_method" value="{esc(method)}">
-<input type="hidden" name="resource" value="{esc(resource)}">
+<input type="hidden" name="resource" value="{esc(route.resource)}">
 <p><button type="submit" style="padding:8px 24px">Approve</button></p>
 </form></body></html>""".encode("utf-8")
         ru_parts = urllib.parse.urlsplit(redirect_uri)
@@ -1302,17 +1595,23 @@ class Handler(BaseHTTPRequestHandler):
         form = urllib.parse.parse_qs(raw.decode("utf-8", errors="replace"))
         g = lambda k: (form.get(k) or [""])[0]
         client_id, redirect_uri = g("client_id"), g("redirect_uri")
-        state, scope = g("state"), g("scope") or " ".join(SCOPES)
+        state = g("state")
         challenge, method, resource = g("code_challenge"), g("code_challenge_method") or "S256", g("resource")
-        if not _valid_scope(scope):
-            return _send_json(self, 400, {"error": "invalid_scope"})
-        if resource and resource.rstrip("/") not in (RESOURCE_URL, PUBLIC_BASE):
+        route = _resolve_target_resource(resource)
+        if route is None:
             return _send_json(self, 400, {"error": "invalid_target"})
+        scope_input = g("scope") if "scope" in form else " ".join(route.scopes)
+        norm_scope = _normalize_scope(scope_input, allowed_scopes=route.scopes)
+        if norm_scope is None:
+            return _send_json(self, 400, {"error": "invalid_scope"})
         source_ip = _client_ip(self)
         cookie_val = _get_valid_owner_cookie(self)
         one_click = bool(cookie_val) and _redirect_trusted(redirect_uri)
         if one_click:
-            if not _valid_csrf_token(g("csrf_token"), cookie_val, client_id, redirect_uri):
+            if not _valid_csrf_token(
+                g("csrf_token"), cookie_val, client_id, redirect_uri,
+                route.resource, norm_scope,
+            ):
                 return _send_json(self, 403, {"error": "invalid_csrf"})
         else:
             limited, retry_after = _auth_rate_limited(source_ip)
@@ -1350,8 +1649,9 @@ class Handler(BaseHTTPRequestHandler):
                 "redirect_uri": redirect_uri,
                 "challenge": challenge or None,
                 "method": method,
-                "scope": scope,
-                "resource": resource,
+                "scope": norm_scope,
+                "resource": route.resource,
+                "server_id": route.server_id,
                 "exp": time.time() + CODE_TTL,
             }
             _save_store(data)
@@ -1442,27 +1742,35 @@ class Handler(BaseHTTPRequestHandler):
         # client_credentials is intentionally unsupported because it bypasses owner approval.
         return _send_json(self, 400, {"error": "unsupported_grant_type"})
 
-    def _issue_access(self, data, client_id, scope):
+    def _issue_access(self, data, client_id, scope, resource=None):
+        canon_resource = RESOURCE_URL if not resource else resource.rstrip("/")
         if MAX_ACCESS_PER_CLIENT > 0:
             existing = sorted(
                 (v.get("exp", 0), idx, k)
                 for idx, (k, v) in enumerate(data["access"].items())
                 if v.get("client_id") == client_id
+                and _record_resource(v) == canon_resource
             )
             while len(existing) >= MAX_ACCESS_PER_CLIENT:
                 _, _, old_at = existing.pop(0)
                 data["access"].pop(old_at, None)
         at = _new_id("mcp_at", 32)
-        data["access"][at] = {"client_id": client_id, "scope": scope,
-                              "exp": time.time() + ACCESS_TTL}
+        data["access"][at] = {
+            "client_id": client_id,
+            "scope": scope,
+            "resource": canon_resource,
+            "exp": time.time() + ACCESS_TTL,
+        }
         return at
 
-    def _issue_refresh(self, data, client_id, scope):
+    def _issue_refresh(self, data, client_id, scope, resource=None):
+        canon_resource = RESOURCE_URL if not resource else resource.rstrip("/")
         if MAX_REFRESH_PER_CLIENT > 0:
             existing = sorted(
                 (v.get("created", 0), idx, k)
                 for idx, (k, v) in enumerate(data["refresh"].items())
                 if v.get("client_id") == client_id
+                and _record_resource(v) == canon_resource
             )
             while len(existing) >= MAX_REFRESH_PER_CLIENT:
                 _, _, old_rt = existing.pop(0)
@@ -1471,6 +1779,7 @@ class Handler(BaseHTTPRequestHandler):
         data["refresh"][rt] = {
             "client_id": client_id,
             "scope": scope,
+            "resource": canon_resource,
             "exp": _refresh_exp(),
             "created": time.time(),
         }
@@ -1478,10 +1787,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def _grant_code(self, form, g):
         code, verifier, redirect_uri = g("code"), g("code_verifier"), g("redirect_uri")
-        resource = g("resource")
+        raw_resource = g("resource")
         cid, authed = self._client_auth(form)
         if not code or not redirect_uri:
             return _send_json(self, 400, {"error": "invalid_request"})
+        req_route = None
+        if raw_resource:
+            req_route = _resolve_target_resource(raw_resource)
+            if req_route is None:
+                return _send_json(self, 400, {"error": "invalid_target"})
         with _lock:
             data = _load_store()
             _purge_expired(data)
@@ -1492,9 +1806,10 @@ class Handler(BaseHTTPRequestHandler):
                 return _send_json(self, 400, {"error": "invalid_client"})
             if rec["redirect_uri"] != redirect_uri:
                 return _send_json(self, 400, {"error": "invalid_grant"})
-            if resource and rec.get("resource") and resource.rstrip("/") != rec["resource"].rstrip("/"):
+            bound_resource = _record_resource(rec)
+            if req_route is not None and req_route.resource != bound_resource:
                 return _send_json(self, 400, {"error": "invalid_target"})
-            if resource and resource.rstrip("/") not in (RESOURCE_URL, PUBLIC_BASE):
+            if _resolve_target_resource(bound_resource) is None:
                 return _send_json(self, 400, {"error": "invalid_target"})
             chal = rec.get("challenge")
             if chal:
@@ -1510,8 +1825,8 @@ class Handler(BaseHTTPRequestHandler):
                     return _send_json(self, 400, {"error": "invalid_grant"})
             del data["codes"][code]
             scope = rec.get("scope", " ".join(SCOPES))
-            at = self._issue_access(data, cid, scope)
-            rt = self._issue_refresh(data, cid, scope)
+            at = self._issue_access(data, cid, scope, resource=bound_resource)
+            rt = self._issue_refresh(data, cid, scope, resource=bound_resource)
             _save_store(data)
         return _send_json(self, 200, {
             "access_token": at, "token_type": "Bearer", "expires_in": ACCESS_TTL,
@@ -1520,48 +1835,59 @@ class Handler(BaseHTTPRequestHandler):
 
     def _grant_refresh(self, form, g):
         rt = g("refresh_token")
-        resource = g("resource")
+        raw_resource = g("resource")
         cid, authed = self._client_auth(form)
         if not rt:
             return _send_json(self, 400, {"error": "invalid_request"})
-        if resource and resource.rstrip("/") not in (RESOURCE_URL, PUBLIC_BASE):
-            return _send_json(self, 400, {"error": "invalid_target"})
+        req_route = None
+        if raw_resource:
+            req_route = _resolve_target_resource(raw_resource)
+            if req_route is None:
+                return _send_json(self, 400, {"error": "invalid_target"})
         with _lock:
             data = _load_store()
             _purge_expired(data)
             rec = data["refresh"].get(rt)
             if rec is None or rec["client_id"] != cid or not authed:
                 return _send_json(self, 400, {"error": "invalid_grant"})
+            bound_resource = _record_resource(rec)
+            if req_route is not None and req_route.resource != bound_resource:
+                return _send_json(self, 400, {"error": "invalid_target"})
+            target_route = _resolve_target_resource(bound_resource)
+            if target_route is None:
+                return _send_json(self, 400, {"error": "invalid_target"})
+            allowed_scopes = target_route.scopes
             granted_scope = rec.get("scope", "")
-            granted_set = _parse_scopes(granted_scope)
+            granted_set = _parse_scopes(granted_scope, allowed_scopes=allowed_scopes)
             if "scope" in form:
                 req_scope = g("scope")
-                if not _valid_scope(req_scope):
+                norm_req = _normalize_scope(req_scope, allowed_scopes=allowed_scopes)
+                if norm_req is None:
                     return _send_json(self, 400, {"error": "invalid_scope"})
-                req_tokens = []
-                for tok in req_scope.split(" "):
-                    if tok and tok not in req_tokens:
-                        req_tokens.append(tok)
+                req_tokens = norm_req.split(" ")
                 if not set(req_tokens).issubset(granted_set):
                     return _send_json(self, 400, {"error": "invalid_scope"})
-                scope = " ".join(req_tokens)
+                scope = norm_req
             else:
-                scope = granted_scope
-            at = self._issue_access(data, cid, scope)
+                preserved = [t for t in granted_scope.split(" ") if t in granted_set]
+                if not preserved:
+                    return _send_json(self, 400, {"error": "invalid_scope"})
+                scope = " ".join(preserved)
+            at = self._issue_access(data, cid, scope, resource=bound_resource)
             if REFRESH_ROTATE:
                 del data["refresh"][rt]
-                rt = self._issue_refresh(data, cid, scope)
+                rt = self._issue_refresh(data, cid, scope, resource=bound_resource)
             _save_store(data)
         return _send_json(self, 200, {
             "access_token": at, "token_type": "Bearer", "expires_in": ACCESS_TTL,
             "refresh_token": rt, "scope": scope,
         })
 
-
-
     # ---- MCP proxy ----
-    def _proxy_mcp(self, parsed):
-        ok, _who, scopes = _check_mcp_auth(self)
+    def _proxy_mcp(self, parsed, route):
+        ok, who, scopes = _check_mcp_auth(
+            self, expected_resource=route.resource, allowed_scopes=route.scopes
+        )
         if not ok:
             return _send_json(self, 401, {
                 "jsonrpc": "2.0", "id": None,
@@ -1569,15 +1895,17 @@ class Handler(BaseHTTPRequestHandler):
                           "missing or invalid Bearer token. Use OAuth flow at "
                           f"{PUBLIC_BASE}/.well-known/oauth-authorization-server"},
             }, {
-                "WWW-Authenticate": 'Bearer resource_metadata="'
-                f'{PUBLIC_BASE}/.well-known/oauth-protected-resource"',
+                "WWW-Authenticate": f'Bearer resource_metadata="{route.metadata_url}"',
                 "Access-Control-Allow-Origin": "*",
                 "Access-Control-Expose-Headers": "WWW-Authenticate, Mcp-Session-Id",
             })
         body, err = self._body()
         if body is None:
             return _send_json(self, err, {"error": "too_large" if err == 413 else "invalid_request"})
-        missing_scope = _mcp_scope_error(self.command, body, scopes, headers=self.headers)
+        missing_scope = _mcp_scope_error(
+            self.command, body, scopes, headers=self.headers,
+            allowed_scopes=None if who == "master" else route.scopes,
+        )
         if missing_scope:
             return _send_json(self, 403, {
                 "error": "insufficient_scope",
@@ -1594,7 +1922,7 @@ class Handler(BaseHTTPRequestHandler):
         if bridge_tok:
             fwd["X-Bridge-Token"] = bridge_tok
         fwd["Connection"] = "close"
-        upstream_path = UPSTREAM_PATH + (f"?{parsed.query}" if parsed.query else "")
+        upstream_path = route.upstream_path + (f"?{parsed.query}" if parsed.query else "")
         upstream_timeout = UPSTREAM_SSE_TIMEOUT if self.command == "GET" else UPSTREAM_TIMEOUT
         conn = http.client.HTTPConnection(UPSTREAM_HOST, UPSTREAM_PORT, timeout=upstream_timeout)
         try:
