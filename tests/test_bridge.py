@@ -99,6 +99,17 @@ for raw in sys.stdin:
         resp = {"jsonrpc": "2.0", "id": mid, "result": {"ok": True}}
         sys.stdout.write(json.dumps(resp) + "\n")
         sys.stdout.flush()
+    elif method == "log_payload":
+        params = msg.get("params") or {}
+        if "stdout" in params:
+            sys.stdout.write(str(params["stdout"]) + "\n")
+            sys.stdout.flush()
+        if "stderr" in params:
+            sys.stderr.write(str(params["stderr"]) + "\n")
+            sys.stderr.flush()
+        resp = {"jsonrpc": "2.0", "id": mid, "result": {"ok": True}}
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
     elif method == "env":
         resp = {"jsonrpc": "2.0", "id": mid, "result": {"env": dict(__import__("os").environ)}}
         sys.stdout.write(json.dumps(resp) + "\n")
@@ -1558,6 +1569,403 @@ class PoolRegistryMultiServerTests(unittest.TestCase):
             self.assertEqual(legacy_reg.default_server, "default")
             self.assertTrue(legacy_reg._configs["default"].prewarm)
             self.assertTrue(legacy_reg._configs["default"].synthetic)
+
+    def test_enriched_worker_stats_and_masked_session_snapshot_in_healthz(self):
+        """Wave 3A-1: Worker stats and masked SessionManager.snapshot() appear in /healthz and /healthz/<id>."""
+        sessions = bridge.SessionManager(mcp_id="obs")
+        worker = bridge.MCPChildWorker(0, sessions, cmd_resolver=_mock_cmd, mcp_id="obs")
+        self.addCleanup(worker.stop)
+
+        # Before initialization
+        st0 = worker.stats()
+        self.assertEqual(st0["active_streams"], 0)
+        self.assertEqual(st0["pending_inits"], 0)
+        self.assertIsNone(st0["last_rpc_age_s"])
+        self.assertIsNone(st0["server_info"])
+        self.assertIsNone(st0["protocol_version"])
+
+        worker.begin_init()
+        try:
+            self.assertEqual(worker.stats()["pending_inits"], 1)
+            worker.ensure_ready()
+        finally:
+            worker.end_init()
+
+        worker.begin_stream()
+        try:
+            st1 = worker.stats()
+            self.assertTrue(st1["alive"])
+            self.assertTrue(st1["initialized"])
+            self.assertEqual(st1["active_streams"], 1)
+            self.assertEqual(st1["pending_inits"], 0)
+            self.assertIsInstance(st1["last_rpc_age_s"], float)
+            self.assertGreaterEqual(st1["last_rpc_age_s"], 0.0)
+            self.assertEqual(st1["server_info"], {"name": "mock-mcp", "version": "1.0"})
+            self.assertEqual(st1["protocol_version"], "2025-03-26")
+        finally:
+            worker.end_stream()
+        self.assertEqual(worker.stats()["active_streams"], 0)
+
+        # SessionManager.snapshot() masks raw session tokens
+        raw_sid = sessions.create(worker_id=0)
+        q = bridge._SSEStream(maxsize=4)
+        self.assertTrue(sessions.add_sse_queue(raw_sid, q))
+        snap = sessions.snapshot()
+        self.assertEqual(len(snap), 1)
+        item = snap[0]
+        self.assertNotEqual(item["session_id"], raw_sid)
+        self.assertIn("...", item["session_id"])
+        self.assertTrue(item["session_id"].startswith(raw_sid[:6]))
+        self.assertTrue(item["session_id"].endswith(raw_sid[-4:]))
+        self.assertEqual(item["worker_id"], 0)
+        self.assertIsInstance(item["age_s"], float)
+        self.assertIsInstance(item["idle_s"], float)
+        self.assertEqual(item["sse_queues"], 1)
+
+        # End-to-end check on GET /healthz and GET /healthz/<id>
+        configs = {
+            "alpha": {"command": _mock_cmd(), "pool_size": 1},
+            "beta": {"command": _mock_cmd(), "pool_size": 1},
+        }
+        srv, _ = self._start_registry_bridge(configs, default_server="alpha")
+        port = srv.server_address[1]
+        st, hdrs, _ = self._init_session(port, "/mcp/alpha")
+        self.assertEqual(st, 200)
+        sid_alpha = hdrs["mcp-session-id"]
+
+        for endpoint in ("/healthz", "/healthz/alpha"):
+            st, _, raw = self._req(port, "GET", endpoint, include_token=False)
+            self.assertEqual(st, 200)
+            text = raw.decode("utf-8")
+            self.assertNotIn(sid_alpha, text)
+            data = json.loads(text)
+            target = data["servers"]["alpha"] if endpoint == "/healthz" else data
+            self.assertEqual(len(target["workers"]), 1)
+            w = target["workers"][0]
+            self.assertEqual(w["server_info"], {"name": "mock-mcp", "version": "1.0"})
+            self.assertEqual(w["protocol_version"], "2025-03-26")
+            self.assertEqual(w["active_streams"], 0)
+            self.assertEqual(w["pending_inits"], 0)
+            self.assertIsInstance(w["last_rpc_age_s"], float)
+            self.assertEqual(len(target["sessions"]), 1)
+            s = target["sessions"][0]
+            self.assertIn("...", s["session_id"])
+            self.assertNotEqual(s["session_id"], sid_alpha)
+            self.assertEqual(s["worker_id"], 0)
+            self.assertEqual(s["sse_queues"], 0)
+            self.assertIsInstance(s["age_s"], float)
+            self.assertIsInstance(s["idle_s"], float)
+
+    def test_log_redaction_control_escaping_ring_buffer_and_internal_logs(self):
+        """Wave 3A-1: Secret redaction, control-char escaping, ring eviction, and /internal/logs polling."""
+        # 1. Direct _log redaction and control-character escaping
+        iso_buf = bridge.LogRingBuffer(max_entries=5, max_chars=256)
+        with mock.patch.object(bridge, "_LOG_BUFFER", iso_buf), mock.patch("sys.stdout", io.StringIO()) as out:
+            bridge._log(
+                "auth Authorization: Bearer tok_auth_111 "
+                "X-Bridge-Token: tok_bridge_222 "
+                "Cookie: sid=cook_333; theme=dark, "
+                "bearer tok_bare_444 "
+                "token=tok_kv_555 secret=sec_kv_666 code=code_kv_777\r\n"
+                "\x1b[31mFAKE_INJECTED_LINE\x1b[0m\x00"
+            )
+            printed = out.getvalue()
+
+        for secret in (
+            "tok_auth_111",
+            "tok_bridge_222",
+            "cook_333",
+            "tok_bare_444",
+            "tok_kv_555",
+            "sec_kv_666",
+            "code_kv_777",
+        ):
+            self.assertNotIn(secret, printed)
+        self.assertIn("[REDACTED]", printed)
+        # Only the single trailing newline from print() may exist; embedded CR/LF/ESC/NUL must be escaped.
+        self.assertEqual(printed.count("\n"), 1)
+        self.assertNotIn("\r", printed)
+        self.assertNotIn("\x1b", printed)
+        self.assertNotIn("\x00", printed)
+        self.assertIn("\\r\\n", printed)
+        self.assertIn("\\x1b[31m", printed)
+        self.assertIn("\\x00", printed)
+
+        # 2. Child stdout and stderr go through the same redaction & escaping
+        sessions = bridge.SessionManager(mcp_id="sec-test")
+        worker = bridge.MCPChildWorker(
+            0,
+            sessions,
+            cmd_resolver=_mock_cmd,
+            mcp_id="sec-test",
+            env={"API_SECRET_KEY": "env_secret_should_never_log_999"},
+        )
+        self.addCleanup(worker.stop)
+        with mock.patch.object(bridge, "_LOG_BUFFER", iso_buf), mock.patch("sys.stdout", io.StringIO()) as out:
+            worker.ensure_ready()
+            worker.request({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "log_payload",
+                "params": {
+                    "stdout": "banner bearer stdout_secret_aaa token=stdout_tok_bbb \x1b[33mwarn\r",
+                    "stderr": "err Authorization: Bearer stderr_secret_ccc secret=stderr_sec_ddd code=stderr_code_eee \x1b[31mboom\x00",
+                },
+            })
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and "child stderr:" not in out.getvalue():
+                time.sleep(0.05)
+            child_logs = out.getvalue()
+
+        for secret in (
+            "env_secret_should_never_log_999",
+            "stdout_secret_aaa",
+            "stdout_tok_bbb",
+            "stderr_secret_ccc",
+            "stderr_sec_ddd",
+            "stderr_code_eee",
+        ):
+            self.assertNotIn(secret, child_logs)
+        self.assertNotIn("\x1b", child_logs)
+        self.assertNotIn("\x00", child_logs)
+        self.assertIn("child stdout (non-json):", child_logs)
+        self.assertIn("child stderr:", child_logs)
+
+        # 3. Bounded ring buffer eviction and line length cap
+        small_buf = bridge.LogRingBuffer(max_entries=3, max_chars=64)
+        for i in range(1, 6):
+            small_buf.append(f"entry-{i}-" + ("X" * 100), level="INFO")
+        res_all = small_buf.query(after=0, limit=10)
+        self.assertEqual([e["seq"] for e in res_all["entries"]], [3, 4, 5])
+        self.assertEqual(res_all["next_seq"], 5)
+        for entry in res_all["entries"]:
+            self.assertEqual(entry["service"], "bridge")
+            self.assertEqual(entry["level"], "INFO")
+            self.assertTrue(entry["ts"].endswith("Z"))
+            self.assertLessEqual(len(entry["message"]), 64)
+
+        # 4. Cursor-based GET /internal/logs?after=...&limit=... polling
+        pool_reg = bridge.PoolRegistry(
+            configs={"alpha": {"command": _mock_cmd(), "pool_size": 1}},
+            default_server="alpha",
+        )
+        srv = bridge.BridgeServer(
+            ("127.0.0.1", 0),
+            bridge.BridgeHandler,
+            bridge_token=self.BRIDGE_TOKEN,
+            registry=pool_reg,
+            log_buffer=small_buf,
+        )
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        self.addCleanup(lambda: (srv.shutdown(), srv.server_close(), pool_reg.stop_all()))
+        port = srv.server_address[1]
+
+        st, _, body = self._req(port, "GET", "/internal/logs?after=0&limit=2")
+        self.assertEqual(st, 200)
+        page1 = json.loads(body)
+        self.assertEqual([e["seq"] for e in page1["entries"]], [3, 4])
+        self.assertEqual(page1["next_seq"], 4)
+
+        st, _, body = self._req(port, "GET", f"/internal/logs?after={page1['next_seq']}&limit=10")
+        self.assertEqual(st, 200)
+        page2 = json.loads(body)
+        self.assertEqual([e["seq"] for e in page2["entries"]], [5])
+        self.assertEqual(page2["next_seq"], 5)
+
+        st, _, body = self._req(port, "GET", f"/internal/logs?after={page2['next_seq']}")
+        self.assertEqual(st, 200)
+        page3 = json.loads(body)
+        self.assertEqual(page3["entries"], [])
+        self.assertEqual(page3["next_seq"], 5)
+
+        # Invalid query parameters return 400
+        st, _, _ = self._req(port, "GET", "/internal/logs?after=bad")
+        self.assertEqual(st, 400)
+        st, _, _ = self._req(port, "GET", "/internal/logs?limit=0")
+        self.assertEqual(st, 400)
+
+    def test_internal_reload_endpoint_from_registry_file_and_invalid_handling(self):
+        """Wave 3A-1: POST /internal/reload reloads mcp_servers.json cleanly and rejects invalid files with 400."""
+        with tempfile.TemporaryDirectory() as td:
+            reg_path = os.path.join(td, "mcp_servers.json")
+            cmd = _mock_cmd()
+            registry.save_registry(
+                {
+                    "version": 1,
+                    "default_server": "keep-srv",
+                    "servers": {
+                        "keep-srv": {
+                            "command": cmd[0],
+                            "args": list(cmd[1:]),
+                            "env": {"VER": "1"},
+                            "pool": {"pool_size": 1, "idle_ttl": 60},
+                        },
+                        "mod-srv": {
+                            "command": cmd[0],
+                            "args": list(cmd[1:]),
+                            "env": {"VER": "1"},
+                            "pool": {"pool_size": 1, "idle_ttl": 60},
+                        },
+                        "del-srv": {
+                            "command": cmd[0],
+                            "args": list(cmd[1:]),
+                            "env": {"VER": "1"},
+                            "pool": {"pool_size": 1, "idle_ttl": 60},
+                        },
+                    },
+                },
+                path=reg_path,
+            )
+            pool_reg = bridge.PoolRegistry.from_registry(path=reg_path)
+            srv = bridge.BridgeServer(
+                ("127.0.0.1", 0),
+                bridge.BridgeHandler,
+                bridge_token=self.BRIDGE_TOKEN,
+                registry=pool_reg,
+            )
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            self.addCleanup(lambda: (srv.shutdown(), srv.server_close(), pool_reg.stop_all()))
+            port = srv.server_address[1]
+
+            # Start sessions on all 3 servers
+            _, hdrs_keep, _ = self._init_session(port, "/mcp/keep-srv")
+            sid_keep = hdrs_keep["mcp-session-id"]
+            _, hdrs_mod, _ = self._init_session(port, "/mcp/mod-srv")
+            sid_mod = hdrs_mod["mcp-session-id"]
+            _, hdrs_del, _ = self._init_session(port, "/mcp/del-srv")
+            sid_del = hdrs_del["mcp-session-id"]
+
+            st, _, body = self._req(
+                port, "POST", "/mcp/keep-srv",
+                {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {}},
+                headers={"Mcp-Session-Id": sid_keep},
+            )
+            self.assertEqual(st, 200)
+            keep_pid_before = json.loads(body)["result"]["pid"]
+
+            # Update mcp_servers.json: keep keep-srv, modify mod-srv, remove del-srv, add new-srv
+            registry.save_registry(
+                {
+                    "version": 1,
+                    "default_server": "keep-srv",
+                    "servers": {
+                        "keep-srv": {
+                            "command": cmd[0],
+                            "args": list(cmd[1:]),
+                            "env": {"VER": "1"},
+                            "pool": {"pool_size": 1, "idle_ttl": 60},
+                        },
+                        "mod-srv": {
+                            "command": cmd[0],
+                            "args": list(cmd[1:]),
+                            "env": {"VER": "2"},
+                            "pool": {"pool_size": 1, "idle_ttl": 60},
+                        },
+                        "new-srv": {
+                            "command": cmd[0],
+                            "args": list(cmd[1:]),
+                            "env": {"VER": "new"},
+                            "pool": {"pool_size": 1, "idle_ttl": 60},
+                        },
+                    },
+                },
+                path=reg_path,
+            )
+
+            st, _, body = self._req(port, "POST", "/internal/reload")
+            self.assertEqual(st, 200)
+            payload = json.loads(body)
+            self.assertTrue(payload["ok"])
+            self.assertEqual(payload["default_server"], "keep-srv")
+            self.assertEqual(set(payload["servers"]), {"keep-srv", "mod-srv", "new-srv"})
+
+            # Unchanged server keeps session and worker PID alive
+            st, _, body = self._req(
+                port, "POST", "/mcp/keep-srv",
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {}},
+                headers={"Mcp-Session-Id": sid_keep},
+            )
+            self.assertEqual(st, 200)
+            self.assertEqual(json.loads(body)["result"]["pid"], keep_pid_before)
+
+            # Modified server invalidated old session and serves updated env
+            st, _, _ = self._req(
+                port, "POST", "/mcp/mod-srv",
+                {"jsonrpc": "2.0", "id": 3, "method": "ping"},
+                headers={"Mcp-Session-Id": sid_mod},
+            )
+            self.assertEqual(st, 404)
+            st, hdrs_mod2, _ = self._init_session(port, "/mcp/mod-srv")
+            self.assertEqual(st, 200)
+            st, _, body = self._req(
+                port, "POST", "/mcp/mod-srv",
+                {"jsonrpc": "2.0", "id": 4, "method": "env", "params": {}},
+                headers={"Mcp-Session-Id": hdrs_mod2["mcp-session-id"]},
+            )
+            self.assertEqual(st, 200)
+            self.assertEqual(json.loads(body)["result"]["env"]["VER"], "2")
+
+            # Removed server returns 404
+            st, _, _ = self._req(
+                port, "POST", "/mcp/del-srv",
+                {"jsonrpc": "2.0", "id": 5, "method": "ping"},
+                headers={"Mcp-Session-Id": sid_del},
+            )
+            self.assertEqual(st, 404)
+
+            # Added server works
+            st, hdrs_new, _ = self._init_session(port, "/mcp/new-srv")
+            self.assertEqual(st, 200)
+            st, _, body = self._req(
+                port, "POST", "/mcp/new-srv",
+                {"jsonrpc": "2.0", "id": 6, "method": "env", "params": {}},
+                headers={"Mcp-Session-Id": hdrs_new["mcp-session-id"]},
+            )
+            self.assertEqual(st, 200)
+            self.assertEqual(json.loads(body)["result"]["env"]["VER"], "new")
+
+            # Corrupt registry file returns HTTP 400 {"error": "..."} and keeps existing servers alive
+            with open(reg_path, "w", encoding="utf-8") as f:
+                f.write("{not valid json")
+            st, _, body = self._req(port, "POST", "/internal/reload")
+            self.assertEqual(st, 400)
+            err_payload = json.loads(body)
+            self.assertIn("error", err_payload)
+            self.assertTrue(err_payload["error"])
+
+            # Existing unchanged server still works after failed reload
+            st, _, body = self._req(
+                port, "POST", "/mcp/keep-srv",
+                {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {}},
+                headers={"Mcp-Session-Id": sid_keep},
+            )
+            self.assertEqual(st, 200)
+            self.assertEqual(json.loads(body)["result"]["pid"], keep_pid_before)
+
+    def test_internal_endpoints_enforce_security_checks(self):
+        """Wave 3A-1: /internal/logs and /internal/reload enforce X-Bridge-Token, Origin, and loopback Host."""
+        configs = {"alpha": {"command": _mock_cmd(), "pool_size": 1}}
+        srv, _ = self._start_registry_bridge(configs, default_server="alpha")
+        port = srv.server_address[1]
+
+        for method, path in (("GET", "/internal/logs"), ("POST", "/internal/reload")):
+            # Missing X-Bridge-Token -> 401
+            st, _, _ = self._req(port, method, path, include_token=False)
+            self.assertEqual(st, 401, f"{method} {path} missing token expected 401")
+
+            # Wrong X-Bridge-Token -> 401
+            st, _, _ = self._req(port, method, path, headers={"X-Bridge-Token": "wrong-token"})
+            self.assertEqual(st, 401, f"{method} {path} wrong token expected 401")
+
+            # Browser Origin header -> 403
+            st, _, _ = self._req(port, method, path, headers={"Origin": "https://evil.example"})
+            self.assertEqual(st, 403, f"{method} {path} Origin expected 403")
+
+            # Non-loopback Host header -> 403
+            st, _, _ = self._req(port, method, path, headers={"Host": "evil.example:8010"})
+            self.assertEqual(st, 403, f"{method} {path} non-loopback Host expected 403")
 
 
 if __name__ == "__main__":

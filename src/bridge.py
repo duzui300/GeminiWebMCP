@@ -36,6 +36,8 @@ Env:
   MCP_MAX_BATCH_SIZE       (default 64, max JSON-RPC messages per POST batch)
   MCP_LOG_MAX_BYTES        (default 10485760, rotate MCP_LOG_FILE after this many bytes)
 """
+import collections
+import datetime
 import glob
 import hmac
 import ipaddress
@@ -151,6 +153,9 @@ BRIDGE_TOKEN_FILE = (
 )
 LOG_FILE = os.environ.get("MCP_LOG_FILE", "").strip()
 LOG_MAX_BYTES = _env_int("MCP_LOG_MAX_BYTES", 10 * 1024 * 1024, minimum=1024)
+LOG_RING_MAX_ENTRIES = 500
+LOG_RING_MAX_CHARS = 2048
+LOG_QUERY_MAX_LIMIT = 200
 CHILD_POOL_SIZE = _env_int("MCP_CHILD_POOL_SIZE", 8, minimum=1)
 CHILD_IDLE_TTL = _env_float("MCP_CHILD_IDLE_TTL", 300.0, minimum=0.0)
 WORKER_ACTIVE_WINDOW = _env_float("MCP_WORKER_ACTIVE_WINDOW", 60.0, minimum=1.0)
@@ -508,9 +513,119 @@ class _RotatingLogStream:
                 pass
 
 
-def _log(msg):
+_LOG_HEADER_SECRET_RE = re.compile(
+    r"(?i)\b(authorization|x-bridge-token)\s*([:=])\s*(?:(?:bearer|basic)\s+)?[^\s,;]+"
+)
+_LOG_COOKIE_SECRET_RE = re.compile(
+    r"(?i)\b((?:set-)?cookie)\s*([:=])\s*[^,\r\n]+"
+)
+_LOG_BEARER_SECRET_RE = re.compile(
+    r"(?i)\b(bearer)\s+([^\s,;\"'<>]+)"
+)
+_LOG_KV_SECRET_RE = re.compile(
+    r"(?i)\b([a-z0-9_.-]*(?:token|secret|password|passwd|api[_-]?key)|code|code_verifier)\s*(=|%3d)\s*(?:\"[^\"]*\"|'[^']*'|[^\s&;,\"'<>)}\]]+)"
+)
+_LOG_JSON_SECRET_RE = re.compile(
+    r"(?i)([\"'](?:[a-z0-9_.-]*(?:token|secret|password|passwd|api[_-]?key)|authorization|x-bridge-token|cookie|code|code_verifier)[\"']\s*:\s*)([\"'])([^\"']*)(?:\2|$)"
+)
+
+
+def _redact_log_secrets(text):
+    """Redact common bearer tokens, auth headers, cookies, and query/JSON secrets."""
+    s = _LOG_HEADER_SECRET_RE.sub(r"\1\2 [REDACTED]", text)
+    s = _LOG_COOKIE_SECRET_RE.sub(r"\1\2 [REDACTED]", s)
+    s = _LOG_BEARER_SECRET_RE.sub(r"\1 [REDACTED]", s)
+    s = _LOG_KV_SECRET_RE.sub(r"\1\2[REDACTED]", s)
+    s = _LOG_JSON_SECRET_RE.sub(r"\1\2[REDACTED]\2", s)
+    return s
+
+
+def _escape_control_chars(text):
+    """Escape newlines, carriage returns, tabs, ANSI/control chars, and Unicode line separators."""
+    out = []
+    for ch in text:
+        if ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\t":
+            out.append("\\t")
+        else:
+            code = ord(ch)
+            if code < 0x20 or 0x7F <= code <= 0x9F:
+                out.append(f"\\x{code:02x}")
+            elif ch in ("\u2028", "\u2029"):
+                out.append(f"\\u{code:04x}")
+            else:
+                out.append(ch)
+    return "".join(out)
+
+
+def _sanitize_log_message(msg, max_chars=LOG_RING_MAX_CHARS):
+    """Redact secrets, escape control characters, and cap line length."""
+    text = msg if isinstance(msg, str) else str(msg)
+    redacted = _redact_log_secrets(text)
+    escaped = _escape_control_chars(redacted)
+    limit = max(32, int(max_chars))
+    if len(escaped) > limit:
+        suffix = "...[truncated]"
+        escaped = escaped[: max(0, limit - len(suffix))] + suffix
+    return escaped
+
+
+class LogRingBuffer:
+    """Thread-safe bounded in-memory log ring buffer with monotonic sequence numbers."""
+
+    def __init__(self, max_entries=LOG_RING_MAX_ENTRIES, max_chars=LOG_RING_MAX_CHARS, service="bridge"):
+        self._max_entries = max(1, int(max_entries))
+        self._max_chars = max(32, int(max_chars))
+        self._service = str(service)
+        self._lock = threading.Lock()
+        self._entries = collections.deque(maxlen=self._max_entries)
+        self._next_seq = 1
+
+    def append(self, message, level="INFO", service=None):
+        clean_msg = _sanitize_log_message(message, max_chars=self._max_chars)
+        ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+        lvl = str(level or "INFO").upper()
+        svc = self._service if service is None else str(service)
+        with self._lock:
+            seq = self._next_seq
+            self._next_seq += 1
+            entry = {
+                "seq": seq,
+                "ts": ts,
+                "service": svc,
+                "level": lvl,
+                "message": clean_msg,
+            }
+            self._entries.append(entry)
+        return dict(entry)
+
+    def query(self, after=0, limit=LOG_QUERY_MAX_LIMIT):
+        after_seq = max(0, int(after))
+        max_items = max(1, min(int(limit), LOG_QUERY_MAX_LIMIT))
+        with self._lock:
+            matched = [dict(e) for e in self._entries if e["seq"] > after_seq][:max_items]
+            next_seq = matched[-1]["seq"] if matched else (self._next_seq - 1)
+        return {"entries": matched, "next_seq": next_seq}
+
+    def clear(self):
+        with self._lock:
+            self._entries.clear()
+
+
+_LOG_BUFFER = LogRingBuffer(
+    max_entries=LOG_RING_MAX_ENTRIES,
+    max_chars=LOG_RING_MAX_CHARS,
+    service="bridge",
+)
+
+
+def _log(msg, level="INFO"):
+    entry = _LOG_BUFFER.append(msg, level=level, service="bridge")
     ts = time.strftime("%Y-%m-%d %H:%M:%S")
-    print(f"[bridge {ts}] {msg}", flush=True)
+    print(f"[bridge {ts}] {entry['message']}", flush=True)
 
 
 def _dc_package_version(entrypoint_path):
@@ -862,6 +977,29 @@ class SessionManager:
         with self._lock:
             return len(self._sessions)
 
+    @staticmethod
+    def _mask_session_id(sid):
+        if not isinstance(sid, str) or len(sid) <= 4:
+            return "..."
+        if len(sid) <= 12:
+            return f"{sid[:2]}...{sid[-2:]}"
+        return f"{sid[:6]}...{sid[-4:]}"
+
+    def snapshot(self):
+        now = time.monotonic()
+        with self._lock:
+            items = [
+                {
+                    "session_id": self._mask_session_id(sid),
+                    "worker_id": s["worker_id"],
+                    "age_s": round(max(0.0, now - s["created"]), 3),
+                    "idle_s": round(max(0.0, now - s["last_used"]), 3),
+                    "sse_queues": len(s["queues"]),
+                }
+                for sid, s in self._sessions.items()
+            ]
+        return items
+
 
 class MCPChildWorker:
     """Manages one stdio MCP child slot and multiplexes JSON-RPC IDs."""
@@ -944,21 +1082,43 @@ class MCPChildWorker:
             self._active_streams = max(0, self._active_streams - 1)
 
     def stats(self):
+        now = time.monotonic()
         with self._pending_lock:
             proc = self._proc
             init_result = self._init_result
             in_flight = self._in_flight
             total_requests = self._total_requests
+            restarts = self._restarts
+            reaps = self._reaps
+            active_streams = self._active_streams
+            pending_inits = self._pending_inits
+            last_rpc_at = self._last_rpc_at
         alive = proc is not None and proc.poll() is None
+        initialized = alive and (init_result is not None)
+        server_info = None
+        protocol_version = None
+        if initialized and isinstance(init_result, dict):
+            raw_info = init_result.get("serverInfo")
+            if isinstance(raw_info, dict):
+                server_info = dict(raw_info)
+            raw_proto = init_result.get("protocolVersion")
+            if isinstance(raw_proto, str):
+                protocol_version = raw_proto
+        last_rpc_age_s = round(max(0.0, now - last_rpc_at), 3) if last_rpc_at > 0.0 else None
         return {
             "slot": self.slot_id,
             "pid": proc.pid if alive else None,
             "alive": alive,
-            "initialized": alive and (init_result is not None),
+            "initialized": initialized,
             "in_flight": in_flight,
+            "active_streams": active_streams,
+            "pending_inits": pending_inits,
+            "last_rpc_age_s": last_rpc_age_s,
+            "server_info": server_info,
+            "protocol_version": protocol_version,
             "total_requests": total_requests,
-            "restarts": self._restarts,
-            "reaps": self._reaps,
+            "restarts": restarts,
+            "reaps": reaps,
         }
 
     def _fail_proc_pending(self, proc, reason):
@@ -1119,10 +1279,10 @@ class MCPChildWorker:
         try:
             stderr_limit = min(65536, MAX_STDIO_LINE_BYTES)
             for raw_line, oversized in _iter_bounded_lines(proc.stderr, stderr_limit):
-                line = raw_line.decode("utf-8", errors="replace").rstrip()
+                line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
                 if line:
                     suffix = " [truncated]" if oversized else ""
-                    _log(f"{self._log_prefix} child stderr: {line[:300]}{suffix}")
+                    _log(f"{self._log_prefix} child stderr: {line[:300]}{suffix}", level="WARNING")
         except Exception:
             pass
 
@@ -1445,6 +1605,7 @@ class MCPChildPool:
     def stats(self):
         workers = [w.stats() for w in self._workers]
         primary = workers[0]
+        sessions = self._sessions.snapshot()
         return {
             "ok": True,
             "mcp_id": self.mcp_id,
@@ -1454,11 +1615,12 @@ class MCPChildPool:
             "pool_size": self._pool_size,
             "alive_workers": sum(1 for w in workers if w["alive"]),
             "in_flight": sum(w["in_flight"] for w in workers),
-            "active_sessions": self._sessions.count(),
+            "active_sessions": len(sessions),
             "total_requests": sum(w["total_requests"] for w in workers),
             "restarts": sum(w["restarts"] for w in workers),
             "reaps": sum(w["reaps"] for w in workers),
             "workers": workers,
+            "sessions": sessions,
         }
 
     def stop(self):
@@ -1648,12 +1810,14 @@ class PoolRegistry:
         max_sessions=MAX_SESSIONS,
         active_window=WORKER_ACTIVE_WINDOW,
         registry_path=None,
+        registry_env=None,
     ):
         self._lock = threading.Lock()
         self._session_timeout = session_timeout
         self._max_sessions = max_sessions
         self._active_window = active_window
         self._registry_path = registry_path
+        self._registry_env = registry_env
         self._configs = {}
         self._default_server = None
         self._entries = {}  # server_id -> (MCPChildPool, SessionManager)
@@ -1672,7 +1836,7 @@ class PoolRegistry:
     def from_registry(cls, path=None, env=None, **kwargs):
         if mcp_registry is not None:
             snapshot = mcp_registry.load_registry(path=path, env=env)
-            return cls(configs=snapshot, registry_path=path, **kwargs)
+            return cls(configs=snapshot, registry_path=path, registry_env=env, **kwargs)
         default_cfg = ServerPoolConfig(
             id="default",
             command=(),
@@ -1802,6 +1966,7 @@ class PoolRegistry:
                 "restarts": 0,
                 "reaps": 0,
                 "workers": [],
+                "sessions": [],
             }
         pool, _ = entry
         st = pool.stats()
@@ -1861,6 +2026,7 @@ class PoolRegistry:
                 "restarts": 0,
                 "reaps": 0,
                 "workers": [],
+                "sessions": [],
             }
         result["default_server"] = default_id
         result["servers"] = servers
@@ -1871,7 +2037,9 @@ class PoolRegistry:
         if configs is None:
             if mcp_registry is None:
                 raise RuntimeError("Cannot reload from disk without registry module")
-            configs = mcp_registry.load_registry(path=self._registry_path)
+            if hasattr(mcp_registry, "clear_cache"):
+                mcp_registry.clear_cache()
+            configs = mcp_registry.load_registry(path=self._registry_path, env=self._registry_env)
 
         new_configs, new_default = _extract_configs_and_default(configs, default_server)
         to_stop = []
@@ -1894,6 +2062,7 @@ class PoolRegistry:
 
             self._configs = new_configs
             self._default_server = new_default
+            server_ids = list(new_configs.keys())
 
         for sid, (pool, sessions) in to_stop:
             _log(f"mcp[{sid}] stopping pool on registry reload")
@@ -1901,6 +2070,8 @@ class PoolRegistry:
                 sessions.close_all()
             finally:
                 pool.stop()
+
+        return {"servers": server_ids, "default_server": new_default}
 
     def stop_all(self):
         """Cleanly close all sessions and stop all active worker pools."""
@@ -1929,6 +2100,7 @@ class BridgeServer(ThreadingHTTPServer):
         max_connections=None,
         max_sse_streams=None,
         registry=None,
+        log_buffer=None,
     ):
         if registry is not None:
             self.registry = registry
@@ -1941,6 +2113,7 @@ class BridgeServer(ThreadingHTTPServer):
             self.sessions = sessions
             self.pool = pool
             self.registry = PoolRegistry.from_single_pool(sessions, pool)
+        self.log_buffer = _LOG_BUFFER if log_buffer is None else log_buffer
         self.bridge_token = _ensure_bridge_token() if bridge_token is None else bridge_token
         cap = MAX_CONNECTIONS if max_connections is None else max(1, int(max_connections))
         self._conn_sem = threading.BoundedSemaphore(cap)
@@ -2140,7 +2313,8 @@ class BridgeHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         try:
-            path = urllib.parse.urlparse(self.path).path
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
         except ValueError:
             return self._send_json(400, {"error": "invalid_request"})
         if path == "/healthz":
@@ -2159,6 +2333,21 @@ class BridgeHandler(BaseHTTPRequestHandler):
             return self._send_json(200, stats)
         if not self._check_request_security(require_token=True):
             return
+        if path == "/internal/logs":
+            qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
+            raw_after = (qs.get("after") or ["0"])[0]
+            raw_limit = (qs.get("limit") or [str(LOG_QUERY_MAX_LIMIT)])[0]
+            try:
+                after = int(raw_after)
+                limit = int(raw_limit)
+            except ValueError:
+                return self._send_json(400, {"error": "invalid_query"})
+            if after < 0 or limit <= 0:
+                return self._send_json(400, {"error": "invalid_query"})
+            buf = getattr(self.server, "log_buffer", _LOG_BUFFER)
+            return self._send_json(200, buf.query(after=after, limit=limit))
+        if path.startswith("/internal/"):
+            return self._send_json(404, {"error": "not_found"})
         matched, route_server_id = self._resolve_mcp_route(path)
         if not matched:
             return self._send_json(404, {"error": "not_found"})
@@ -2274,6 +2463,31 @@ class BridgeHandler(BaseHTTPRequestHandler):
             path = urllib.parse.urlparse(self.path).path
         except ValueError:
             return self._send_json(400, {"error": "invalid_request"})
+        if path == "/internal/reload":
+            raw, err = self._read_body()
+            if raw is None:
+                return self._send_json(err, {"error": "invalid_request_body"})
+            reload_err_types = (ValueError, TypeError)
+            if mcp_registry is not None:
+                reload_err_types = (mcp_registry.RegistryError,) + reload_err_types
+            try:
+                summary = self.server.registry.reload()
+            except reload_err_types as e:
+                _log(f"registry reload failed: {e}", level="ERROR")
+                return self._send_json(400, {"error": str(e)})
+            except Exception as e:
+                _log(f"registry reload error: {e}", level="ERROR")
+                return self._send_json(500, {"error": str(e)})
+            servers = summary["servers"] if isinstance(summary, dict) else list(self.server.registry.server_ids())
+            default_server = summary["default_server"] if isinstance(summary, dict) else self.server.registry.default_server
+            _log(f"reloaded registry (default={default_server}, servers={len(servers)})")
+            return self._send_json(200, {
+                "ok": True,
+                "servers": servers,
+                "default_server": default_server,
+            })
+        if path.startswith("/internal/"):
+            return self._send_json(404, {"error": "not_found"})
         matched, route_server_id = self._resolve_mcp_route(path)
         if not matched:
             return self._send_json(404, {"error": "not_found"})
