@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 import unittest
 from unittest import mock
 
@@ -70,6 +71,38 @@ class WindowsLauncherTests(unittest.TestCase):
                 self.mod._run_in_job([sys.executable, "-c", "pass"], os.environ.copy())
             fake_k32.TerminateProcess.assert_called_once()
             fake_k32.ResumeThread.assert_not_called()
+
+    def test_get_last_error_handles_missing_and_present_ctypes_helper(self):
+        """_get_last_error returns 0 on non-Windows ctypes and delegates when present."""
+        with mock.patch.object(self.mod, "ctypes", types.SimpleNamespace()):
+            self.assertEqual(self.mod._get_last_error(), 0)
+        with mock.patch.object(
+            self.mod, "ctypes", types.SimpleNamespace(get_last_error=lambda: 5)
+        ):
+            self.assertEqual(self.mod._get_last_error(), 5)
+
+    def test_run_in_job_closes_job_when_create_process_fails(self):
+        """_run_in_job closes job handle and raises OSError when CreateProcessW fails."""
+        fake_k32 = mock.MagicMock()
+        fake_k32.CreateProcessW.return_value = 0
+        with mock.patch.object(self.mod, "_setup_kernel32", return_value=fake_k32), \
+             mock.patch.object(self.mod, "_create_kill_on_close_job", return_value=1234):
+            with self.assertRaises(OSError):
+                self.mod._run_in_job([sys.executable, "-c", "pass"], os.environ.copy())
+            fake_k32.CloseHandle.assert_called_once_with(1234)
+
+    def test_run_in_job_terminates_child_when_resume_thread_fails(self):
+        """_run_in_job terminates child and raises OSError if ResumeThread returns 0xFFFFFFFF."""
+        fake_k32 = mock.MagicMock()
+        fake_k32.CreateProcessW.return_value = 1
+        fake_k32.AssignProcessToJobObject.return_value = 1
+        fake_k32.ResumeThread.return_value = 0xFFFFFFFF
+        with mock.patch.object(self.mod, "_setup_kernel32", return_value=fake_k32), \
+             mock.patch.object(self.mod, "_create_kill_on_close_job", return_value=1234):
+            with self.assertRaises(OSError):
+                self.mod._run_in_job([sys.executable, "-c", "pass"], os.environ.copy())
+            fake_k32.TerminateProcess.assert_called_once()
+            fake_k32.WaitForSingleObject.assert_not_called()
 
     @unittest.skipUnless(os.name == "nt", "Windows-only Job Object L1 test")
     def test_run_in_job_propagates_nonzero_exit_code(self):
