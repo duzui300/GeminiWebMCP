@@ -2167,6 +2167,440 @@ class ServerUnitTests(unittest.TestCase):
         self.assertEqual(st, 204)
         self.assertNotIn("access-control-allow-origin", hdrs)
 
+    def test_proxy_server_max_connections_semaphore_enforcement(self):
+        """ProxyServer enforces MAX_CONNECTIONS semaphore cap, recovers on release, and releases on error."""
+        entered = threading.Event()
+        release = threading.Event()
+        active = 0
+        active_lock = threading.Lock()
+
+        class BlockingHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                nonlocal active
+                with active_lock:
+                    active += 1
+                    if active >= 2:
+                        entered.set()
+                release.wait(timeout=5)
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"ok")
+
+            def log_message(self, *args):
+                pass
+
+        srv = self.server_mod.ProxyServer(("127.0.0.1", 0), BlockingHandler, max_connections=2)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(lambda: (release.set(), srv.shutdown(), srv.server_close()))
+
+        results = []
+
+        def fetch():
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+                    s.sendall(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+                    chunks = []
+                    while True:
+                        part = s.recv(4096)
+                        if not part:
+                            break
+                        chunks.append(part)
+                    results.append(b"".join(chunks))
+            except OSError as exc:
+                results.append(exc)
+
+        workers = [threading.Thread(target=fetch) for _ in range(2)]
+        for w in workers:
+            w.start()
+        self.assertTrue(entered.wait(timeout=5), "Expected 2 concurrent connections")
+
+        # 3rd concurrent connection exceeds max_connections=2 and is closed immediately
+        rejected = False
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=2) as s:
+                s.settimeout(2)
+                s.sendall(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+                rejected = (s.recv(4096) == b"")
+        except OSError:
+            rejected = True
+        self.assertTrue(rejected, "3rd connection should be rejected at MAX_CONNECTIONS cap")
+
+        release.set()
+        for w in workers:
+            w.join(timeout=5)
+        self.assertEqual(len(results), 2)
+        for r in results:
+            self.assertIsInstance(r, bytes)
+            self.assertIn(b"200 OK", r)
+
+        # Subsequent connection succeeds once slots are freed
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+            s.sendall(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            self.assertIn(b"200 OK", s.recv(4096))
+
+        # Semaphore is released if super().process_request raises
+        srv_err = self.server_mod.ProxyServer(("127.0.0.1", 0), BlockingHandler, max_connections=1)
+        self.addCleanup(srv_err.server_close)
+        with mock.patch.object(ThreadingHTTPServer, "process_request", side_effect=RuntimeError("boom")):
+            with self.assertRaises(RuntimeError):
+                srv_err.process_request(None, ("127.0.0.1", 12345))
+        self.assertTrue(srv_err._conn_sem.acquire(blocking=False))
+        srv_err._conn_sem.release()
+
+    def test_owner_cookie_and_csrf_validation_paths(self):
+        """Cover owner cookie parsing/expiry/missing-secret and CSRF token validation + one-click flow."""
+        sm = self.server_mod
+        cookie_val = sm._owner_cookie_value()
+
+        def _fake_handler(cookie_headers):
+            msg = email.message.Message()
+            for c in cookie_headers:
+                msg.add_header("Cookie", c)
+            return mock.Mock(headers=msg)
+
+        # Valid cookie + multiple Cookie headers
+        h_ok = _fake_handler(["other=1; bad=2", f"{sm.OWNER_COOKIE_NAME}={cookie_val}"])
+        self.assertEqual(sm._get_valid_owner_cookie(h_ok), cookie_val)
+        self.assertTrue(sm._valid_owner_cookie(h_ok))
+
+        # Malformed, non-int exp, expired, and tampered signatures are rejected
+        bad_cookies = [
+            f"{sm.OWNER_COOKIE_NAME}=nodot",
+            f"{sm.OWNER_COOKIE_NAME}=notanint.sig",
+            f"{sm.OWNER_COOKIE_NAME}=1.deadbeef",
+            f"{sm.OWNER_COOKIE_NAME}={int(time.time()) + 3600}.wrongsig",
+        ]
+        for bc in bad_cookies:
+            self.assertIsNone(sm._get_valid_owner_cookie(_fake_handler([bc])))
+            self.assertFalse(sm._valid_owner_cookie(_fake_handler([bc])))
+
+        # Missing cookie secret file returns None / False cleanly
+        with mock.patch.object(sm, "COOKIE_SECRET_FILE", os.path.join(self.conf_dir, "missing_secret")):
+            self.assertIsNone(sm._get_valid_owner_cookie(h_ok))
+            self.assertFalse(sm._valid_csrf_token("9999999999.nonce.sig", cookie_val, "c", "https://gemini.google.com/cb"))
+
+        # CSRF validation edge cases
+        tok = sm._csrf_token(cookie_val, "cid1", "https://gemini.google.com/cb", resource=sm.RESOURCE_URL, scope="mcp:read")
+        self.assertTrue(sm._valid_csrf_token(tok, cookie_val, "cid1", "https://gemini.google.com/cb", resource=sm.RESOURCE_URL, scope="mcp:read"))
+        self.assertFalse(sm._valid_csrf_token("", cookie_val, "cid1", "https://gemini.google.com/cb"))
+        self.assertFalse(sm._valid_csrf_token("only.two", cookie_val, "cid1", "https://gemini.google.com/cb"))
+        self.assertFalse(sm._valid_csrf_token("badint.nonce.sig", cookie_val, "cid1", "https://gemini.google.com/cb"))
+        self.assertFalse(sm._valid_csrf_token("1.nonce.sig", cookie_val, "cid1", "https://gemini.google.com/cb"))
+        # Mismatched bindings fail
+        self.assertFalse(sm._valid_csrf_token(tok, "other_cookie", "cid1", "https://gemini.google.com/cb", resource=sm.RESOURCE_URL, scope="mcp:read"))
+        self.assertFalse(sm._valid_csrf_token(tok, cookie_val, "cid2", "https://gemini.google.com/cb", resource=sm.RESOURCE_URL, scope="mcp:read"))
+        self.assertFalse(sm._valid_csrf_token(tok, cookie_val, "cid1", "https://gemini.google.com/other", resource=sm.RESOURCE_URL, scope="mcp:read"))
+        self.assertFalse(sm._valid_csrf_token(tok, cookie_val, "cid1", "https://gemini.google.com/cb", resource=sm.RESOURCE_URL, scope="mcp:write"))
+
+        # End-to-end cookie-only one-click authorize for trusted redirect
+        cli = self._dcr(redirect_uri="https://gemini.google.com/cb")
+        chal = _s256("csrf_verifier_0123456789abcdefghij")
+        cookie_hdr = {"Cookie": f"{sm.OWNER_COOKIE_NAME}={cookie_val}"}
+        qs = urllib.parse.urlencode({
+            "response_type": "code",
+            "client_id": cli["client_id"],
+            "redirect_uri": "https://gemini.google.com/cb",
+            "state": "st_csrf",
+            "scope": "mcp:read mcp:write",
+            "code_challenge": chal,
+            "code_challenge_method": "S256",
+        })
+        st, _, body = self._req("GET", f"/oauth/authorize?{qs}", headers=cookie_hdr)
+        self.assertEqual(st, 200)
+        html = body.decode("utf-8")
+        self.assertIn("already signed in", html)
+        import re as _re
+        m = _re.search(r'name="csrf_token"\s+value="([^"]+)"', html)
+        self.assertIsNotNone(m)
+        csrf_val = m.group(1)
+
+        # Missing CSRF -> 403; valid CSRF -> 302
+        base_form = {
+            "client_id": cli["client_id"],
+            "redirect_uri": "https://gemini.google.com/cb",
+            "state": "st_csrf",
+            "scope": "mcp:read mcp:write",
+            "code_challenge": chal,
+            "code_challenge_method": "S256",
+        }
+        st_no_csrf, _, _ = self._req(
+            "POST", "/oauth/authorize",
+            body=urllib.parse.urlencode(base_form).encode("utf-8"),
+            headers={"Content-Type": "application/x-www-form-urlencoded", **cookie_hdr},
+        )
+        self.assertEqual(st_no_csrf, 403)
+        st_ok, hdrs_ok, _ = self._req(
+            "POST", "/oauth/authorize",
+            body=urllib.parse.urlencode(dict(base_form, csrf_token=csrf_val)).encode("utf-8"),
+            headers={"Content-Type": "application/x-www-form-urlencoded", **cookie_hdr},
+        )
+        self.assertEqual(st_ok, 302)
+        self.assertIn("code=", hdrs_ok.get("location", ""))
+
+    def test_all_four_well_known_discovery_endpoints_and_per_server_metadata(self):
+        """Verify all four /.well-known/* discovery endpoints plus per-server /mcp/<id> metadata."""
+        reg_path = os.path.join(self.conf_dir, "mcp_servers.json")
+        with open(reg_path, "w", encoding="utf-8") as f:
+            json.dump({
+                "version": 1,
+                "default_server": "alpha",
+                "servers": {
+                    "alpha": {
+                        "command": sys.executable,
+                        "args": ["-c", "pass"],
+                        "auth": {"scopes": ["mcp:read", "mcp:write"]},
+                    },
+                    "beta": {
+                        "command": sys.executable,
+                        "args": ["-c", "pass"],
+                        "auth": {"scopes": ["mcp:read"]},
+                    },
+                },
+            }, f)
+
+        for path in ("/.well-known/oauth-authorization-server", "/.well-known/openid-configuration"):
+            st, hdrs, raw = self._req("GET", path)
+            self.assertEqual(st, 200, path)
+            self.assertEqual(hdrs.get("access-control-allow-origin"), "*")
+            doc = json.loads(raw)
+            self.assertEqual(doc["issuer"], self.server_mod.PUBLIC_BASE)
+            self.assertIn("authorization_endpoint", doc)
+            self.assertIn("token_endpoint", doc)
+            self.assertIn("registration_endpoint", doc)
+
+        for path, expected_res in (
+            ("/.well-known/oauth-protected-resource", f"{self.server_mod.PUBLIC_BASE}/mcp"),
+            ("/.well-known/oauth-protected-resource/mcp", f"{self.server_mod.PUBLIC_BASE}/mcp"),
+            ("/.well-known/oauth-protected-resource/mcp/alpha", f"{self.server_mod.PUBLIC_BASE}/mcp/alpha"),
+            ("/.well-known/oauth-protected-resource/mcp/beta", f"{self.server_mod.PUBLIC_BASE}/mcp/beta"),
+        ):
+            st, hdrs, raw = self._req("GET", path)
+            self.assertEqual(st, 200, path)
+            self.assertEqual(hdrs.get("access-control-allow-origin"), "*")
+            doc = json.loads(raw)
+            self.assertEqual(doc["resource"], expected_res)
+            self.assertEqual(doc["authorization_servers"], [self.server_mod.PUBLIC_BASE])
+
+    def test_do_head_all_status_paths(self):
+        """Cover do_HEAD: 403 bad host, 400 malformed URL, 200 /healthz, 404 unknown, 401/200/403/500 /mcp."""
+        # Bad Host -> 403
+        st, _, _ = self._req("HEAD", "/healthz", headers={"Host": "evil.example"})
+        self.assertEqual(st, 403)
+
+        # Malformed URL -> 400
+        raw = self._raw_http(b"HEAD http://[::1 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        self.assertIn(b" 400", self._status_line(raw))
+
+        # /healthz -> 200 with Content-Length: 2
+        st, hdrs, body = self._req("HEAD", "/healthz")
+        self.assertEqual(st, 200)
+        self.assertEqual(hdrs.get("content-length"), "2")
+        self.assertEqual(body, b"")
+
+        # Unknown path -> 404
+        st, _, _ = self._req("HEAD", "/no-such-route")
+        self.assertEqual(st, 404)
+
+        # Unauth /mcp -> 401 + WWW-Authenticate
+        st, hdrs, _ = self._req("HEAD", "/mcp")
+        self.assertEqual(st, 401)
+        self.assertIn("resource_metadata=", hdrs.get("www-authenticate", ""))
+
+        # Auth /mcp -> 200
+        st, _, _ = self._req("HEAD", "/mcp", headers={"Authorization": f"Bearer {self.master_bearer}"})
+        self.assertEqual(st, 200)
+
+        # StoreCorruptError -> 500
+        with mock.patch.object(
+            self.server_mod, "_check_mcp_auth",
+            side_effect=self.server_mod.StoreCorruptError("corrupt"),
+        ):
+            st, _, _ = self._req("HEAD", "/mcp", headers={"Authorization": f"Bearer {self.master_bearer}"})
+            self.assertEqual(st, 500)
+
+        # _RegistryError -> 500
+        with mock.patch.object(
+            self.server_mod, "_resolve_mcp_route",
+            side_effect=self.server_mod._RegistryError("bad registry"),
+        ):
+            st, _, _ = self._req("HEAD", "/mcp", headers={"Authorization": f"Bearer {self.master_bearer}"})
+            self.assertEqual(st, 500)
+
+        # Insufficient scope on HEAD -> 403
+        with mock.patch.object(
+            self.server_mod, "_check_mcp_auth",
+            return_value=(True, "cli_1", set()),
+        ):
+            st, hdrs, _ = self._req("HEAD", "/mcp", headers={"Authorization": "Bearer dummy"})
+            self.assertEqual(st, 403)
+            self.assertIn("insufficient_scope", hdrs.get("www-authenticate", ""))
+
+    def test_refresh_rotate_enabled_revokes_old_and_issues_new_token(self):
+        """When REFRESH_ROTATE=True, refresh_token rotates to a new token and invalidates the old one."""
+        cli = self._dcr()
+        verifier = "rotate_verifier_0123456789abcdefghijk"
+        code = self._approve(cli["client_id"], "https://gemini.google.com/cb", _s256(verifier))
+
+        st, _, raw = self._req(
+            "POST", "/oauth/token",
+            body=urllib.parse.urlencode({
+                "grant_type": "authorization_code",
+                "code": code,
+                "redirect_uri": "https://gemini.google.com/cb",
+                "client_id": cli["client_id"],
+                "client_secret": cli["client_secret"],
+                "code_verifier": verifier,
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        self.assertEqual(st, 200)
+        rt1 = json.loads(raw)["refresh_token"]
+
+        with mock.patch.object(self.server_mod, "REFRESH_ROTATE", True):
+            st, _, raw2 = self._req(
+                "POST", "/oauth/token",
+                body=urllib.parse.urlencode({
+                    "grant_type": "refresh_token",
+                    "refresh_token": rt1,
+                    "client_id": cli["client_id"],
+                    "client_secret": cli["client_secret"],
+                }).encode("utf-8"),
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+            )
+            self.assertEqual(st, 200)
+            rt2 = json.loads(raw2)["refresh_token"]
+            self.assertNotEqual(rt2, rt1)
+
+            # Replaying old rt1 fails with 400 invalid_grant
+            st_old, _, raw_old = self._req(
+                "POST", "/oauth/token",
+                body=urllib.parse.urlencode({
+                    "grant_type": "refresh_token",
+                    "refresh_token": rt1,
+                    "client_id": cli["client_id"],
+                    "client_secret": cli["client_secret"],
+                }).encode("utf-8"),
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+            )
+            self.assertEqual(st_old, 400)
+            self.assertEqual(json.loads(raw_old)["error"], "invalid_grant")
+
+            # New rt2 succeeds and rotates again
+            st_new, _, raw3 = self._req(
+                "POST", "/oauth/token",
+                body=urllib.parse.urlencode({
+                    "grant_type": "refresh_token",
+                    "refresh_token": rt2,
+                    "client_id": cli["client_id"],
+                    "client_secret": cli["client_secret"],
+                }).encode("utf-8"),
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+            )
+            self.assertEqual(st_new, 200)
+            self.assertNotEqual(json.loads(raw3)["refresh_token"], rt2)
+
+    def test_dcr_client_eviction_and_active_client_limit(self):
+        """At DCR_MAX_CLIENTS, oldest inactive client is evicted; when all clients are active, DCR returns 429."""
+        # setUp configures MCP_DCR_MAX_CLIENTS=4
+        c1 = self._dcr()
+        c2 = self._dcr()
+        c3 = self._dcr()
+        c4 = self._dcr()
+        chal = _s256("evict_verifier_0123456789abcdefghijk")
+
+        # Mark c2, c3, c4 active via issued authorization codes; leave c1 inactive
+        for c in (c2, c3, c4):
+            self._approve(c["client_id"], "https://gemini.google.com/cb", chal)
+
+        # 5th registration evicts inactive c1 and succeeds
+        c5 = self._dcr()
+        with self.server_mod._lock:
+            store = self.server_mod._load_store_readonly()
+        self.assertNotIn(c1["client_id"], store["clients"])
+        self.assertIn(c5["client_id"], store["clients"])
+
+        # Now make c5 active too so all 4 clients are active -> 6th registration returns 429
+        self._approve(c5["client_id"], "https://gemini.google.com/cb", chal)
+        payload = json.dumps({
+            "client_name": "overflow-client",
+            "redirect_uris": ["https://gemini.google.com/cb"],
+        }).encode("utf-8")
+        st, _, raw = self._req("POST", "/oauth/register", body=payload, headers={"Content-Type": "application/json"})
+        self.assertEqual(st, 429)
+        self.assertEqual(json.loads(raw)["error"], "too_many_requests")
+
+    def test_chunked_mcp_request_bodies_valid_trailer_oversized_and_malformed(self):
+        """Cover _read_chunked via POST /mcp: valid multi-chunk, trailers, 413 oversized, and 400 malformed."""
+        part1 = b'{"jsonrpc":"2.0","id":1,'
+        part2 = b'"method":"tools/list","params":{}}'
+        chunked_valid = (
+            f"{len(part1):x}\r\n".encode() + part1 + b"\r\n"
+            + f"{len(part2):x}\r\n".encode() + part2 + b"\r\n"
+            + b"0\r\nX-Trailer: ok\r\n\r\n"
+        )
+        req_valid = (
+            f"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n"
+            f"Authorization: Bearer {self.master_bearer}\r\n"
+            "Content-Type: application/json\r\nTransfer-Encoding: chunked\r\n"
+            "Connection: close\r\n\r\n"
+        ).encode() + chunked_valid
+        raw = self._raw_http(req_valid)
+        self.assertIn(b" 200", self._status_line(raw))
+        _, _, resp_body = raw.partition(b"\r\n\r\n")
+        self.assertEqual(json.loads(resp_body)["echo_len"], len(part1) + len(part2))
+
+        # Oversized chunked body -> 413
+        with mock.patch.object(self.server_mod, "MAX_BODY_BYTES", 16):
+            big = b"x" * 32
+            chunked_big = f"{len(big):x}\r\n".encode() + big + b"\r\n0\r\n\r\n"
+            req_big = (
+                f"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n"
+                f"Authorization: Bearer {self.master_bearer}\r\n"
+                "Content-Type: application/json\r\nTransfer-Encoding: chunked\r\n"
+                "Connection: close\r\n\r\n"
+            ).encode() + chunked_big
+            raw_big = self._raw_http(req_big)
+            self.assertIn(b" 413", self._status_line(raw_big))
+
+        # Malformed chunk hex size -> 400
+        req_bad_hex = (
+            f"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n"
+            f"Authorization: Bearer {self.master_bearer}\r\n"
+            "Content-Type: application/json\r\nTransfer-Encoding: chunked\r\n"
+            "Connection: close\r\n\r\nZZ\r\nabc\r\n0\r\n\r\n"
+        ).encode()
+        raw_bad = self._raw_http(req_bad_hex)
+        self.assertIn(b" 400", self._status_line(raw_bad))
+
+    def test_server_log_control_char_and_unicode_line_separator_escaping(self):
+        """_sanitize_log_message and _log escape C0/C1 controls and U+2028/U+2029, redact secrets, and truncate."""
+        sm = self.server_mod
+        raw = "line1\r\nline2\x00\x1b[31m\x7f\x85\u2028sep\u2029end"
+        sanitized = sm._sanitize_log_message(raw)
+        self.assertIn(r"\x0d\x0a", sanitized)
+        self.assertIn(r"\x00", sanitized)
+        self.assertIn(r"\x1b[31m", sanitized)
+        self.assertIn(r"\x7f", sanitized)
+        self.assertIn(r"\x85", sanitized)
+        self.assertIn(r"\u2028", sanitized)
+        self.assertIn(r"\u2029", sanitized)
+        self.assertNotIn("\n", sanitized)
+        self.assertNotIn("\u2028", sanitized)
+        self.assertNotIn("\u2029", sanitized)
+
+        # Secret redaction and length cap
+        self.assertEqual(sm._sanitize_log_message("owner_code=mysecret"), "[redacted]")
+        self.assertEqual(len(sm._sanitize_log_message("A" * 500, max_len=64)), 64)
+
+        buf = io.StringIO()
+        with mock.patch("sys.stdout", buf):
+            sm._log("safe\u2028msg\x00ok", record_ring=False)
+        printed = buf.getvalue()
+        self.assertIn(r"\u2028", printed)
+        self.assertIn(r"\x00", printed)
+
 
 if __name__ == "__main__":
     unittest.main()
