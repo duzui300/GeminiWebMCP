@@ -176,9 +176,40 @@ def _append_log(log_path, message):
         pass
 
 
+def _load_env_file(env_path):
+    """Safely parse KEY=VALUE pairs from an env file without executing it."""
+    loaded = {}
+    if not env_path or not os.path.isfile(env_path):
+        return loaded
+    try:
+        with open(env_path, "r", encoding="utf-8") as fh:
+            for raw in fh:
+                line = raw.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("export "):
+                    line = line[7:].lstrip()
+                if "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                k = k.strip()
+                if not k:
+                    continue
+                v = v.strip()
+                if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+                    quote = v[0]
+                    v = v[1:-1]
+                    if quote == '"':
+                        v = v.replace('\\"', '"').replace("\\\\", "\\")
+                loaded[k] = v
+    except OSError:
+        pass
+    return loaded
+
+
 def _parse_args(argv):
-    if len(argv) < 2 or argv[1] not in ("bridge", "proxy"):
-        raise SystemExit("Usage: run-service.pyw <bridge|proxy> [--env KEY=VALUE ...]")
+    if len(argv) < 2 or argv[1] not in ("bridge", "proxy", "admin"):
+        raise SystemExit("Usage: run-service.pyw <bridge|proxy|admin> [--env KEY=VALUE ...]")
     service = argv[1]
     overrides = {}
     i = 2
@@ -204,6 +235,10 @@ def _build_env(service, overrides):
     )
     os.makedirs(conf_dir, exist_ok=True)
 
+    # Load <MCP_PROXY_CONF>/env using setdefault so explicit --env and process env win.
+    for k, v in _load_env_file(os.path.join(conf_dir, "env")).items():
+        env.setdefault(k, v)
+
     env["PYTHONUNBUFFERED"] = "1"
     env["PYTHONUTF8"] = "1"
 
@@ -215,6 +250,14 @@ def _build_env(service, overrides):
         env.setdefault("MCP_CHILD_IDLE_TTL", "300")
         env.setdefault("MCP_LOG_FILE", os.path.join(conf_dir, "bridge.log"))
         script_name = "bridge.py"
+    elif service == "admin":
+        env["MCP_PROXY_CONF"] = conf_dir
+        env.setdefault("MCP_ADMIN_HOST", "127.0.0.1")
+        env.setdefault("MCP_ADMIN_PORT", "8030")
+        env.setdefault("MCP_BRIDGE_PORT", "8010")
+        env.setdefault("MCP_PROXY_PORT", "8020")
+        env.setdefault("MCP_LOG_FILE", os.path.join(conf_dir, "admin.log"))
+        script_name = "admin.py"
     else:
         host_file = os.path.join(conf_dir, "public_host")
         pub = (env.get("MCP_PUBLIC_HOST") or "").strip()
@@ -311,6 +354,8 @@ def main(argv=None):
     args = sys.argv if argv is None else argv
     log_path = None
     try:
+        if sys.version_info < (3, 9):
+            raise SystemExit("Python 3.9+ is required to run GeminiWebMCP services.")
         service, overrides = _parse_args(args)
         env, script_name = _build_env(service, overrides)
         log_path = env.get("MCP_LOG_FILE")

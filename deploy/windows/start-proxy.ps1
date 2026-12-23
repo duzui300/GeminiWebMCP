@@ -1,6 +1,30 @@
 $ErrorActionPreference = "Stop"
 
 $ConfDir = if ($env:MCP_PROXY_CONF) { $env:MCP_PROXY_CONF } else { Join-Path $HOME ".config\mcp-auth-proxy" }
+New-Item -ItemType Directory -Force -Path $ConfDir | Out-Null
+
+# Load <MCP_PROXY_CONF>\env without overriding explicit process environment variables
+$EnvFile = Join-Path $ConfDir "env"
+if (Test-Path $EnvFile) {
+    foreach ($raw in Get-Content -Path $EnvFile -Encoding UTF8) {
+        $line = $raw.Trim()
+        if ([string]::IsNullOrEmpty($line) -or $line.StartsWith("#")) { continue }
+        if ($line.StartsWith("export ")) { $line = $line.Substring(7).TrimStart() }
+        $idx = $line.IndexOf("=")
+        if ($idx -le 0) { continue }
+        $k = $line.Substring(0, $idx).Trim()
+        $v = $line.Substring($idx + 1).Trim()
+        if ($v.Length -ge 2 -and (($v.StartsWith('"') -and $v.EndsWith('"')) -or ($v.StartsWith("'") -and $v.EndsWith("'")))) {
+            $q = $v[0]
+            $v = $v.Substring(1, $v.Length - 2)
+            if ($q -eq '"') { $v = $v.Replace('\"', '"').Replace('\\', '\') }
+        }
+        if ($k -and -not (Test-Path "Env:$k")) {
+            Set-Item -Path "Env:$k" -Value $v
+        }
+    }
+}
+
 $HostFile = Join-Path $ConfDir "public_host"
 if (-not $env:MCP_PUBLIC_HOST -and (Test-Path $HostFile)) {
     $raw = Get-Content -Path $HostFile -Raw
@@ -19,31 +43,41 @@ if (-not $env:MCP_UPSTREAM_PORT) { $env:MCP_UPSTREAM_PORT = "8010" }
 
 $ServerPy = Join-Path $PSScriptRoot "server.py"
 $LogFile = Join-Path $ConfDir "proxy.log"
-New-Item -ItemType Directory -Force -Path $ConfDir | Out-Null
-$env:MCP_LOG_FILE = $LogFile
+if (-not $env:MCP_LOG_FILE) { $env:MCP_LOG_FILE = $LogFile }
 
-# Prefer py launcher; resolve real python.exe so there is no py.exe hop before
+# Prefer py launcher; resolve real python.exe (3.9+) so there is no py.exe hop before
 # AssignProcessToJobObject binds the process tree.
+$PyExe = $null
+$CmdArgs = '"' + $ServerPy + '"'
 $PyLauncher = Get-Command py -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
 if ($PyLauncher) {
-    $ResolvedPy = (& $PyLauncher.Source -3 -c "import sys; print(sys.executable)" 2>$null | Select-Object -First 1)
-    if ($ResolvedPy -and (Test-Path $ResolvedPy.Trim())) {
-        $PyExe = $ResolvedPy.Trim()
-        $CmdArgs = '"' + $ServerPy + '"'
-    } else {
-        $PyExe = $PyLauncher.Source
-        $CmdArgs = '-3 "' + $ServerPy + '"'
+    & $PyLauncher.Source -3 -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 9) else 1)" 2>$null | Out-Null
+    if ($LASTEXITCODE -eq 0) {
+        $ResolvedPy = (& $PyLauncher.Source -3 -c "import sys; print(sys.executable)" 2>$null | Select-Object -First 1)
+        if ($ResolvedPy -and (Test-Path $ResolvedPy.Trim())) {
+            $PyExe = $ResolvedPy.Trim()
+        } else {
+            $PyExe = $PyLauncher.Source
+            $CmdArgs = '-3 "' + $ServerPy + '"'
+        }
     }
-} else {
-    $PyBin = Get-Command python -All -CommandType Application -ErrorAction SilentlyContinue |
-        Where-Object { $_.Source -notlike "*\WindowsApps\*" } |
-        Select-Object -First 1
-    if (-not $PyBin) {
-        [Console]::Error.WriteLine("Python 3.9+ not found (Microsoft Store stub in WindowsApps was skipped).")
-        exit 1
+}
+if (-not $PyExe) {
+    $PyBins = @(
+        Get-Command python -All -CommandType Application -ErrorAction SilentlyContinue |
+            Where-Object { $_.Source -notlike "*\WindowsApps\*" }
+    )
+    foreach ($PyBin in $PyBins) {
+        & $PyBin.Source -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 9) else 1)" 2>$null | Out-Null
+        if ($LASTEXITCODE -eq 0) {
+            $PyExe = $PyBin.Source
+            break
+        }
     }
-    $PyExe = $PyBin.Source
-    $CmdArgs = '"' + $ServerPy + '"'
+}
+if (-not $PyExe) {
+    [Console]::Error.WriteLine("Python 3.9+ not found (Microsoft Store stub in WindowsApps was skipped).")
+    exit 1
 }
 
 # Bind the Python process tree to a Win32 Job Object with KILL_ON_JOB_CLOSE

@@ -1,162 +1,560 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [ $# -lt 1 ]; then
-  echo "Usage: $0 <public-host>   (e.g. my-mac.tailnet-name.ts.net)" >&2
+usage() {
+  cat >&2 <<EOF
+Usage: $0 [--no-start] [--conf-dir <path>] <public-host>
+
+Install or upgrade GeminiWebMCP macOS LaunchAgents (bridge, proxy, and local admin GUI).
+Preserves existing <conf-dir>/mcp_servers.json and merges custom overrides in <conf-dir>/env.
+
+Options:
+  --no-start          Install files and plist definitions without calling launchctl
+  --conf-dir <path>   Config directory (default: ~/.config/mcp-auth-proxy)
+  -h, --help          Show this help message
+
+Example:
+  $0 my-mac.tailnet-name.ts.net
+EOF
+}
+
+NO_START=0
+CONF_DIR_ARG=""
+PUBLIC_HOST_RAW=""
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --no-start)
+      NO_START=1
+      shift
+      ;;
+    --conf-dir)
+      [ $# -ge 2 ] || { echo "Error: --conf-dir requires a value." >&2; exit 1; }
+      CONF_DIR_ARG="$2"
+      shift 2
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    -*)
+      echo "Error: unknown option '$1'." >&2
+      usage
+      exit 1
+      ;;
+    *)
+      if [ -n "$PUBLIC_HOST_RAW" ]; then
+        echo "Error: unexpected extra argument '$1'." >&2
+        usage
+        exit 1
+      fi
+      PUBLIC_HOST_RAW="$1"
+      shift
+      ;;
+  esac
+done
+
+PUBLIC_HOST="$(printf '%s' "$PUBLIC_HOST_RAW" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+if [ -z "$PUBLIC_HOST" ]; then
+  echo "Error: <public-host> is required and cannot be empty." >&2
+  usage
   exit 1
 fi
-
-PUBLIC_HOST="$(printf '%s' "$1" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
-if [ -z "$PUBLIC_HOST" ]; then
-  echo "Error: <public-host> cannot be empty." >&2
+case "$PUBLIC_HOST" in
+  http://* | https://* | HTTP://* | HTTPS://*)
+    echo "Error: <public-host> must be a hostname without http:// or https:// scheme (got '$PUBLIC_HOST')." >&2
+    exit 1
+    ;;
+esac
+if printf '%s' "$PUBLIC_HOST" | grep -q '[[:space:]/]'; then
+  echo "Error: <public-host> must not contain whitespace or '/' (got '$PUBLIC_HOST')." >&2
   exit 1
 fi
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
-NPX_BIN="$(command -v npx || true)"
+# 1. Verify Python 3.9+
 PYTHON_BIN="$(command -v python3 || true)"
-if [ -z "$NPX_BIN" ]; then
-  echo "Error: npx not found in PATH. Install Node.js first." >&2
-  exit 1
-fi
 if [ -z "$PYTHON_BIN" ]; then
   echo "Error: python3 not found in PATH. Install Python 3.9+ first." >&2
   exit 1
 fi
+if ! "$PYTHON_BIN" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 9) else 1)'; then
+  PY_VER="$("$PYTHON_BIN" -c 'import sys; print(".".join(map(str, sys.version_info[:3])))' 2>/dev/null || echo "unknown")"
+  echo "Error: Python 3.9+ is required (found ${PY_VER} at ${PYTHON_BIN})." >&2
+  exit 1
+fi
 
-NODE_DIR="$(dirname "$NPX_BIN")"
-LAUNCH_PATH="${NODE_DIR}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 SERVICE_DIR="$HOME/services/mcp-auth-proxy"
-CONF_DIR="$HOME/.config/mcp-auth-proxy"
+CONF_DIR="${CONF_DIR_ARG:-${MCP_PROXY_CONF:-$HOME/.config/mcp-auth-proxy}}"
 LOG_DIR="$HOME/Library/Logs"
 AGENT_DIR="$HOME/Library/LaunchAgents"
+ENV_FILE="$CONF_DIR/env"
+REGISTRY_FILE="$CONF_DIR/mcp_servers.json"
 
+# 2. Auto-detect Node/npx (PATH, Homebrew, nvm, fnm, volta)
+detect_node_dir() {
+  local npx_in_path
+  npx_in_path="$(command -v npx || true)"
+  if [ -n "$npx_in_path" ] && [ -x "$npx_in_path" ]; then
+    dirname "$npx_in_path"
+    return 0
+  fi
+
+  local candidates=()
+  for std_dir in /opt/homebrew/bin /usr/local/bin; do
+    [ -x "$std_dir/npx" ] && candidates+=("$std_dir")
+  done
+
+  local nvm_root="${NVM_DIR:-$HOME/.nvm}"
+  if [ -d "$nvm_root/versions/node" ]; then
+    while IFS= read -r d; do
+      [ -x "$d/npx" ] && candidates+=("$d")
+    done < <(ls -1d "$nvm_root"/versions/node/*/bin 2>/dev/null | sort -r)
+  fi
+
+  local fnm_roots=("${FNM_DIR:-$HOME/.local/share/fnm}" "$HOME/Library/Application Support/fnm" "$HOME/.fnm")
+  for fnm_root in "${fnm_roots[@]}"; do
+    if [ -d "$fnm_root/node-versions" ]; then
+      while IFS= read -r d; do
+        [ -x "$d/npx" ] && candidates+=("$d")
+      done < <(ls -1d "$fnm_root"/node-versions/*/installation/bin 2>/dev/null | sort -r)
+    fi
+  done
+
+  local volta_bin="${VOLTA_HOME:-$HOME/.volta}/bin"
+  if [ -x "$volta_bin/npx" ]; then
+    candidates+=("$volta_bin")
+  fi
+
+  if [ ${#candidates[@]} -gt 0 ]; then
+    printf '%s' "${candidates[0]}"
+    return 0
+  fi
+  return 1
+}
+
+NODE_DIR="$(detect_node_dir || true)"
+if [ -n "$NODE_DIR" ]; then
+  LAUNCH_PATH="${NODE_DIR}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+  NODE_BIN="${NODE_DIR}/node"
+  NPX_BIN="${NODE_DIR}/npx"
+else
+  LAUNCH_PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+  NODE_BIN="$(command -v node || true)"
+  NPX_BIN="$(command -v npx || true)"
+fi
+
+# Determine whether Node 20+ / npx is required based on MCP_CHILD_CMD and mcp_servers.json
+EFFECTIVE_CHILD_CMD=""
+if [ -n "${MCP_CHILD_CMD:-}" ]; then
+  EFFECTIVE_CHILD_CMD="$MCP_CHILD_CMD"
+elif [ -f "$ENV_FILE" ]; then
+  EFFECTIVE_CHILD_CMD="$("$PYTHON_BIN" - "$ENV_FILE" <<'PY'
+import sys
+
+val = ""
+try:
+    with open(sys.argv[1], "r", encoding="utf-8") as fh:
+        for raw in fh:
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("export "):
+                line = line[7:].lstrip()
+            if "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            v = v.strip()
+            if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+                v = v[1:-1]
+            if k == "MCP_CHILD_CMD":
+                val = v
+except OSError:
+    pass
+print(val)
+PY
+)"
+fi
+
+NODE_REQUIREMENT="$("$PYTHON_BIN" - "$EFFECTIVE_CHILD_CMD" "$REGISTRY_FILE" <<'PY'
+import json
+import os
+import shlex
+import sys
+
+child_cmd = (sys.argv[1] or "").strip()
+reg_path = sys.argv[2]
+
+def is_node_cmd(cmd):
+    if not cmd:
+        return False
+    base = os.path.basename(cmd.strip()).lower()
+    return base in ("node", "node.exe", "npx", "npx.cmd", "npm", "npm.cmd")
+
+if child_cmd:
+    try:
+        parts = shlex.split(child_cmd)
+    except ValueError:
+        parts = child_cmd.split()
+    first = parts[0] if parts else ""
+    if first and not is_node_cmd(first):
+        print("skip_child_cmd")
+        raise SystemExit(0)
+
+if os.path.isfile(reg_path):
+    try:
+        with open(reg_path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        servers = data.get("servers") if isinstance(data, dict) else None
+        if isinstance(servers, dict) and servers:
+            enabled = [
+                spec for spec in servers.values()
+                if isinstance(spec, dict) and spec.get("enabled", True)
+            ]
+            if enabled and not any(is_node_cmd(str(s.get("command", ""))) for s in enabled):
+                print("skip_registry")
+                raise SystemExit(0)
+        print("warn_registry")
+        raise SystemExit(0)
+    except Exception:
+        print("warn_registry")
+        raise SystemExit(0)
+
+print("require")
+PY
+)"
+
+check_node_version() {
+  local node_bin="$1"
+  local npx_bin="$2"
+  if [ -z "$node_bin" ] || [ ! -x "$node_bin" ] || [ -z "$npx_bin" ] || [ ! -x "$npx_bin" ]; then
+    return 1
+  fi
+  local ver major
+  ver="$("$node_bin" -v 2>/dev/null || true)"
+  major="$(printf '%s' "$ver" | sed -n 's/^v\([0-9][0-9]*\).*/\1/p')"
+  if [ -z "$major" ] || [ "$major" -lt 20 ]; then
+    return 2
+  fi
+  return 0
+}
+
+if [ "$NODE_REQUIREMENT" = "require" ] || [ "$NODE_REQUIREMENT" = "warn_registry" ]; then
+  node_rc=0
+  check_node_version "$NODE_BIN" "$NPX_BIN" || node_rc=$?
+  if [ "$node_rc" -ne 0 ]; then
+    if [ "$node_rc" -eq 1 ]; then
+      msg="Node.js 20+ and npx were not found in PATH, Homebrew, nvm, fnm, or volta."
+    else
+      found_v="$("$NODE_BIN" -v 2>/dev/null || echo "unknown")"
+      msg="Node.js 20+ is required for Desktop Commander (found ${found_v} at ${NODE_BIN})."
+    fi
+    if [ "$NODE_REQUIREMENT" = "warn_registry" ]; then
+      echo "Warning: ${msg} Continuing because ${REGISTRY_FILE} exists." >&2
+    else
+      echo "Error: ${msg} Install Node.js 20+, or set MCP_CHILD_CMD for a non-Node MCP server." >&2
+      exit 1
+    fi
+  fi
+fi
+
+# 3. Create directories and copy runtime files
 mkdir -p "$SERVICE_DIR" "$CONF_DIR" "$LOG_DIR" "$AGENT_DIR"
 chmod 700 "$CONF_DIR"
-cp "$REPO_DIR/src/bridge.py" "$SERVICE_DIR/bridge.py"
-cp "$REPO_DIR/src/server.py" "$SERVICE_DIR/server.py"
+
+for pyfile in bridge.py server.py registry.py admin.py approve_latest.py approve_redirect.py; do
+  cp "$REPO_DIR/src/$pyfile" "$SERVICE_DIR/$pyfile"
+done
+if [ -f "$REPO_DIR/src/doctor.py" ]; then
+  cp "$REPO_DIR/src/doctor.py" "$SERVICE_DIR/doctor.py"
+fi
+rm -rf "$SERVICE_DIR/admin_static"
+cp -R "$REPO_DIR/src/admin_static" "$SERVICE_DIR/admin_static"
+
+if [ -f "$REGISTRY_FILE" ]; then
+  echo "Preserving existing multi-MCP registry: ${REGISTRY_FILE}"
+fi
+
+# 4. Safely merge/update <CONF_DIR>/env (chmod 600) without sourcing it
+"$PYTHON_BIN" - "$ENV_FILE" "$PUBLIC_HOST" "$CONF_DIR" "${MCP_CHILD_CMD:-}" <<'PY'
+import os
+import sys
+
+env_path, public_host, conf_dir, child_cmd_env = sys.argv[1:5]
+
+updates = {
+    "MCP_PUBLIC_HOST": public_host,
+    "MCP_PROXY_CONF": conf_dir,
+}
+if child_cmd_env:
+    updates["MCP_CHILD_CMD"] = child_cmd_env
+
+def format_value(val):
+    if val == "" or any(ch.isspace() or ch in '#"\'\\$' for ch in val):
+        escaped = val.replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{escaped}"'
+    return val
+
+existing_lines = []
+if os.path.isfile(env_path):
+    with open(env_path, "r", encoding="utf-8") as fh:
+        existing_lines = fh.read().splitlines()
+
+seen = set()
+out_lines = []
+for raw in existing_lines:
+    stripped = raw.strip()
+    if not stripped or stripped.startswith("#"):
+        out_lines.append(raw)
+        continue
+    candidate = stripped[7:].lstrip() if stripped.startswith("export ") else stripped
+    if "=" in candidate:
+        key, _ = candidate.split("=", 1)
+        key = key.strip()
+        if key in updates:
+            if key not in seen:
+                out_lines.append(f"{key}={format_value(updates[key])}")
+                seen.add(key)
+            continue
+    out_lines.append(raw)
+
+if not existing_lines:
+    out_lines.append("# GeminiWebMCP service environment overrides (managed safely across upgrades)")
+for key, val in updates.items():
+    if key not in seen:
+        out_lines.append(f"{key}={format_value(val)}")
+
+content = "\n".join(out_lines) + "\n"
+tmp_path = f"{env_path}.tmp.{os.getpid()}"
+fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(content)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.chmod(tmp_path, 0o600)
+    os.replace(tmp_path, env_path)
+    os.chmod(env_path, 0o600)
+finally:
+    if os.path.exists(tmp_path):
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+PY
 
 BRIDGE_PLIST="$AGENT_DIR/com.mcp.desktop-commander-bridge.plist"
 PROXY_PLIST="$AGENT_DIR/com.mcp.auth-proxy.plist"
+ADMIN_PLIST="$AGENT_DIR/com.mcp.admin-gui.plist"
 
-xml_escape() {
-  # Disable Bash 5.2+ patsub_replacement so '&' in replacement strings is literal.
-  (
-    shopt -u patsub_replacement 2>/dev/null || true
-    local s="$1"
-    local dq='"'
-    local sq="'"
-    s="${s//&/&amp;}"
-    s="${s//</&lt;}"
-    s="${s//>/&gt;}"
-    s="${s//$dq/&quot;}"
-    s="${s//$sq/&apos;}"
-    printf '%s' "$s"
-  )
+# 5. Generate LaunchAgent plists (Umask 63 = 0077 octal, separate *.launchd.log, merged env overrides)
+read -r EFF_BRIDGE_PORT EFF_PROXY_PORT EFF_ADMIN_PORT < <("$PYTHON_BIN" - \
+  "$ENV_FILE" "$PYTHON_BIN" "$LAUNCH_PATH" "$SERVICE_DIR" "$CONF_DIR" "$LOG_DIR" "$PUBLIC_HOST" \
+  "$BRIDGE_PLIST" "$PROXY_PLIST" "$ADMIN_PLIST" <<'PY'
+import os
+import sys
+from xml.sax.saxutils import escape
+
+(
+    env_path,
+    python_bin,
+    launch_path,
+    service_dir,
+    conf_dir,
+    log_dir,
+    public_host,
+    bridge_plist,
+    proxy_plist,
+    admin_plist,
+) = sys.argv[1:11]
+
+def parse_env_file(path):
+    result = {}
+    if not os.path.isfile(path):
+        return result
+    with open(path, "r", encoding="utf-8") as fh:
+        for raw in fh:
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("export "):
+                line = line[7:].lstrip()
+            if "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            if not k:
+                continue
+            v = v.strip()
+            if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+                v = v[1:-1]
+            result[k] = v
+    return result
+
+custom_env = parse_env_file(env_path)
+bridge_port = custom_env.get("MCP_BRIDGE_PORT") or "8010"
+proxy_port = custom_env.get("MCP_PROXY_PORT") or "8020"
+admin_port = custom_env.get("MCP_ADMIN_PORT") or "8030"
+
+def xml_esc(s):
+    return escape(str(s), {'"': "&quot;", "'": "&apos;"})
+
+def write_plist(path, label, script_name, base_env, launchd_log_name):
+    merged_env = dict(base_env)
+    for k, v in custom_env.items():
+        if k in ("MCP_LOG_FILE",):
+            continue
+        merged_env[k] = v
+    # Ensure service-specific log file and critical invariants remain intact
+    merged_env["MCP_LOG_FILE"] = base_env["MCP_LOG_FILE"]
+    merged_env["MCP_PROXY_CONF"] = conf_dir
+
+    env_lines = []
+    for k, v in merged_env.items():
+        env_lines.append(f"    <key>{xml_esc(k)}</key>")
+        env_lines.append(f"    <string>{xml_esc(v)}</string>")
+    env_block = "\n".join(env_lines)
+    launchd_log = os.path.join(log_dir, launchd_log_name)
+
+    plist_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>{xml_esc(label)}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>{xml_esc(python_bin)}</string>
+    <string>{xml_esc(os.path.join(service_dir, script_name))}</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+{env_block}
+  </dict>
+  <key>Umask</key>
+  <integer>63</integer>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>{xml_esc(launchd_log)}</string>
+  <key>StandardErrorPath</key>
+  <string>{xml_esc(launchd_log)}</string>
+</dict>
+</plist>
+"""
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(plist_xml)
+
+bridge_env = {
+    "PATH": launch_path,
+    "PYTHONUNBUFFERED": "1",
+    "PYTHONUTF8": "1",
+    "MCP_BRIDGE_HOST": "127.0.0.1",
+    "MCP_BRIDGE_PORT": bridge_port,
+    "MCP_PROXY_CONF": conf_dir,
+    "MCP_LOG_FILE": os.path.join(log_dir, "desktop-commander-bridge.log"),
+    "MCP_CHILD_POOL_SIZE": "8",
+    "MCP_CHILD_IDLE_TTL": "300",
 }
+write_plist(
+    bridge_plist,
+    "com.mcp.desktop-commander-bridge",
+    "bridge.py",
+    bridge_env,
+    "desktop-commander-bridge.launchd.log",
+)
 
-PYTHON_BIN_XML="$(xml_escape "$PYTHON_BIN")"
-LAUNCH_PATH_XML="$(xml_escape "$LAUNCH_PATH")"
-SERVICE_DIR_XML="$(xml_escape "$SERVICE_DIR")"
-CONF_DIR_XML="$(xml_escape "$CONF_DIR")"
-LOG_DIR_XML="$(xml_escape "$LOG_DIR")"
-PUBLIC_HOST_XML="$(xml_escape "$PUBLIC_HOST")"
+proxy_env = {
+    "PYTHONUNBUFFERED": "1",
+    "PYTHONUTF8": "1",
+    "MCP_PROXY_PORT": proxy_port,
+    "MCP_UPSTREAM_PORT": bridge_port,
+    "MCP_PROXY_CONF": conf_dir,
+    "MCP_LOG_FILE": os.path.join(log_dir, "mcp-auth-proxy.log"),
+    "MCP_PUBLIC_HOST": public_host,
+}
+write_plist(
+    proxy_plist,
+    "com.mcp.auth-proxy",
+    "server.py",
+    proxy_env,
+    "mcp-auth-proxy.launchd.log",
+)
 
-cat > "$BRIDGE_PLIST" <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key>
-  <string>com.mcp.desktop-commander-bridge</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>${PYTHON_BIN_XML}</string>
-    <string>${SERVICE_DIR_XML}/bridge.py</string>
-  </array>
-  <key>EnvironmentVariables</key>
-  <dict>
-    <key>PATH</key>
-    <string>${LAUNCH_PATH_XML}</string>
-    <key>PYTHONUNBUFFERED</key>
-    <string>1</string>
-    <key>PYTHONUTF8</key>
-    <string>1</string>
-    <key>MCP_BRIDGE_HOST</key>
-    <string>127.0.0.1</string>
-    <key>MCP_BRIDGE_PORT</key>
-    <string>8010</string>
-    <key>MCP_PROXY_CONF</key>
-    <string>${CONF_DIR_XML}</string>
-    <key>MCP_LOG_FILE</key>
-    <string>${LOG_DIR_XML}/desktop-commander-bridge.log</string>
-    <key>MCP_CHILD_POOL_SIZE</key>
-    <string>8</string>
-    <key>MCP_CHILD_IDLE_TTL</key>
-    <string>300</string>
-  </dict>
-  <key>RunAtLoad</key>
-  <true/>
-  <key>KeepAlive</key>
-  <true/>
-  <key>StandardOutPath</key>
-  <string>${LOG_DIR_XML}/desktop-commander-bridge.log</string>
-  <key>StandardErrorPath</key>
-  <string>${LOG_DIR_XML}/desktop-commander-bridge.log</string>
-</dict>
-</plist>
-EOF
+admin_env = {
+    "PYTHONUNBUFFERED": "1",
+    "PYTHONUTF8": "1",
+    "MCP_ADMIN_HOST": "127.0.0.1",
+    "MCP_ADMIN_PORT": admin_port,
+    "MCP_BRIDGE_PORT": bridge_port,
+    "MCP_PROXY_PORT": proxy_port,
+    "MCP_PROXY_CONF": conf_dir,
+    "MCP_LOG_FILE": os.path.join(log_dir, "mcp-admin-gui.log"),
+}
+write_plist(
+    admin_plist,
+    "com.mcp.admin-gui",
+    "admin.py",
+    admin_env,
+    "mcp-admin-gui.launchd.log",
+)
 
-cat > "$PROXY_PLIST" <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key>
-  <string>com.mcp.auth-proxy</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>${PYTHON_BIN_XML}</string>
-    <string>${SERVICE_DIR_XML}/server.py</string>
-  </array>
-  <key>EnvironmentVariables</key>
-  <dict>
-    <key>PYTHONUNBUFFERED</key>
-    <string>1</string>
-    <key>PYTHONUTF8</key>
-    <string>1</string>
-    <key>MCP_PROXY_PORT</key>
-    <string>8020</string>
-    <key>MCP_UPSTREAM_PORT</key>
-    <string>8010</string>
-    <key>MCP_PROXY_CONF</key>
-    <string>${CONF_DIR_XML}</string>
-    <key>MCP_LOG_FILE</key>
-    <string>${LOG_DIR_XML}/mcp-auth-proxy.log</string>
-    <key>MCP_PUBLIC_HOST</key>
-    <string>${PUBLIC_HOST_XML}</string>
-  </dict>
-  <key>RunAtLoad</key>
-  <true/>
-  <key>KeepAlive</key>
-  <true/>
-  <key>StandardOutPath</key>
-  <string>${LOG_DIR_XML}/mcp-auth-proxy.log</string>
-  <key>StandardErrorPath</key>
-  <string>${LOG_DIR_XML}/mcp-auth-proxy.log</string>
-</dict>
-</plist>
-EOF
+print(bridge_port, proxy_port, admin_port)
+PY
+)
 
-UID_NUM="$(id -u)"
-launchctl bootout "gui/${UID_NUM}" "$BRIDGE_PLIST" 2>/dev/null || true
-launchctl bootout "gui/${UID_NUM}" "$PROXY_PLIST" 2>/dev/null || true
-launchctl bootstrap "gui/${UID_NUM}" "$BRIDGE_PLIST"
-launchctl bootstrap "gui/${UID_NUM}" "$PROXY_PLIST"
+# 6. Load LaunchAgents and poll health endpoints (unless --no-start)
+if [ "$NO_START" -eq 0 ]; then
+  UID_NUM="$(id -u)"
+  launchctl bootout "gui/${UID_NUM}" "$ADMIN_PLIST" 2>/dev/null || true
+  launchctl bootout "gui/${UID_NUM}" "$PROXY_PLIST" 2>/dev/null || true
+  launchctl bootout "gui/${UID_NUM}" "$BRIDGE_PLIST" 2>/dev/null || true
 
-echo "Installed and started LaunchAgents:"
-echo "  - com.mcp.desktop-commander-bridge (127.0.0.1:8010)"
-echo "  - com.mcp.auth-proxy (127.0.0.1:8020, MCP_PUBLIC_HOST=${PUBLIC_HOST})"
+  launchctl bootstrap "gui/${UID_NUM}" "$BRIDGE_PLIST"
+  launchctl bootstrap "gui/${UID_NUM}" "$PROXY_PLIST"
+  launchctl bootstrap "gui/${UID_NUM}" "$ADMIN_PLIST"
+
+  if command -v curl >/dev/null 2>&1; then
+    bridge_ok=0
+    proxy_ok=0
+    admin_ok=0
+    for _ in $(seq 1 20); do
+      if [ "$bridge_ok" -eq 0 ] && curl -fsS "http://127.0.0.1:${EFF_BRIDGE_PORT}/healthz" >/dev/null 2>&1; then
+        bridge_ok=1
+      fi
+      if [ "$proxy_ok" -eq 0 ] && curl -fsS "http://127.0.0.1:${EFF_PROXY_PORT}/healthz" >/dev/null 2>&1; then
+        proxy_ok=1
+      fi
+      if [ "$admin_ok" -eq 0 ] && curl -fsS "http://127.0.0.1:${EFF_ADMIN_PORT}/api/auth/session" >/dev/null 2>&1; then
+        admin_ok=1
+      fi
+      if [ "$bridge_ok" -eq 1 ] && [ "$proxy_ok" -eq 1 ] && [ "$admin_ok" -eq 1 ]; then
+        break
+      fi
+      sleep 0.5
+    done
+    if [ "$bridge_ok" -ne 1 ] || [ "$proxy_ok" -ne 1 ] || [ "$admin_ok" -ne 1 ]; then
+      echo "Warning: LaunchAgents were loaded but health checks did not all pass within 10s (bridge=${bridge_ok}, proxy=${proxy_ok}, admin=${admin_ok})." >&2
+      echo "Check logs:" >&2
+      echo "  ${LOG_DIR}/desktop-commander-bridge.log (${LOG_DIR}/desktop-commander-bridge.launchd.log)" >&2
+      echo "  ${LOG_DIR}/mcp-auth-proxy.log (${LOG_DIR}/mcp-auth-proxy.launchd.log)" >&2
+      echo "  ${LOG_DIR}/mcp-admin-gui.launchd.log" >&2
+    fi
+  fi
+fi
+
+if [ "$NO_START" -eq 1 ]; then
+  echo "Installed LaunchAgent plists (--no-start):"
+else
+  echo "Installed and started LaunchAgents:"
+fi
+echo "  - com.mcp.desktop-commander-bridge (127.0.0.1:${EFF_BRIDGE_PORT})"
+echo "  - com.mcp.auth-proxy               (127.0.0.1:${EFF_PROXY_PORT}, MCP_PUBLIC_HOST=${PUBLIC_HOST})"
+echo "  - com.mcp.admin-gui                (http://127.0.0.1:${EFF_ADMIN_PORT})"
+echo "Config & env: ${ENV_FILE}"
 echo "Logs: ${LOG_DIR}/mcp-auth-proxy.log"

@@ -11,11 +11,238 @@ $PublicHost = $PublicHost.Trim()
 if ([string]::IsNullOrWhiteSpace($PublicHost)) {
     throw "PublicHost cannot be empty or whitespace."
 }
+if ($PublicHost -match '^(?i)https?://') {
+    throw "PublicHost must be a hostname without http:// or https:// scheme (got '$PublicHost')."
+}
+if ($PublicHost -match '[\s/]') {
+    throw "PublicHost must not contain whitespace or '/' (got '$PublicHost')."
+}
 
 $RepoDir = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $ServiceDir = Join-Path $HOME "services\mcp-auth-proxy"
 $ConfDir = if ($env:MCP_PROXY_CONF) { $env:MCP_PROXY_CONF } else { Join-Path $HOME ".config\mcp-auth-proxy" }
+$EnvFile = Join-Path $ConfDir "env"
+$RegistryFile = Join-Path $ConfDir "mcp_servers.json"
 
+function Read-EnvFileMap {
+    param([string]$Path)
+    $map = @{}
+    if (-not (Test-Path $Path)) { return $map }
+    foreach ($raw in Get-Content -Path $Path -Encoding UTF8) {
+        $line = $raw.Trim()
+        if ([string]::IsNullOrEmpty($line) -or $line.StartsWith("#")) { continue }
+        if ($line.StartsWith("export ")) { $line = $line.Substring(7).TrimStart() }
+        $idx = $line.IndexOf("=")
+        if ($idx -le 0) { continue }
+        $k = $line.Substring(0, $idx).Trim()
+        $v = $line.Substring($idx + 1).Trim()
+        if ($v.Length -ge 2 -and (($v.StartsWith('"') -and $v.EndsWith('"')) -or ($v.StartsWith("'") -and $v.EndsWith("'")))) {
+            $q = $v[0]
+            $v = $v.Substring(1, $v.Length - 2)
+            if ($q -eq '"') {
+                $v = $v.Replace('\"', '"').Replace('\\', '\')
+            }
+        }
+        if ($k) { $map[$k] = $v }
+    }
+    return $map
+}
+
+function Format-EnvValue {
+    param([string]$Value)
+    if ([string]::IsNullOrEmpty($Value) -or ($Value -match '[\s#"''\\$]')) {
+        $escaped = $Value.Replace('\', '\\').Replace('"', '\"')
+        return '"' + $escaped + '"'
+    }
+    return $Value
+}
+
+function Merge-EnvFile {
+    param(
+        [string]$Path,
+        [hashtable]$Updates
+    )
+    $existingLines = @()
+    if (Test-Path $Path) {
+        $existingLines = @(Get-Content -Path $Path -Encoding UTF8)
+    }
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]'
+    $outLines = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($raw in $existingLines) {
+        $trimmed = $raw.Trim()
+        if ([string]::IsNullOrEmpty($trimmed) -or $trimmed.StartsWith("#")) {
+            $outLines.Add($raw)
+            continue
+        }
+        $candidate = if ($trimmed.StartsWith("export ")) { $trimmed.Substring(7).TrimStart() } else { $trimmed }
+        $idx = $candidate.IndexOf("=")
+        if ($idx -gt 0) {
+            $k = $candidate.Substring(0, $idx).Trim()
+            if ($Updates.ContainsKey($k)) {
+                if ($seen.Add($k)) {
+                    $outLines.Add("$k=$(Format-EnvValue $Updates[$k])")
+                }
+                continue
+            }
+        }
+        $outLines.Add($raw)
+    }
+    if ($existingLines.Count -eq 0) {
+        $outLines.Add("# GeminiWebMCP service environment overrides (managed safely across upgrades)")
+    }
+    foreach ($k in ($Updates.Keys | Sort-Object)) {
+        if ($seen.Add($k)) {
+            $outLines.Add("$k=$(Format-EnvValue $Updates[$k])")
+        }
+    }
+    $content = ($outLines -join "`n") + "`n"
+    [System.IO.File]::WriteAllText($Path, $content, [System.Text.UTF8Encoding]::new($false))
+}
+
+function Test-Python39Plus {
+    param([string]$ExePath, [string[]]$PrefixArgs = @())
+    if (-not $ExePath -or -not (Test-Path $ExePath)) { return $false }
+    try {
+        & $ExePath @PrefixArgs -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 9) else 1)" 2>$null | Out-Null
+        return ($LASTEXITCODE -eq 0)
+    } catch {
+        return $false
+    }
+}
+
+function Resolve-PythonwExe {
+    $pyLauncher = Get-Command py -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($pyLauncher) {
+        $resolved = (& $pyLauncher.Source -3 -c "import os, sys; raise SystemExit(0 if sys.version_info >= (3, 9) else 1)" 2>$null)
+        if ($LASTEXITCODE -eq 0) {
+            $pywPath = (& $pyLauncher.Source -3 -c "import os, sys; print(os.path.join(os.path.dirname(sys.executable), 'pythonw.exe'))" 2>$null | Select-Object -First 1)
+            if ($pywPath) {
+                $trimmed = $pywPath.Trim()
+                if (($trimmed -notlike "*\WindowsApps\*") -and (Test-Path $trimmed)) {
+                    return $trimmed
+                }
+            }
+        }
+    }
+    $pyBins = @(
+        Get-Command python -All -CommandType Application -ErrorAction SilentlyContinue |
+            Where-Object { $_.Source -notlike "*\WindowsApps\*" }
+    )
+    foreach ($pyBin in $pyBins) {
+        if (Test-Python39Plus -ExePath $pyBin.Source) {
+            $candidate = Join-Path (Split-Path -Parent $pyBin.Source) "pythonw.exe"
+            if (Test-Path $candidate) {
+                return $candidate
+            }
+        }
+    }
+    return $null
+}
+
+function Resolve-PythonExe {
+    $pyLauncher = Get-Command py -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($pyLauncher -and (Test-Python39Plus -ExePath $pyLauncher.Source -PrefixArgs @("-3"))) {
+        $resolved = (& $pyLauncher.Source -3 -c "import sys; print(sys.executable)" 2>$null | Select-Object -First 1)
+        if ($resolved -and (Test-Path $resolved.Trim())) {
+            return $resolved.Trim()
+        }
+    }
+    $pyBins = @(
+        Get-Command python -All -CommandType Application -ErrorAction SilentlyContinue |
+            Where-Object { $_.Source -notlike "*\WindowsApps\*" }
+    )
+    foreach ($pyBin in $pyBins) {
+        if (Test-Python39Plus -ExePath $pyBin.Source) {
+            return $pyBin.Source
+        }
+    }
+    return $null
+}
+
+function Test-IsNodeCommand {
+    param([string]$Cmd)
+    if ([string]::IsNullOrWhiteSpace($Cmd)) { return $false }
+    $base = [System.IO.Path]::GetFileName($Cmd.Trim().Trim('"', "'")).ToLowerInvariant()
+    return ($base -in @("node", "node.exe", "npx", "npx.cmd", "npm", "npm.cmd"))
+}
+
+# 1. Verify Python 3.9+
+$PythonExe = Resolve-PythonExe
+if (-not $PythonExe) {
+    throw "Python 3.9+ not found in PATH or via 'py -3' (Microsoft Store WindowsApps stub is skipped). Install Python 3.9+ first."
+}
+$Pythonw = Resolve-PythonwExe
+
+# 2. Verify Node.js 20+ and npx when MCP_CHILD_CMD is unset (and not skipped by mcp_servers.json)
+$ExistingEnv = Read-EnvFileMap -Path $EnvFile
+$EffectiveChildCmd = if (-not [string]::IsNullOrWhiteSpace($env:MCP_CHILD_CMD)) {
+    $env:MCP_CHILD_CMD.Trim()
+} elseif ($ExistingEnv.ContainsKey("MCP_CHILD_CMD")) {
+    $ExistingEnv["MCP_CHILD_CMD"].Trim()
+} else {
+    ""
+}
+
+$NodeRequirement = "require"
+if (-not [string]::IsNullOrWhiteSpace($EffectiveChildCmd)) {
+    $firstToken = ($EffectiveChildCmd -split '\s+')[0]
+    if (-not (Test-IsNodeCommand $firstToken)) {
+        $NodeRequirement = "skip"
+    }
+} elseif (Test-Path $RegistryFile) {
+    $NodeRequirement = "warn_registry"
+    try {
+        $regObj = Get-Content -Path $RegistryFile -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($regObj -and $regObj.servers) {
+            $serverProps = @($regObj.servers.PSObject.Properties)
+            $enabled = @()
+            foreach ($sp in $serverProps) {
+                $spec = $sp.Value
+                $isEnabled = $true
+                if ($null -ne $spec.enabled) { $isEnabled = [bool]$spec.enabled }
+                if ($isEnabled) { $enabled += $spec }
+            }
+            if ($enabled.Count -gt 0) {
+                $anyNode = $false
+                foreach ($s in $enabled) {
+                    if (Test-IsNodeCommand ([string]$s.command)) { $anyNode = $true; break }
+                }
+                if (-not $anyNode) {
+                    $NodeRequirement = "skip"
+                }
+            }
+        }
+    } catch {
+        $NodeRequirement = "warn_registry"
+    }
+}
+
+if ($NodeRequirement -eq "require" -or $NodeRequirement -eq "warn_registry") {
+    $nodeCmd = Get-Command node -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    $npxCmd = Get-Command npx -ErrorAction SilentlyContinue | Select-Object -First 1
+    $nodeOk = $false
+    $nodeMsg = "Node.js 20+ and npx were not found in PATH."
+    if ($nodeCmd -and $npxCmd) {
+        $nodeVer = (& $nodeCmd.Source -v 2>$null | Select-Object -First 1)
+        if ($nodeVer -and $nodeVer.Trim() -match '^v(\d+)') {
+            $major = [int]$Matches[1]
+            if ($major -ge 20) {
+                $nodeOk = $true
+            } else {
+                $nodeMsg = "Node.js 20+ is required for Desktop Commander (found $($nodeVer.Trim()))."
+            }
+        }
+    }
+    if (-not $nodeOk) {
+        if ($NodeRequirement -eq "warn_registry") {
+            Write-Warning "$nodeMsg Continuing because $RegistryFile exists."
+        } else {
+            throw "$nodeMsg Install Node.js 20+, or set MCP_CHILD_CMD for a non-Node MCP server."
+        }
+    }
+}
+
+# 3. Create directories and tighten ACLs
 New-Item -ItemType Directory -Force -Path $ServiceDir | Out-Null
 New-Item -ItemType Directory -Force -Path $ConfDir | Out-Null
 $CurrentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
@@ -33,8 +260,9 @@ if (-not $SkipAcl) {
     }
 }
 
+# 4. Stop existing tasks and clean up service processes before upgrading
 if (-not $NoStart) {
-    foreach ($name in @("McpAuthProxy", "DesktopCommanderBridge")) {
+    foreach ($name in @("McpAdminGui", "McpAuthProxy", "DesktopCommanderBridge")) {
         if (Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue) {
             Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
         }
@@ -54,7 +282,7 @@ if (-not $NoStart) {
         $allProcs | Where-Object {
             -not $protected.Contains([int]$_.ProcessId) -and
             $_.Name -in @("pythonw.exe", "python.exe", "powershell.exe", "wscript.exe") -and
-            $_.CommandLine -match "$escapedSvc\\(run-service\.pyw|bridge\.py|server\.py|start-(bridge|proxy)\.ps1|run-hidden\.vbs)"
+            $_.CommandLine -match "$escapedSvc\\(run-service\.pyw|bridge\.py|server\.py|admin\.py|start-(bridge|proxy)\.ps1|run-hidden\.vbs)"
         }
     )
     $toKill = New-Object 'System.Collections.Generic.HashSet[int]'
@@ -77,43 +305,49 @@ if (-not $NoStart) {
     Start-Sleep -Seconds 2
 }
 
-Copy-Item -Force (Join-Path $RepoDir "src\bridge.py") (Join-Path $ServiceDir "bridge.py")
-Copy-Item -Force (Join-Path $RepoDir "src\server.py") (Join-Path $ServiceDir "server.py")
+# 5. Copy runtime files and launchers
+foreach ($pyFile in @("bridge.py", "server.py", "registry.py", "admin.py", "approve_latest.py", "approve_redirect.py")) {
+    Copy-Item -Force (Join-Path $RepoDir "src\$pyFile") (Join-Path $ServiceDir $pyFile)
+}
+$DoctorSrc = Join-Path $RepoDir "src\doctor.py"
+if (Test-Path $DoctorSrc) {
+    Copy-Item -Force $DoctorSrc (Join-Path $ServiceDir "doctor.py")
+}
+$AdminStaticDest = Join-Path $ServiceDir "admin_static"
+if (Test-Path $AdminStaticDest) {
+    Remove-Item -Recurse -Force $AdminStaticDest
+}
+Copy-Item -Recurse -Force (Join-Path $RepoDir "src\admin_static") $AdminStaticDest
+
 Copy-Item -Force (Join-Path $PSScriptRoot "run-service.pyw") (Join-Path $ServiceDir "run-service.pyw")
 Copy-Item -Force (Join-Path $PSScriptRoot "start-bridge.ps1") (Join-Path $ServiceDir "start-bridge.ps1")
 Copy-Item -Force (Join-Path $PSScriptRoot "start-proxy.ps1") (Join-Path $ServiceDir "start-proxy.ps1")
+
+if (Test-Path $RegistryFile) {
+    Write-Host "Preserving existing multi-MCP registry: $RegistryFile"
+}
+
+# Preserve public_host fallback and merge custom key-value overrides in $ConfDir\env
 [System.IO.File]::WriteAllText((Join-Path $ConfDir "public_host"), $PublicHost, [System.Text.UTF8Encoding]::new($false))
+$EnvUpdates = @{
+    "MCP_PUBLIC_HOST" = $PublicHost
+    "MCP_PROXY_CONF"  = $ConfDir
+}
+if (-not [string]::IsNullOrWhiteSpace($env:MCP_CHILD_CMD)) {
+    $EnvUpdates["MCP_CHILD_CMD"] = $env:MCP_CHILD_CMD.Trim()
+}
+Merge-EnvFile -Path $EnvFile -Updates $EnvUpdates
+$MergedEnv = Read-EnvFileMap -Path $EnvFile
+$EffBridgePort = if ($MergedEnv["MCP_BRIDGE_PORT"]) { $MergedEnv["MCP_BRIDGE_PORT"] } else { "8010" }
+$EffProxyPort = if ($MergedEnv["MCP_PROXY_PORT"]) { $MergedEnv["MCP_PROXY_PORT"] } else { "8020" }
+$EffAdminPort = if ($MergedEnv["MCP_ADMIN_PORT"]) { $MergedEnv["MCP_ADMIN_PORT"] } else { "8030" }
 
 $LegacyVbs = Join-Path $ServiceDir "run-hidden.vbs"
 if (Test-Path $LegacyVbs) {
     Remove-Item -Force $LegacyVbs -ErrorAction SilentlyContinue
 }
 
-function Resolve-PythonwExe {
-    $pyLauncher = Get-Command py -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($pyLauncher) {
-        $resolved = (& $pyLauncher.Source -3 -c "import os, sys; print(os.path.join(os.path.dirname(sys.executable), 'pythonw.exe'))" 2>$null | Select-Object -First 1)
-        if ($resolved) {
-            $trimmed = $resolved.Trim()
-            if (($trimmed -notlike "*\WindowsApps\*") -and (Test-Path $trimmed)) {
-                return $trimmed
-            }
-        }
-    }
-    $pyBin = Get-Command python -All -CommandType Application -ErrorAction SilentlyContinue |
-        Where-Object { $_.Source -notlike "*\WindowsApps\*" } |
-        Select-Object -First 1
-    if ($pyBin) {
-        $candidate = Join-Path (Split-Path -Parent $pyBin.Source) "pythonw.exe"
-        if (Test-Path $candidate) {
-            return $candidate
-        }
-    }
-    return $null
-}
-
-$Pythonw = Resolve-PythonwExe
-$CurrentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+# 6. Register Scheduled Tasks
 $Trigger = New-ScheduledTaskTrigger -AtLogOn -User $CurrentUser
 $Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
 
@@ -121,26 +355,32 @@ if ($Pythonw) {
     $Launcher = Join-Path $ServiceDir "run-service.pyw"
     $BridgeAction = New-ScheduledTaskAction -Execute $Pythonw -Argument "`"$Launcher`" bridge"
     $ProxyAction = New-ScheduledTaskAction -Execute $Pythonw -Argument "`"$Launcher`" proxy"
+    $AdminAction = New-ScheduledTaskAction -Execute $Pythonw -Argument "`"$Launcher`" admin"
 } else {
     $Pwsh = (Get-Command powershell.exe).Source
     $BridgeAction = New-ScheduledTaskAction -Execute $Pwsh -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$ServiceDir\start-bridge.ps1`""
     $ProxyAction = New-ScheduledTaskAction -Execute $Pwsh -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$ServiceDir\start-proxy.ps1`""
+    $AdminAction = New-ScheduledTaskAction -Execute $PythonExe -Argument "`"$ServiceDir\admin.py`""
 }
 
 Register-ScheduledTask -TaskName "DesktopCommanderBridge" -Action $BridgeAction -Trigger $Trigger -Settings $Settings -Force | Out-Null
 Register-ScheduledTask -TaskName "McpAuthProxy" -Action $ProxyAction -Trigger $Trigger -Settings $Settings -Force | Out-Null
+Register-ScheduledTask -TaskName "McpAdminGui" -Action $AdminAction -Trigger $Trigger -Settings $Settings -Force | Out-Null
 
+# 7. Start tasks and verify health endpoints
 if (-not $NoStart) {
     Start-ScheduledTask -TaskName "DesktopCommanderBridge"
     Start-Sleep -Seconds 2
     Start-ScheduledTask -TaskName "McpAuthProxy"
+    Start-ScheduledTask -TaskName "McpAdminGui"
 
     $healthy = $false
     for ($i = 0; $i -lt 20; $i++) {
         try {
-            $b = Invoke-WebRequest -Uri "http://127.0.0.1:8010/healthz" -UseBasicParsing -TimeoutSec 2
-            $p = Invoke-WebRequest -Uri "http://127.0.0.1:8020/healthz" -UseBasicParsing -TimeoutSec 2
-            if ($b.StatusCode -eq 200 -and $p.StatusCode -eq 200) {
+            $b = Invoke-WebRequest -Uri "http://127.0.0.1:${EffBridgePort}/healthz" -UseBasicParsing -TimeoutSec 2
+            $p = Invoke-WebRequest -Uri "http://127.0.0.1:${EffProxyPort}/healthz" -UseBasicParsing -TimeoutSec 2
+            $a = Invoke-WebRequest -Uri "http://127.0.0.1:${EffAdminPort}/api/auth/session" -UseBasicParsing -TimeoutSec 2
+            if ($b.StatusCode -eq 200 -and $p.StatusCode -eq 200 -and $a.StatusCode -eq 200) {
                 $healthy = $true
                 break
             }
@@ -149,12 +389,14 @@ if (-not $NoStart) {
         }
     }
     if (-not $healthy) {
-        Write-Warning "Services were started but health checks did not pass within 10s. Check $ConfDir\bridge.log and $ConfDir\proxy.log."
+        Write-Warning "Services were started but health checks did not pass within 10s. Check $ConfDir\bridge.log, $ConfDir\proxy.log, and $ConfDir\admin.log."
     }
 }
 
 Write-Host "Installed Scheduled Tasks$(if (-not $NoStart) { ' and started' }):"
-Write-Host "  - DesktopCommanderBridge (127.0.0.1:8010)"
-Write-Host "  - McpAuthProxy (127.0.0.1:8020, MCP_PUBLIC_HOST=$PublicHost)"
+Write-Host "  - DesktopCommanderBridge (127.0.0.1:${EffBridgePort})"
+Write-Host "  - McpAuthProxy           (127.0.0.1:${EffProxyPort}, MCP_PUBLIC_HOST=$PublicHost)"
+Write-Host "  - McpAdminGui            (http://127.0.0.1:${EffAdminPort})"
 Write-Host "Launcher: $(if ($Pythonw) { $Pythonw } else { 'powershell.exe' })"
+Write-Host "Config & env: $EnvFile"
 Write-Host "Proxy log: $ConfDir\proxy.log"
