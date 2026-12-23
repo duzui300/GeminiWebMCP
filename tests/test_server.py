@@ -1696,6 +1696,477 @@ class ServerUnitTests(unittest.TestCase):
         )
         self.assertEqual(st, 200)
 
+    def _internal_headers(self, extra=None):
+        hdrs = {"X-Bridge-Token": self.bridge_token}
+        if extra:
+            hdrs.update(extra)
+        return hdrs
+
+    def test_concurrent_save_store_unique_tmp_and_no_corruption(self):
+        """Wave 3A-2: Concurrent _save_store uses unique temp files, locks safely, and never corrupts store.json."""
+        seen_tmps = []
+        seen_lock = threading.Lock()
+        orig_write_secret = self.server_mod._write_secret_file
+
+        def _spy_write_secret(path, text):
+            if path.endswith(".tmp"):
+                with seen_lock:
+                    seen_tmps.append(os.path.basename(path))
+            return orig_write_secret(path, text)
+
+        errors = []
+        barrier = threading.Barrier(6)
+
+        def _worker(idx):
+            try:
+                barrier.wait()
+                for j in range(5):
+                    payload = self.server_mod._empty_store()
+                    payload["clients"][f"cli_{idx}_{j}"] = {
+                        "secret": "",
+                        "auth_method": "none",
+                        "redirect_uris": ["https://gemini.google.com/cb"],
+                        "name": f"worker-{idx}-{j}",
+                        "created": int(time.time()),
+                    }
+                    self.server_mod._save_store(payload)
+            except Exception as exc:
+                errors.append(exc)
+
+        with mock.patch.object(self.server_mod, "_write_secret_file", side_effect=_spy_write_secret):
+            threads = [threading.Thread(target=_worker, args=(i,)) for i in range(6)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=15)
+
+        self.assertEqual(errors, [])
+        self.assertEqual(len(seen_tmps), 30)
+        self.assertEqual(len(set(seen_tmps)), 30)
+        for name in seen_tmps:
+            self.assertRegex(name, r"^store\.json\.\d+\.\d+\.[0-9a-f]+\.tmp$")
+
+        # No leftover .tmp files and store.json parses cleanly
+        leftover_tmps = [f for f in os.listdir(self.conf_dir) if f.endswith(".tmp")]
+        self.assertEqual(leftover_tmps, [])
+        with open(self.server_mod.STORE_FILE, "r", encoding="utf-8") as f:
+            parsed = json.load(f)
+        self.assertIsInstance(parsed, dict)
+        self.assertIn("clients", parsed)
+        self.assertIn("pending", parsed)
+
+        # store_file_lock is re-entrant within the same thread and compatible with external atomic writers
+        with self.server_mod.store_file_lock(self.conf_dir):
+            with self.server_mod.store_file_lock(self.conf_dir):
+                ext_data = self.server_mod._empty_store()
+                ext_data["clients"]["ext_cli"] = {
+                    "secret": "",
+                    "auth_method": "none",
+                    "redirect_uris": ["https://gemini.google.com/cb"],
+                    "name": "external-writer",
+                    "created": int(time.time()),
+                }
+                ext_tmp = os.path.join(self.conf_dir, "store.json.external.tmp")
+                with open(ext_tmp, "w", encoding="utf-8") as f:
+                    json.dump(ext_data, f)
+                os.replace(ext_tmp, self.server_mod.STORE_FILE)
+        reloaded = self.server_mod._load_store_readonly()
+        self.assertIn("ext_cli", reloaded["clients"])
+
+    def test_log_ring_buffer_redaction_and_internal_logs_cursor(self):
+        """Wave 3A-2: Log ring buffer redacts secrets, escapes control chars, caps length/count, and supports cursor polling."""
+        st0, _, body0 = self._req("GET", "/internal/logs?after=0&limit=500", headers=self._internal_headers())
+        self.assertEqual(st0, 200)
+        start_seq = json.loads(body0)["next_seq"]
+
+        self.server_mod._log("normal event alpha")
+        self.server_mod._log("Authorization: Bearer super_secret_token_123")
+        self.server_mod._log("raw token mcp_at_should_never_leak_999")
+        self.server_mod._log("ctrl\x00line\r\nbreak")
+        self.server_mod._log("A" * 3000)
+
+        st1, _, body1 = self._req(
+            "GET", f"/internal/logs?after={start_seq}&limit=2",
+            headers=self._internal_headers(),
+        )
+        self.assertEqual(st1, 200)
+        page1 = json.loads(body1)
+        self.assertEqual(len(page1["entries"]), 2)
+        self.assertEqual(page1["entries"][0]["service"], "proxy")
+        self.assertEqual(page1["entries"][0]["level"], "INFO")
+        self.assertTrue(page1["entries"][0]["ts"].endswith("Z"))
+        self.assertEqual(page1["entries"][0]["message"], "normal event alpha")
+        self.assertEqual(page1["entries"][1]["message"], "[redacted]")
+
+        st2, _, body2 = self._req(
+            "GET", f"/internal/logs?after={page1['next_seq']}&limit=10",
+            headers=self._internal_headers(),
+        )
+        self.assertEqual(st2, 200)
+        page2 = json.loads(body2)
+        self.assertEqual(len(page2["entries"]), 3)
+        self.assertEqual(page2["entries"][0]["message"], "[redacted]")
+        self.assertEqual(page2["entries"][1]["message"], "ctrl\\x00line\\x0d\\x0abreak")
+        self.assertEqual(len(page2["entries"][2]["message"]), self.server_mod.LOG_RING_MAX_LINE_LEN)
+
+        # Polling again with next_seq does not self-echo GET /internal/logs entries
+        st3, _, body3 = self._req(
+            "GET", f"/internal/logs?after={page2['next_seq']}&limit=10",
+            headers=self._internal_headers(),
+        )
+        self.assertEqual(st3, 200)
+        page3 = json.loads(body3)
+        self.assertEqual(page3["entries"], [])
+        self.assertEqual(page3["next_seq"], page2["next_seq"])
+
+        # Bounded to 500 entries
+        for i in range(520):
+            self.server_mod._append_log_ring(f"burst-{i}")
+        with self.server_mod._log_ring_lock:
+            self.assertEqual(len(self.server_mod._log_ring), 500)
+
+    def test_pending_oauth_status_approve_exchange_and_deny(self):
+        """Wave 3A-2: Pending OAuth creation, status polling, internal approve+exchange, and deny flows."""
+        cli = self._dcr(redirect_uri="https://gemini.google.com/cb")
+        verifier = "verifier_pending_approve_flow_0123456789"
+        chal = _s256(verifier)
+
+        qs = urllib.parse.urlencode({
+            "response_type": "code",
+            "client_id": cli["client_id"],
+            "redirect_uri": "https://gemini.google.com/cb",
+            "state": "st_pending_1",
+            "scope": "mcp:read mcp:write",
+            "code_challenge": chal,
+            "code_challenge_method": "S256",
+        })
+        st, _, page = self._req("GET", f"/oauth/authorize?{qs}")
+        self.assertEqual(st, 200)
+        m = self.server_mod.re.search(rb'name="request_id"\s+value="([^"]+)"', page)
+        self.assertIsNotNone(m)
+        req_id = m.group(1).decode("ascii")
+
+        # Status is pending and must not expose redirect_url yet
+        st, _, body = self._req("GET", f"/oauth/authorize/status?id={req_id}")
+        self.assertEqual(st, 200)
+        status_obj = json.loads(body)
+        self.assertEqual(status_obj, {"status": "pending"})
+
+        # Visible in /internal/oauth/state
+        st, _, body = self._req("GET", "/internal/oauth/state", headers=self._internal_headers())
+        self.assertEqual(st, 200)
+        state_obj = json.loads(body)
+        pending_ids = [p["request_id"] for p in state_obj["pending"]]
+        self.assertIn(req_id, pending_ids)
+        p_rec = next(p for p in state_obj["pending"] if p["request_id"] == req_id)
+        self.assertEqual(p_rec["client_id"], cli["client_id"])
+        self.assertTrue(p_rec["redirect_host_trusted"])
+        self.assertEqual(p_rec["status"], "pending")
+        self.assertNotIn("code_challenge", p_rec)
+
+        # Approve via internal endpoint
+        st, _, body = self._req(
+            "POST", f"/internal/oauth/pending/{req_id}/approve",
+            headers=self._internal_headers(),
+        )
+        self.assertEqual(st, 200, body)
+        appr = json.loads(body)
+        self.assertTrue(appr["ok"])
+        self.assertEqual(appr["status"], "approved")
+        redirect_url = appr["redirect_url"]
+        self.assertTrue(redirect_url.startswith("https://gemini.google.com/cb?"))
+
+        # Polling status now returns approved + redirect_url
+        st, _, body = self._req("GET", f"/oauth/authorize/status?id={req_id}")
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(body), {"status": "approved", "redirect_url": redirect_url})
+
+        # Re-approving returns 409
+        st, _, _ = self._req(
+            "POST", f"/internal/oauth/pending/{req_id}/approve",
+            headers=self._internal_headers(),
+        )
+        self.assertEqual(st, 409)
+
+        # Exchange the issued authorization code for a working token
+        rqs = urllib.parse.parse_qs(urllib.parse.urlsplit(redirect_url).query)
+        self.assertEqual(rqs["state"][0], "st_pending_1")
+        code = rqs["code"][0]
+        tok_form = urllib.parse.urlencode({
+            "grant_type": "authorization_code",
+            "code": code,
+            "redirect_uri": "https://gemini.google.com/cb",
+            "client_id": cli["client_id"],
+            "client_secret": cli["client_secret"],
+            "code_verifier": verifier,
+        }).encode("utf-8")
+        st, _, body = self._req(
+            "POST", "/oauth/token", body=tok_form,
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        self.assertEqual(st, 200, body)
+        at = json.loads(body)["access_token"]
+        st, _, _ = self._req("GET", "/mcp", headers={"Authorization": f"Bearer {at}"})
+        self.assertEqual(st, 200)
+
+        # Deny flow
+        st, _, page2 = self._req("GET", f"/oauth/authorize?{qs}")
+        self.assertEqual(st, 200)
+        m2 = self.server_mod.re.search(rb'name="request_id"\s+value="([^"]+)"', page2)
+        self.assertIsNotNone(m2)
+        req_id2 = m2.group(1).decode("ascii")
+
+        st, _, body = self._req(
+            "POST", f"/internal/oauth/pending/{req_id2}/deny",
+            headers=self._internal_headers(),
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(body), {"ok": True, "status": "denied"})
+
+        st, _, body = self._req("GET", f"/oauth/authorize/status?id={req_id2}")
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(body), {"status": "denied"})
+
+        # Unknown / expired id
+        st, _, body = self._req("GET", "/oauth/authorize/status?id=mcp_req_does_not_exist")
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(body), {"status": "expired"})
+
+    def test_internal_oauth_state_sanitization_and_revocations(self):
+        """Wave 3A-2: Sanitized OAuth state, single/all token revocation, and cascading client revocation."""
+        cli1 = self._dcr(redirect_uri="https://gemini.google.com/cb", auth_method="client_secret_post")
+        cli2 = self._dcr(redirect_uri="https://gemini.google.com/cb", auth_method="none")
+
+        v1 = "verifier_revoke_cli1_0123456789abcdef"
+        c1 = self._approve(cli1["client_id"], "https://gemini.google.com/cb", _s256(v1))
+        st, _, b1 = self._req(
+            "POST", "/oauth/token",
+            body=urllib.parse.urlencode({
+                "grant_type": "authorization_code",
+                "code": c1,
+                "redirect_uri": "https://gemini.google.com/cb",
+                "client_id": cli1["client_id"],
+                "client_secret": cli1["client_secret"],
+                "code_verifier": v1,
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        self.assertEqual(st, 200, b1)
+        t1 = json.loads(b1)
+
+        v2 = "verifier_revoke_cli2_0123456789abcdef"
+        c2 = self._approve(cli2["client_id"], "https://gemini.google.com/cb", _s256(v2))
+        st, _, b2 = self._req(
+            "POST", "/oauth/token",
+            body=urllib.parse.urlencode({
+                "grant_type": "authorization_code",
+                "code": c2,
+                "redirect_uri": "https://gemini.google.com/cb",
+                "client_id": cli2["client_id"],
+                "code_verifier": v2,
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        self.assertEqual(st, 200, b2)
+        t2 = json.loads(b2)
+
+        # Create a pending request for cli1 to verify cascading delete of pending requests
+        qs_p1 = urllib.parse.urlencode({
+            "response_type": "code",
+            "client_id": cli1["client_id"],
+            "redirect_uri": "https://gemini.google.com/cb",
+            "code_challenge": _s256(v1),
+            "code_challenge_method": "S256",
+        })
+        st, _, page_p1 = self._req("GET", f"/oauth/authorize?{qs_p1}")
+        self.assertEqual(st, 200)
+        req_p1 = self.server_mod.re.search(rb'name="request_id"\s+value="([^"]+)"', page_p1).group(1).decode("ascii")
+
+        # Inspect /internal/oauth/state and verify secrets/raw tokens are never leaked
+        st, _, raw_state = self._req("GET", "/internal/oauth/state", headers=self._internal_headers())
+        self.assertEqual(st, 200)
+        state_text = raw_state.decode("utf-8")
+        self.assertNotIn(cli1["client_secret"], state_text)
+        self.assertNotIn(t1["access_token"], state_text)
+        self.assertNotIn(t1["refresh_token"], state_text)
+        self.assertNotIn(t2["access_token"], state_text)
+        self.assertNotIn(t2["refresh_token"], state_text)
+
+        state = json.loads(state_text)
+        clients_by_id = {c["client_id"]: c for c in state["clients"]}
+        self.assertTrue(clients_by_id[cli1["client_id"]]["has_secret"])
+        self.assertFalse(clients_by_id[cli2["client_id"]]["has_secret"])
+        self.assertNotIn("secret", clients_by_id[cli1["client_id"]])
+
+        cli2_at = next(t for t in state["tokens"] if t["client_id"] == cli2["client_id"] and t["type"] == "access")
+        cli2_rt = next(t for t in state["tokens"] if t["client_id"] == cli2["client_id"] and t["type"] == "refresh")
+        self.assertFalse(cli2_at["non_expiring"])
+        self.assertTrue(cli2_rt["non_expiring"])
+        self.assertEqual(cli2_rt["expires_at"], 0)
+        self.assertIn("...", cli2_at["token_preview"])
+
+        # Single access token revocation immediately causes 401 on /mcp for cli2 only
+        st, _, _ = self._req(
+            "POST", "/internal/oauth/tokens/revoke",
+            body=json.dumps({"token_id": cli2_at["token_id"]}).encode("utf-8"),
+            headers=self._internal_headers({"Content-Type": "application/json"}),
+        )
+        self.assertEqual(st, 200)
+        st, _, _ = self._req("GET", "/mcp", headers={"Authorization": f"Bearer {t2['access_token']}"})
+        self.assertEqual(st, 401)
+        st, _, _ = self._req("GET", "/mcp", headers={"Authorization": f"Bearer {t1['access_token']}"})
+        self.assertEqual(st, 200)
+
+        # Single refresh token revocation immediately causes 400 on /oauth/token
+        st, _, _ = self._req(
+            "POST", "/internal/oauth/tokens/revoke",
+            body=json.dumps({"token_id": cli2_rt["token_id"]}).encode("utf-8"),
+            headers=self._internal_headers({"Content-Type": "application/json"}),
+        )
+        self.assertEqual(st, 200)
+        st, _, _ = self._req(
+            "POST", "/oauth/token",
+            body=urllib.parse.urlencode({
+                "grant_type": "refresh_token",
+                "refresh_token": t2["refresh_token"],
+                "client_id": cli2["client_id"],
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        self.assertEqual(st, 400)
+
+        # Client cascading revocation removes cli1, its access/refresh tokens, and its pending request
+        st, _, body = self._req(
+            "POST", f"/internal/oauth/clients/{cli1['client_id']}/revoke",
+            headers=self._internal_headers(),
+        )
+        self.assertEqual(st, 200, body)
+        st, _, _ = self._req("GET", "/mcp", headers={"Authorization": f"Bearer {t1['access_token']}"})
+        self.assertEqual(st, 401)
+        st, _, _ = self._req(
+            "POST", "/oauth/token",
+            body=urllib.parse.urlencode({
+                "grant_type": "refresh_token",
+                "refresh_token": t1["refresh_token"],
+                "client_id": cli1["client_id"],
+                "client_secret": cli1["client_secret"],
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        self.assertEqual(st, 400)
+        st, _, body = self._req("GET", f"/oauth/authorize/status?id={req_p1}")
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(body), {"status": "expired"})
+
+        # Revoke ALL tokens immediately invalidates access, refresh, and pending auth codes
+        v3 = "verifier_revoke_all_0123456789abcdef"
+        c3 = self._approve(cli2["client_id"], "https://gemini.google.com/cb", _s256(v3))
+        st, _, b3 = self._req(
+            "POST", "/oauth/token",
+            body=urllib.parse.urlencode({
+                "grant_type": "authorization_code",
+                "code": c3,
+                "redirect_uri": "https://gemini.google.com/cb",
+                "client_id": cli2["client_id"],
+                "code_verifier": v3,
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        self.assertEqual(st, 200)
+        t3 = json.loads(b3)
+        c3_unused = self._approve(cli2["client_id"], "https://gemini.google.com/cb", _s256(v3))
+
+        st, _, body = self._req(
+            "POST", "/internal/oauth/tokens/revoke",
+            body=json.dumps({"all": True}).encode("utf-8"),
+            headers=self._internal_headers({"Content-Type": "application/json"}),
+        )
+        self.assertEqual(st, 200, body)
+        self.assertTrue(json.loads(body)["revoked_all"])
+
+        st, _, _ = self._req("GET", "/mcp", headers={"Authorization": f"Bearer {t3['access_token']}"})
+        self.assertEqual(st, 401)
+        st, _, _ = self._req(
+            "POST", "/oauth/token",
+            body=urllib.parse.urlencode({
+                "grant_type": "refresh_token",
+                "refresh_token": t3["refresh_token"],
+                "client_id": cli2["client_id"],
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        self.assertEqual(st, 400)
+        st, _, _ = self._req(
+            "POST", "/oauth/token",
+            body=urllib.parse.urlencode({
+                "grant_type": "authorization_code",
+                "code": c3_unused,
+                "redirect_uri": "https://gemini.google.com/cb",
+                "client_id": cli2["client_id"],
+                "code_verifier": v3,
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        self.assertEqual(st, 400)
+
+    def test_internal_endpoints_strict_tunnel_and_auth_isolation(self):
+        """Wave 3A-2: /internal/* rejects public/tunnel hosts (404), browser Origins (403), and bad/missing token (401)."""
+        for method, path in (
+            ("GET", "/internal/logs"),
+            ("GET", "/internal/oauth/state"),
+            ("POST", "/internal/oauth/tokens/revoke"),
+        ):
+            # Public tunnel Host -> 404 even with valid X-Bridge-Token
+            st, _, _ = self._req(
+                method, path,
+                headers=self._internal_headers({"Host": "test.example.ts.net"}),
+            )
+            self.assertEqual(st, 404, f"{method} {path} should return 404 for public Host")
+
+            # Tunnel forwarding headers -> 404 even with loopback Host and valid X-Bridge-Token
+            for hdr, val in (
+                ("X-Forwarded-For", "203.0.113.5"),
+                ("X-Forwarded-Host", "test.example.ts.net"),
+                ("CF-Connecting-IP", "203.0.113.5"),
+                ("Forwarded", "for=203.0.113.5;proto=https"),
+            ):
+                st, _, _ = self._req(
+                    method, path,
+                    headers=self._internal_headers({hdr: val}),
+                )
+                self.assertEqual(st, 404, f"{method} {path} should return 404 with {hdr}")
+
+            # Browser Origin on loopback -> 403
+            for origin in ("http://127.0.0.1:8030", "https://evil.example", "null"):
+                st, _, _ = self._req(
+                    method, path,
+                    headers=self._internal_headers({"Origin": origin}),
+                )
+                self.assertEqual(st, 403, f"{method} {path} should return 403 for Origin {origin}")
+
+            # Missing or invalid X-Bridge-Token -> 401
+            st, _, _ = self._req(method, path)
+            self.assertEqual(st, 401, f"{method} {path} should return 401 without X-Bridge-Token")
+            st, _, _ = self._req(method, path, headers={"X-Bridge-Token": "wrong_token"})
+            self.assertEqual(st, 401, f"{method} {path} should return 401 with bad X-Bridge-Token")
+
+        # OPTIONS on /internal/* enforces the same guard and emits no CORS
+        st, _, _ = self._req(
+            "OPTIONS", "/internal/oauth/state",
+            headers=self._internal_headers({"Host": "test.example.ts.net"}),
+        )
+        self.assertEqual(st, 404)
+        st, _, _ = self._req(
+            "OPTIONS", "/internal/oauth/state",
+            headers=self._internal_headers({"Origin": "http://127.0.0.1:8030"}),
+        )
+        self.assertEqual(st, 403)
+        st, _, _ = self._req("OPTIONS", "/internal/oauth/state")
+        self.assertEqual(st, 401)
+        st, hdrs, _ = self._req("OPTIONS", "/internal/oauth/state", headers=self._internal_headers())
+        self.assertEqual(st, 204)
+        self.assertNotIn("access-control-allow-origin", hdrs)
+
 
 if __name__ == "__main__":
     unittest.main()
