@@ -536,15 +536,21 @@ class ServerUnitTests(unittest.TestCase):
             rot.close()
         self.assertTrue(os.path.isfile(log_path + ".1"))
 
-        # L10: per-client refresh token cap evicts oldest
+        # L10: per-client refresh token cap evicts oldest (even with identical timestamps, e.g. Windows)
         cli = self._dcr()
         data = self.server_mod._empty_store()
         handler = object.__new__(self.server_mod.Handler)
         issued = []
-        for _ in range(self.server_mod.MAX_REFRESH_PER_CLIENT + 2):
-            issued.append(handler._issue_refresh(data, cli["client_id"], "mcp:read mcp:write"))
+        old_time = self.server_mod.time.time
+        self.server_mod.time.time = lambda: 1700000000.0
+        try:
+            for _ in range(self.server_mod.MAX_REFRESH_PER_CLIENT + 2):
+                issued.append(handler._issue_refresh(data, cli["client_id"], "mcp:read mcp:write"))
+        finally:
+            self.server_mod.time.time = old_time
         self.assertEqual(len(data["refresh"]), self.server_mod.MAX_REFRESH_PER_CLIENT)
         self.assertNotIn(issued[0], data["refresh"])
+        self.assertNotIn(issued[1], data["refresh"])
         self.assertIn(issued[-1], data["refresh"])
 
     def test_m6_l7_docs_constants_match_code(self):

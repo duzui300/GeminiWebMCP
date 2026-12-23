@@ -8,8 +8,8 @@ on:
 
 jobs:
   unit-py39:
-    name: ubuntu-latest (Python 3.9)
-    runs-on: ubuntu-latest
+    name: ubuntu-24.04 (Python 3.9)
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
@@ -18,7 +18,7 @@ jobs:
           python-version: "3.9"
       - name: Python 3.9 syntax & unit tests
         run: |
-          python -m py_compile src/bridge.py src/server.py src/approve_latest.py src/approve_redirect.py deploy/windows/run-service.pyw tests/flow_test.py tests/test_bridge.py tests/test_server.py tests/test_helpers.py tests/test_windows_launcher.py
+          python -m py_compile src/bridge.py src/server.py src/registry.py src/approve_latest.py src/approve_redirect.py deploy/windows/run-service.pyw tests/flow_test.py tests/test_bridge.py tests/test_server.py tests/test_registry.py tests/test_helpers.py tests/test_windows_launcher.py
           python -m unittest discover -s tests -p "test_*.py" -v
 
   e2e:
@@ -44,9 +44,9 @@ jobs:
       - name: Python syntax check
         run: >
           python -m py_compile
-          src/bridge.py src/server.py src/approve_latest.py src/approve_redirect.py
+          src/bridge.py src/server.py src/registry.py src/approve_latest.py src/approve_redirect.py
           deploy/windows/run-service.pyw
-          tests/flow_test.py tests/test_bridge.py tests/test_server.py
+          tests/flow_test.py tests/test_bridge.py tests/test_server.py tests/test_registry.py
           tests/test_helpers.py tests/test_windows_launcher.py
 
       - name: Unit and regression tests
