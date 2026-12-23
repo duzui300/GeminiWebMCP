@@ -2,6 +2,8 @@
 """Unit and security tests for src/server.py."""
 
 import base64
+import email.message
+import gzip
 import hashlib
 import http.client
 import importlib
@@ -754,6 +756,270 @@ class ServerUnitTests(unittest.TestCase):
         import bridge as bridge_mod
         self.assertEqual(self.server_mod.UPSTREAM_TIMEOUT, 135.0)
         self.assertGreater(self.server_mod.UPSTREAM_TIMEOUT, bridge_mod.RPC_TIMEOUT)
+
+    def test_multi_header_xff_extraction_and_rate_limiting(self):
+        """Multi-header X-Forwarded-For combines all headers and uses the proxy-appended tail IP."""
+        headers = email.message.Message()
+        headers.add_header("X-Forwarded-For", "198.51.100.1, 198.51.100.2")
+        headers.add_header("X-Forwarded-For", "203.0.113.55")
+        dummy = object.__new__(self.server_mod.Handler)
+        dummy.client_address = ("127.0.0.1", 54321)
+        dummy.headers = headers
+        self.assertEqual(self.server_mod._client_ip(dummy), "203.0.113.55")
+
+        # Attacker rotating a spoofed first X-Forwarded-For header cannot bypass /oauth/authorize rate limit.
+        cli = self._dcr()
+        host = f"127.0.0.1:{self.port}"
+        bad_form = urllib.parse.urlencode({
+            "client_id": cli["client_id"],
+            "redirect_uri": "https://gemini.google.com/cb",
+            "state": "s1",
+            "scope": "mcp:read",
+            "code_challenge": _s256("verifier_xff_rl_test_0123456789abc"),
+            "code_challenge_method": "S256",
+            "owner_code": "wrong_code",
+        }).encode("utf-8")
+        for i in range(self.server_mod.AUTH_FAIL_MAX):
+            raw_req = (
+                f"POST /oauth/authorize HTTP/1.1\r\nHost: {host}\r\n"
+                "Content-Type: application/x-www-form-urlencoded\r\n"
+                f"X-Forwarded-For: 198.51.100.{i + 1}\r\n"
+                "X-Forwarded-For: 203.0.113.77\r\n"
+                f"Content-Length: {len(bad_form)}\r\nConnection: close\r\n\r\n"
+            ).encode("ascii") + bad_form
+            resp = self._raw_http(raw_req)
+            self.assertIn(b" 403", self._status_line(resp))
+
+        raw_req_limited = (
+            f"POST /oauth/authorize HTTP/1.1\r\nHost: {host}\r\n"
+            "Content-Type: application/x-www-form-urlencoded\r\n"
+            "X-Forwarded-For: 198.51.100.200\r\n"
+            "X-Forwarded-For: 203.0.113.77\r\n"
+            f"Content-Length: {len(bad_form)}\r\nConnection: close\r\n\r\n"
+        ).encode("ascii") + bad_form
+        resp_limited = self._raw_http(raw_req_limited)
+        self.assertIn(b" 429", self._status_line(resp_limited))
+
+        # Attacker rotating a spoofed first X-Forwarded-For header cannot bypass /oauth/register per-IP rate limit.
+        old_per = self.server_mod.DCR_MAX_PER_WINDOW
+        try:
+            self.server_mod.DCR_MAX_PER_WINDOW = 2
+            with self.server_mod._rate_lock:
+                self.server_mod._dcr_times_by_ip.clear()
+                self.server_mod._dcr_times_global.clear()
+            dcr_body = json.dumps({
+                "client_name": "xff-dcr",
+                "redirect_uris": ["https://gemini.google.com/cb"],
+                "token_endpoint_auth_method": "none",
+            }).encode("utf-8")
+            for i in range(2):
+                raw_dcr = (
+                    f"POST /oauth/register HTTP/1.1\r\nHost: {host}\r\n"
+                    "Content-Type: application/json\r\n"
+                    f"X-Forwarded-For: 192.0.2.{i + 10}\r\n"
+                    "X-Forwarded-For: 203.0.113.88\r\n"
+                    f"Content-Length: {len(dcr_body)}\r\nConnection: close\r\n\r\n"
+                ).encode("ascii") + dcr_body
+                resp = self._raw_http(raw_dcr)
+                self.assertIn(b" 201", self._status_line(resp))
+
+            raw_dcr_limited = (
+                f"POST /oauth/register HTTP/1.1\r\nHost: {host}\r\n"
+                "Content-Type: application/json\r\n"
+                "X-Forwarded-For: 192.0.2.99\r\n"
+                "X-Forwarded-For: 203.0.113.88\r\n"
+                f"Content-Length: {len(dcr_body)}\r\nConnection: close\r\n\r\n"
+            ).encode("ascii") + dcr_body
+            resp_dcr_limited = self._raw_http(raw_dcr_limited)
+            self.assertIn(b" 429", self._status_line(resp_dcr_limited))
+        finally:
+            self.server_mod.DCR_MAX_PER_WINDOW = old_per
+
+    def test_mcp_scope_error_bom_content_encoding_and_malformed_json(self):
+        """Restricted mcp:read tokens fail closed on Content-Encoding, UTF-8 BOM write calls, and malformed JSON."""
+        read_tok = "mcp_at_read_only_hardening"
+        with self.server_mod._lock:
+            data = self.server_mod._load_store()
+            data["access"][read_tok] = {
+                "client_id": "cli_ro_hardening",
+                "scope": "mcp:read",
+                "exp": time.time() + 3600,
+            }
+            self.server_mod._save_store(data)
+        read_hdrs = {
+            "Authorization": f"Bearer {read_tok}",
+            "Content-Type": "application/json",
+        }
+
+        # UTF-8 BOM + tools/call must be rejected (not fail open on JSONDecodeError).
+        bom_write = b"\xef\xbb\xbf" + json.dumps({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "x"},
+        }).encode("utf-8")
+        st, _, body = self._req("POST", "/mcp", body=bom_write, headers=read_hdrs)
+        self.assertEqual(st, 403)
+        self.assertEqual(json.loads(body)["error"], "insufficient_scope")
+
+        # UTF-8 BOM + read-only ping is parsed cleanly and allowed.
+        bom_ping = b"\xef\xbb\xbf" + json.dumps({
+            "jsonrpc": "2.0", "id": 2, "method": "ping",
+        }).encode("utf-8")
+        st, _, _ = self._req("POST", "/mcp", body=bom_ping, headers=read_hdrs)
+        self.assertEqual(st, 200)
+
+        # Content-Encoding: gzip must fail closed for mcp:read tokens (both write and read payloads).
+        gz_write = gzip.compress(json.dumps({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "x"},
+        }).encode("utf-8"))
+        gz_hdrs = dict(read_hdrs, **{"Content-Encoding": "gzip"})
+        st, _, body = self._req("POST", "/mcp", body=gz_write, headers=gz_hdrs)
+        self.assertEqual(st, 403)
+        self.assertEqual(json.loads(body)["error"], "insufficient_scope")
+
+        gz_ping = gzip.compress(json.dumps({
+            "jsonrpc": "2.0", "id": 4, "method": "ping",
+        }).encode("utf-8"))
+        st, _, body = self._req("POST", "/mcp", body=gz_ping, headers=gz_hdrs)
+        self.assertEqual(st, 403)
+        self.assertEqual(json.loads(body)["error"], "insufficient_scope")
+
+        # Tokens with mcp:write still succeed with Content-Encoding: gzip.
+        write_gz_hdrs = {
+            "Authorization": f"Bearer {self.master_bearer}",
+            "Content-Type": "application/json",
+            "Content-Encoding": "gzip",
+        }
+        st, _, _ = self._req("POST", "/mcp", body=gz_write, headers=write_gz_hdrs)
+        self.assertEqual(st, 200)
+
+        # Malformed JSON, invalid UTF-8, and non-object JSON fail closed for mcp:read tokens.
+        for bad_payload in (b"{not-valid-json", b"\xff\xfe\x00", b"123", b'["ping"]'):
+            st, _, body = self._req("POST", "/mcp", body=bad_payload, headers=read_hdrs)
+            self.assertEqual(st, 403, f"expected 403 for payload {bad_payload!r}")
+            self.assertEqual(json.loads(body)["error"], "insufficient_scope")
+
+    def test_grant_refresh_scope_narrowing_and_widening_rejection(self):
+        """RFC 6749 §6: refresh_token allows narrowing, preserves omitted scope, rejects widening/unknown."""
+        cli = self._dcr()
+
+        # 1. Obtain a refresh token with both mcp:read and mcp:write.
+        verifier_rw = "verifier_refresh_scope_rw_0123456789abcdef"
+        code_rw = self._approve(
+            cli["client_id"], "https://gemini.google.com/cb",
+            _s256(verifier_rw), scope="mcp:read mcp:write",
+        )
+        tok_form = urllib.parse.urlencode({
+            "grant_type": "authorization_code",
+            "code": code_rw,
+            "redirect_uri": "https://gemini.google.com/cb",
+            "client_id": cli["client_id"],
+            "client_secret": cli["client_secret"],
+            "code_verifier": verifier_rw,
+        }).encode("utf-8")
+        st, _, data = self._req("POST", "/oauth/token", body=tok_form,
+                                headers={"Content-Type": "application/x-www-form-urlencoded"})
+        self.assertEqual(st, 200)
+        rt_rw = json.loads(data)["refresh_token"]
+
+        # Omitted scope preserves original scopes.
+        ref_omit = urllib.parse.urlencode({
+            "grant_type": "refresh_token",
+            "refresh_token": rt_rw,
+            "client_id": cli["client_id"],
+            "client_secret": cli["client_secret"],
+        }).encode("utf-8")
+        st, _, data = self._req("POST", "/oauth/token", body=ref_omit,
+                                headers={"Content-Type": "application/x-www-form-urlencoded"})
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(data)["scope"], "mcp:read mcp:write")
+
+        # Narrowing to mcp:read succeeds and issues a read-only access token.
+        ref_narrow = urllib.parse.urlencode({
+            "grant_type": "refresh_token",
+            "refresh_token": rt_rw,
+            "client_id": cli["client_id"],
+            "client_secret": cli["client_secret"],
+            "scope": "mcp:read",
+        }).encode("utf-8")
+        st, _, data = self._req("POST", "/oauth/token", body=ref_narrow,
+                                headers={"Content-Type": "application/x-www-form-urlencoded"})
+        self.assertEqual(st, 200)
+        narrowed = json.loads(data)
+        self.assertEqual(narrowed["scope"], "mcp:read")
+        narrow_hdrs = {
+            "Authorization": f"Bearer {narrowed['access_token']}",
+            "Content-Type": "application/json",
+        }
+        st_ping, _, _ = self._req(
+            "POST", "/mcp",
+            body=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}).encode("utf-8"),
+            headers=narrow_hdrs,
+        )
+        self.assertEqual(st_ping, 200)
+        st_call, _, call_body = self._req(
+            "POST", "/mcp",
+            body=json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "x"}}).encode("utf-8"),
+            headers=narrow_hdrs,
+        )
+        self.assertEqual(st_call, 403)
+        self.assertEqual(json.loads(call_body)["error"], "insufficient_scope")
+
+        # Unknown or whitespace-only scope is rejected with invalid_scope.
+        for bad_scope in ("mcp:read admin:all", "   "):
+            ref_bad = urllib.parse.urlencode({
+                "grant_type": "refresh_token",
+                "refresh_token": rt_rw,
+                "client_id": cli["client_id"],
+                "client_secret": cli["client_secret"],
+                "scope": bad_scope,
+            }).encode("utf-8")
+            st, _, data = self._req("POST", "/oauth/token", body=ref_bad,
+                                    headers={"Content-Type": "application/x-www-form-urlencoded"})
+            self.assertEqual(st, 400)
+            self.assertEqual(json.loads(data)["error"], "invalid_scope")
+
+        # 2. Obtain a refresh token with only mcp:read and verify widening is rejected.
+        verifier_ro = "verifier_refresh_scope_ro_0123456789abcdef"
+        code_ro = self._approve(
+            cli["client_id"], "https://gemini.google.com/cb",
+            _s256(verifier_ro), scope="mcp:read",
+        )
+        tok_form_ro = urllib.parse.urlencode({
+            "grant_type": "authorization_code",
+            "code": code_ro,
+            "redirect_uri": "https://gemini.google.com/cb",
+            "client_id": cli["client_id"],
+            "client_secret": cli["client_secret"],
+            "code_verifier": verifier_ro,
+        }).encode("utf-8")
+        st, _, data = self._req("POST", "/oauth/token", body=tok_form_ro,
+                                headers={"Content-Type": "application/x-www-form-urlencoded"})
+        self.assertEqual(st, 200)
+        rt_ro = json.loads(data)["refresh_token"]
+
+        for widened in ("mcp:read mcp:write", "mcp:write"):
+            ref_widen = urllib.parse.urlencode({
+                "grant_type": "refresh_token",
+                "refresh_token": rt_ro,
+                "client_id": cli["client_id"],
+                "client_secret": cli["client_secret"],
+                "scope": widened,
+            }).encode("utf-8")
+            st, _, data = self._req("POST", "/oauth/token", body=ref_widen,
+                                    headers={"Content-Type": "application/x-www-form-urlencoded"})
+            self.assertEqual(st, 400, f"widening to {widened!r} should fail")
+            self.assertEqual(json.loads(data)["error"], "invalid_scope")
+
+        # Omitting scope on the mcp:read refresh token still preserves mcp:read.
+        ref_ro_omit = urllib.parse.urlencode({
+            "grant_type": "refresh_token",
+            "refresh_token": rt_ro,
+            "client_id": cli["client_id"],
+            "client_secret": cli["client_secret"],
+        }).encode("utf-8")
+        st, _, data = self._req("POST", "/oauth/token", body=ref_ro_omit,
+                                headers={"Content-Type": "application/x-www-form-urlencoded"})
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(data)["scope"], "mcp:read")
 
 
 if __name__ == "__main__":

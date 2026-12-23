@@ -280,11 +280,15 @@ def _client_ip(handler):
             hdr_val = (handler.headers.get(CLIENT_IP_HEADER) or "").strip()
             if hdr_val:
                 return hdr_val.split(",")[0].strip()[:64]
-        xff = (handler.headers.get("X-Forwarded-For") or "").strip()
-        if xff:
-            parts = [p.strip() for p in xff.split(",") if p.strip()]
-            if parts:
-                return parts[-1][:64]
+        xff_headers = handler.headers.get_all("X-Forwarded-For") or []
+        parts = [
+            p.strip()
+            for hdr in xff_headers
+            for p in hdr.split(",")
+            if p.strip()
+        ]
+        if parts:
+            return parts[-1][:64]
     return peer or "unknown"
 
 
@@ -780,7 +784,7 @@ def _check_mcp_auth(handler):
     return False, None, set()
 
 
-def _mcp_scope_error(method, body_bytes, scopes):
+def _mcp_scope_error(method, body_bytes, scopes, headers=None):
     """Return required scope string if scopes are insufficient, else None."""
     if not scopes or not (scopes & {"mcp:read", "mcp:write"}):
         return "mcp:read"
@@ -790,19 +794,40 @@ def _mcp_scope_error(method, body_bytes, scopes):
         return None if "mcp:write" in scopes else "mcp:write"
     if "mcp:write" in scopes:
         return None
+    if headers is not None:
+        if hasattr(headers, "get_all"):
+            ce_vals = headers.get_all("Content-Encoding") or []
+        else:
+            ce_vals = [
+                v for k, v in headers.items()
+                if isinstance(k, str) and k.lower() == "content-encoding"
+            ]
+        encodings = [
+            tok.strip().lower()
+            for hdr in ce_vals
+            for tok in str(hdr).split(",")
+            if tok.strip()
+        ]
+        if any(enc != "identity" for enc in encodings):
+            return "mcp:write"
     if not body_bytes:
         return None
     try:
-        payload = json.loads(body_bytes.decode("utf-8"))
+        payload = json.loads(body_bytes.decode("utf-8-sig"))
     except (ValueError, UnicodeDecodeError, RecursionError):
-        return None
-    messages = payload if isinstance(payload, list) else ([payload] if isinstance(payload, dict) else [])
+        return "mcp:write"
+    if isinstance(payload, dict):
+        messages = [payload]
+    elif isinstance(payload, list):
+        messages = payload
+    else:
+        return "mcp:write"
     for msg in messages:
         if not isinstance(msg, dict):
+            return "mcp:write"
+        if "method" not in msg:
             continue
-        rpc_method = msg.get("method")
-        if rpc_method is None:
-            continue
+        rpc_method = msg["method"]
         if not isinstance(rpc_method, str) or rpc_method not in MCP_READ_ONLY_METHODS:
             return "mcp:write"
     return None
@@ -1506,7 +1531,21 @@ class Handler(BaseHTTPRequestHandler):
             rec = data["refresh"].get(rt)
             if rec is None or rec["client_id"] != cid or not authed:
                 return _send_json(self, 400, {"error": "invalid_grant"})
-            scope = rec.get("scope", "")
+            granted_scope = rec.get("scope", "")
+            granted_set = _parse_scopes(granted_scope)
+            if "scope" in form:
+                req_scope = g("scope")
+                if not _valid_scope(req_scope):
+                    return _send_json(self, 400, {"error": "invalid_scope"})
+                req_tokens = []
+                for tok in req_scope.split(" "):
+                    if tok and tok not in req_tokens:
+                        req_tokens.append(tok)
+                if not set(req_tokens).issubset(granted_set):
+                    return _send_json(self, 400, {"error": "invalid_scope"})
+                scope = " ".join(req_tokens)
+            else:
+                scope = granted_scope
             at = self._issue_access(data, cid, scope)
             if REFRESH_ROTATE:
                 del data["refresh"][rt]
@@ -1537,7 +1576,7 @@ class Handler(BaseHTTPRequestHandler):
         body, err = self._body()
         if body is None:
             return _send_json(self, err, {"error": "too_large" if err == 413 else "invalid_request"})
-        missing_scope = _mcp_scope_error(self.command, body, scopes)
+        missing_scope = _mcp_scope_error(self.command, body, scopes, headers=self.headers)
         if missing_scope:
             return _send_json(self, 403, {
                 "error": "insufficient_scope",
