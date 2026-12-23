@@ -2107,7 +2107,7 @@ class PoolRegistryMultiServerTests(unittest.TestCase):
     def test_multi_mcp_lazy_reaping_and_pool_registry_edge_cases(self):
         """Cover lazy extra-worker reaping across isolated pools and PoolRegistry reload/lookup edge cases."""
         configs = {
-            "alpha": {"command": _mock_cmd(), "pool_size": 2, "idle_ttl": 0.15},
+            "alpha": {"command": _mock_cmd(), "pool_size": 2, "idle_ttl": 60.0, "prewarm": True},
             "beta": {"command": _mock_cmd(), "pool_size": 1, "idle_ttl": 60.0},
         }
         pool_reg = bridge.PoolRegistry(configs=configs, default_server="alpha")
@@ -2128,8 +2128,8 @@ class PoolRegistryMultiServerTests(unittest.TestCase):
         self.assertEqual(pool_b.stats()["alive_workers"], 1)
 
         # Trigger lazy reap on alpha's extra slot (slot 1); slot 0 stays warm and beta stays alive
-        pool_a.worker(1)._last_rpc_at = time.monotonic() - 10.0
-        self.assertTrue(pool_a.worker(1).reap_if_idle(idle_ttl=0.15))
+        pool_a.worker(1)._last_rpc_at = time.monotonic() - 120.0
+        self.assertTrue(pool_a.worker(1).reap_if_idle(idle_ttl=60.0))
         self.assertEqual(pool_a.stats()["alive_workers"], 1)
         self.assertTrue(pool_a.worker(0).is_alive())
         self.assertTrue(pool_b.worker(0).is_alive())
