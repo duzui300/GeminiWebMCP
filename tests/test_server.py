@@ -1058,6 +1058,644 @@ class ServerUnitTests(unittest.TestCase):
         finally:
             self.server_mod.MAX_ACCESS_PER_CLIENT = old_max_access
 
+    def _write_registry(self, servers, default_server="alpha"):
+        payload = {
+            "version": 1,
+            "default_server": default_server,
+            "servers": servers,
+        }
+        reg_path = self.server_mod.REGISTRY_FILE
+        with open(reg_path, "w", encoding="utf-8") as f:
+            json.dump(payload, f)
+        if self.server_mod._registry_mod is not None:
+            self.server_mod._registry_mod.clear_cache()
+
+    def _approve_with_resource(
+        self,
+        client_id,
+        redirect_uri,
+        challenge,
+        scope="mcp:read mcp:write",
+        resource=None,
+    ):
+        fields = {
+            "client_id": client_id,
+            "redirect_uri": redirect_uri,
+            "state": "s1",
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+            "owner_code": self.owner_code,
+        }
+        if scope is not None:
+            fields["scope"] = scope
+        if resource is not None:
+            fields["resource"] = resource
+        form = urllib.parse.urlencode(fields).encode("utf-8")
+        st, hdrs, data = self._req(
+            "POST", "/oauth/authorize", body=form,
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        self.assertEqual(st, 302, data)
+        qs = urllib.parse.parse_qs(urllib.parse.urlsplit(hdrs["location"]).query)
+        return qs["code"][0], hdrs.get("set-cookie", "")
+
+    def _exchange_code(self, cli, code, verifier, redirect_uri="https://gemini.google.com/cb", resource=None):
+        fields = {
+            "grant_type": "authorization_code",
+            "code": code,
+            "redirect_uri": redirect_uri,
+            "client_id": cli["client_id"],
+            "client_secret": cli["client_secret"],
+            "code_verifier": verifier,
+        }
+        if resource is not None:
+            fields["resource"] = resource
+        form = urllib.parse.urlencode(fields).encode("utf-8")
+        return self._req(
+            "POST", "/oauth/token", body=form,
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+
+    def test_multi_mcp_routing_and_404_validation(self):
+        """Registry-backed /mcp/<id> routing forwards GET/POST/DELETE and fails fast with 404 on invalid IDs."""
+        self._write_registry(
+            {
+                "alpha": {"command": "node", "args": ["alpha.js"], "enabled": True},
+                "beta": {"command": "node", "args": ["beta.js"], "enabled": True},
+                "disabled-srv": {"command": "node", "args": ["off.js"], "enabled": False},
+            },
+            default_server="alpha",
+        )
+        auth = {
+            "Authorization": f"Bearer {self.master_bearer}",
+            "Origin": "https://gemini.google.com",
+            "X-Bridge-Token": "spoofed",
+            "Connection": "keep-alive",
+        }
+
+        # GET, POST, DELETE on /mcp/beta?foo=bar forward to upstream /mcp/beta?foo=bar
+        self.upstream_seen.clear()
+        st, _, _ = self._req("GET", "/mcp/beta?foo=bar", headers=auth)
+        self.assertEqual(st, 200)
+        st, _, data = self._req(
+            "POST", "/mcp/beta?foo=bar",
+            body=b'{"jsonrpc":"2.0","id":1,"method":"ping"}',
+            headers=dict(auth, **{"Content-Type": "application/json"}),
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(data)["path"], "/mcp/beta?foo=bar")
+        st, _, _ = self._req("DELETE", "/mcp/beta?session=1", headers=auth)
+        self.assertEqual(st, 200)
+        self.assertEqual(
+            [(r["method"], r["path"]) for r in self.upstream_seen],
+            [
+                ("GET", "/mcp/beta?foo=bar"),
+                ("POST", "/mcp/beta?foo=bar"),
+                ("DELETE", "/mcp/beta?session=1"),
+            ],
+        )
+        for rec in self.upstream_seen:
+            self.assertEqual(rec["bridge_token"], self.bridge_token)
+            self.assertIsNone(rec["origin"])
+
+        # Default /mcp forwards to /mcp/<default_server> when explicit registry exists
+        self.upstream_seen.clear()
+        st, _, _ = self._req("GET", "/mcp?q=1", headers=auth)
+        self.assertEqual(st, 200)
+        self.assertEqual(self.upstream_seen[0]["path"], "/mcp/alpha?q=1")
+
+        # Unknown, disabled, reserved, and malformed paths return 404 BEFORE auth and without upstream call
+        self.upstream_seen.clear()
+        bad_paths = [
+            "/mcp/unknown",
+            "/mcp/disabled-srv",
+            "/mcp/healthz",
+            "/mcp/../secret",
+            "/mcp/a/b",
+            "/mcp/BAD%2FID",
+            "/mcp/Alpha",
+            "/mcp/alpha/",
+            "/mcp/",
+        ]
+        for bad_path in bad_paths:
+            for method in ("GET", "POST", "DELETE", "HEAD"):
+                st, hdrs, _ = self._req(method, bad_path)
+                self.assertEqual(st, 404, f"{method} {bad_path} expected 404, got {st}")
+                self.assertNotIn("www-authenticate", hdrs, f"{method} {bad_path} must not challenge")
+        self.assertEqual(self.upstream_seen, [])
+
+    def test_rfc9728_per_server_discovery_head_options_and_health(self):
+        """Per-server RFC 9728 discovery, endpoint-specific WWW-Authenticate, HEAD/OPTIONS, /health, live reload."""
+        self._write_registry(
+            {
+                "alpha": {
+                    "command": "node",
+                    "args": ["alpha.js"],
+                    "env": {"TOP_SECRET_API_KEY": "super_secret_do_not_leak"},
+                    "enabled": True,
+                },
+                "notes": {
+                    "command": "node",
+                    "args": ["notes.js"],
+                    "enabled": True,
+                    "auth": {"scopes": ["mcp:read"]},
+                },
+                "disabled-srv": {
+                    "command": "node",
+                    "args": ["off.js"],
+                    "enabled": False,
+                },
+            },
+            default_server="alpha",
+        )
+        base = self.server_mod.PUBLIC_BASE
+
+        # Per-server RFC 9728 discovery
+        st, hdrs, data = self._req("GET", "/.well-known/oauth-protected-resource/mcp/alpha")
+        self.assertEqual(st, 200)
+        self.assertEqual(hdrs.get("access-control-allow-origin"), "*")
+        meta_alpha = json.loads(data)
+        self.assertEqual(meta_alpha["resource"], f"{base}/mcp/alpha")
+        self.assertEqual(meta_alpha["authorization_servers"], [base])
+        self.assertEqual(meta_alpha["scopes_supported"], ["mcp:read", "mcp:write"])
+        self.assertEqual(meta_alpha["bearer_methods_supported"], ["header"])
+
+        st, _, data = self._req("GET", "/.well-known/oauth-protected-resource/mcp/notes")
+        self.assertEqual(st, 200)
+        meta_notes = json.loads(data)
+        self.assertEqual(meta_notes["resource"], f"{base}/mcp/notes")
+        self.assertEqual(meta_notes["scopes_supported"], ["mcp:read"])
+
+        # Root and /mcp discovery preserve backwards-compatible RESOURCE_URL
+        for disc_path in (
+            "/.well-known/oauth-protected-resource",
+            "/.well-known/oauth-protected-resource/mcp",
+        ):
+            st, _, data = self._req("GET", disc_path)
+            self.assertEqual(st, 200)
+            self.assertEqual(json.loads(data)["resource"], f"{base}/mcp")
+
+        # Unknown / disabled / malformed discovery paths -> 404
+        for bad_disc in (
+            "/.well-known/oauth-protected-resource/mcp/unknown",
+            "/.well-known/oauth-protected-resource/mcp/disabled-srv",
+            "/.well-known/oauth-protected-resource/mcp/../secret",
+            "/.well-known/oauth-protected-resource/mcp/a/b",
+            "/.well-known/oauth-protected-resource/mcp/BAD%2FID",
+        ):
+            st, _, _ = self._req("GET", bad_disc)
+            self.assertEqual(st, 404, bad_disc)
+
+        # Unauthenticated HEAD/GET/POST/DELETE to /mcp/alpha -> 401 with per-server resource_metadata
+        expected_meta_hdr = f'Bearer resource_metadata="{base}/.well-known/oauth-protected-resource/mcp/alpha"'
+        for method in ("HEAD", "GET", "POST", "DELETE"):
+            st, hdrs, _ = self._req(method, "/mcp/alpha")
+            self.assertEqual(st, 401, f"{method} /mcp/alpha")
+            self.assertEqual(hdrs.get("www-authenticate"), expected_meta_hdr)
+
+        # Unauthenticated HEAD /mcp -> 401 with root resource_metadata
+        st, hdrs, _ = self._req("HEAD", "/mcp")
+        self.assertEqual(st, 401)
+        self.assertEqual(
+            hdrs.get("www-authenticate"),
+            f'Bearer resource_metadata="{base}/.well-known/oauth-protected-resource"',
+        )
+
+        # Authenticated HEAD /mcp/alpha -> 200 with CORS
+        st, hdrs, _ = self._req(
+            "HEAD", "/mcp/alpha",
+            headers={"Authorization": f"Bearer {self.master_bearer}"},
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(hdrs.get("access-control-allow-origin"), "*")
+
+        # OPTIONS /mcp/alpha -> 204 with CORS
+        st, hdrs, _ = self._req("OPTIONS", "/mcp/alpha")
+        self.assertEqual(st, 204)
+        self.assertEqual(hdrs.get("access-control-allow-origin"), "*")
+
+        # /healthz returns 200 ok; /health returns JSON without secrets/commands
+        st, _, body = self._req("GET", "/healthz")
+        self.assertEqual(st, 200)
+        self.assertEqual(body, b"ok")
+
+        st, _, body = self._req("GET", "/health")
+        self.assertEqual(st, 200)
+        health = json.loads(body)
+        self.assertTrue(health["ok"])
+        self.assertEqual(health["default_server"], "alpha")
+        self.assertEqual(sorted(health["servers"]), ["alpha", "notes"])
+        self.assertNotIn("disabled-srv", health["servers"])
+        self.assertNotIn(b"super_secret_do_not_leak", body)
+        self.assertNotIn(b"alpha.js", body)
+
+        # Live reload via stat-signature cache when mcp_servers.json changes
+        self._write_registry(
+            {
+                "alpha": {"command": "node", "args": ["alpha.js"], "enabled": True},
+                "gamma": {"command": "node", "args": ["gamma.js"], "enabled": True},
+            },
+            default_server="alpha",
+        )
+        st, _, data = self._req("GET", "/.well-known/oauth-protected-resource/mcp/gamma")
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(data)["resource"], f"{base}/mcp/gamma")
+
+    def test_oauth_resource_isolation_and_approval_page(self):
+        """RFC 8707: tokens are bound to exact canonical resource; cross-MCP reuse and refresh mismatch fail."""
+        self._write_registry(
+            {
+                "alpha": {"command": "node", "args": ["alpha.js"], "enabled": True},
+                "beta": {"command": "node", "args": ["beta.js"], "enabled": True},
+                "disabled-srv": {"command": "node", "args": ["off.js"], "enabled": False},
+            },
+            default_server="alpha",
+        )
+        base = self.server_mod.PUBLIC_BASE
+        cli = self._dcr()
+        verifier_a = "verifier_alpha_isolation_0123456789abcdef"
+        chal_a = _s256(verifier_a)
+
+        # Approval form renders server ID and canonical resource URL
+        qs = urllib.parse.urlencode({
+            "response_type": "code",
+            "client_id": cli["client_id"],
+            "redirect_uri": "https://gemini.google.com/cb",
+            "scope": "mcp:read mcp:write",
+            "code_challenge": chal_a,
+            "code_challenge_method": "S256",
+            "resource": f"{base}/mcp/alpha",
+        })
+        st, _, page = self._req("GET", f"/oauth/authorize?{qs}")
+        self.assertEqual(st, 200)
+        self.assertIn(b"alpha", page)
+        self.assertIn(f"{base}/mcp/alpha".encode("utf-8"), page)
+
+        # PUBLIC_BASE normalizes to default /mcp in approval form
+        qs_base = urllib.parse.urlencode({
+            "response_type": "code",
+            "client_id": cli["client_id"],
+            "redirect_uri": "https://gemini.google.com/cb",
+            "code_challenge": chal_a,
+            "code_challenge_method": "S256",
+            "resource": base,
+        })
+        st, _, page_base = self._req("GET", f"/oauth/authorize?{qs_base}")
+        self.assertEqual(st, 200)
+        self.assertIn(f'value="{base}/mcp"'.encode("utf-8"), page_base)
+
+        # Unknown / disabled / foreign targets rejected with 400 invalid_target
+        for bad_target in (
+            f"{base}/mcp/unknown",
+            f"{base}/mcp/disabled-srv",
+            "https://other.example/mcp",
+            f"{base}/mcp/../secret",
+        ):
+            qs_bad = urllib.parse.urlencode({
+                "response_type": "code",
+                "client_id": cli["client_id"],
+                "redirect_uri": "https://gemini.google.com/cb",
+                "code_challenge": chal_a,
+                "code_challenge_method": "S256",
+                "resource": bad_target,
+            })
+            st, _, body = self._req("GET", f"/oauth/authorize?{qs_bad}")
+            self.assertEqual(st, 400, bad_target)
+            self.assertEqual(json.loads(body)["error"], "invalid_target")
+
+        # Authorize for /mcp/alpha
+        code_a, _ = self._approve_with_resource(
+            cli["client_id"], "https://gemini.google.com/cb", chal_a,
+            resource=f"{base}/mcp/alpha",
+        )
+
+        # Token exchange with mismatched resource -> 400 invalid_target (code not consumed on target mismatch)
+        st_bad, _, body_bad = self._exchange_code(
+            cli, code_a, verifier_a, resource=f"{base}/mcp/beta"
+        )
+        self.assertEqual(st_bad, 400)
+        self.assertEqual(json.loads(body_bad)["error"], "invalid_target")
+
+        # Token exchange with matching resource -> 200
+        st_ok, _, body_ok = self._exchange_code(
+            cli, code_a, verifier_a, resource=f"{base}/mcp/alpha"
+        )
+        self.assertEqual(st_ok, 200)
+        tok_a = json.loads(body_ok)
+        at_a, rt_a = tok_a["access_token"], tok_a["refresh_token"]
+
+        # Access token for /mcp/alpha succeeds on /mcp/alpha, fails 401 on /mcp/beta and /mcp
+        hdr_a = {"Authorization": f"Bearer {at_a}"}
+        st, _, _ = self._req("GET", "/mcp/alpha", headers=hdr_a)
+        self.assertEqual(st, 200)
+        st, _, _ = self._req("HEAD", "/mcp/alpha", headers=hdr_a)
+        self.assertEqual(st, 200)
+
+        st, hdrs, _ = self._req("GET", "/mcp/beta", headers=hdr_a)
+        self.assertEqual(st, 401)
+        self.assertEqual(
+            hdrs.get("www-authenticate"),
+            f'Bearer resource_metadata="{base}/.well-known/oauth-protected-resource/mcp/beta"',
+        )
+        st, hdrs, _ = self._req("HEAD", "/mcp/beta", headers=hdr_a)
+        self.assertEqual(st, 401)
+        self.assertEqual(
+            hdrs.get("www-authenticate"),
+            f'Bearer resource_metadata="{base}/.well-known/oauth-protected-resource/mcp/beta"',
+        )
+        st, hdrs, _ = self._req("GET", "/mcp", headers=hdr_a)
+        self.assertEqual(st, 401)
+        self.assertEqual(
+            hdrs.get("www-authenticate"),
+            f'Bearer resource_metadata="{base}/.well-known/oauth-protected-resource"',
+        )
+
+        # Refresh token for /mcp/alpha rejects /mcp/beta with 400 invalid_target
+        ref_bad = urllib.parse.urlencode({
+            "grant_type": "refresh_token",
+            "refresh_token": rt_a,
+            "client_id": cli["client_id"],
+            "client_secret": cli["client_secret"],
+            "resource": f"{base}/mcp/beta",
+        }).encode("utf-8")
+        st, _, body = self._req(
+            "POST", "/oauth/token", body=ref_bad,
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        self.assertEqual(st, 400)
+        self.assertEqual(json.loads(body)["error"], "invalid_target")
+
+        # Refresh token for /mcp/alpha succeeds with omitted resource and keeps /mcp/alpha binding
+        ref_ok = urllib.parse.urlencode({
+            "grant_type": "refresh_token",
+            "refresh_token": rt_a,
+            "client_id": cli["client_id"],
+            "client_secret": cli["client_secret"],
+        }).encode("utf-8")
+        st, _, body = self._req(
+            "POST", "/oauth/token", body=ref_ok,
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        self.assertEqual(st, 200)
+        at_a2 = json.loads(body)["access_token"]
+        st, _, _ = self._req("GET", "/mcp/alpha", headers={"Authorization": f"Bearer {at_a2}"})
+        self.assertEqual(st, 200)
+        st, _, _ = self._req("GET", "/mcp/beta", headers={"Authorization": f"Bearer {at_a2}"})
+        self.assertEqual(st, 401)
+
+    def test_csrf_v3_blocks_resource_and_scope_tampering(self):
+        """One-click cookie approval binds canonical resource and normalized scope into csrf-v3 HMAC."""
+        self._write_registry(
+            {
+                "alpha": {"command": "node", "args": ["alpha.js"], "enabled": True},
+                "beta": {"command": "node", "args": ["beta.js"], "enabled": True},
+            },
+            default_server="alpha",
+        )
+        base = self.server_mod.PUBLIC_BASE
+        cli = self._dcr(redirect_uri="https://gemini.google.com/cb")
+        chal = _s256("verifier_csrf_v3_test_0123456789abcdef")
+
+        # First approval via owner_code to obtain valid owner login cookie
+        _, set_cookie = self._approve_with_resource(
+            cli["client_id"], "https://gemini.google.com/cb", chal,
+            scope="mcp:read", resource=f"{base}/mcp/alpha",
+        )
+        cookie_hdr = {"Cookie": set_cookie.split(";", 1)[0]}
+
+        # Fetch one-click approval page for /mcp/alpha with scope=mcp:read
+        qs = urllib.parse.urlencode({
+            "response_type": "code",
+            "client_id": cli["client_id"],
+            "redirect_uri": "https://gemini.google.com/cb",
+            "state": "st1",
+            "scope": "mcp:read",
+            "code_challenge": chal,
+            "code_challenge_method": "S256",
+            "resource": f"{base}/mcp/alpha",
+        })
+        st, _, page = self._req("GET", f"/oauth/authorize?{qs}", headers=cookie_hdr)
+        self.assertEqual(st, 200)
+        m = self.server_mod.re.search(rb'name="csrf_token"\s+value="([^"]+)"', page)
+        self.assertIsNotNone(m)
+        csrf_tok = m.group(1).decode("ascii")
+
+        base_fields = {
+            "client_id": cli["client_id"],
+            "redirect_uri": "https://gemini.google.com/cb",
+            "state": "st1",
+            "scope": "mcp:read",
+            "code_challenge": chal,
+            "code_challenge_method": "S256",
+            "resource": f"{base}/mcp/alpha",
+            "csrf_token": csrf_tok,
+        }
+
+        # Tampering with resource -> 403 invalid_csrf
+        tamper_res = dict(base_fields, resource=f"{base}/mcp/beta")
+        st, _, body = self._req(
+            "POST", "/oauth/authorize",
+            body=urllib.parse.urlencode(tamper_res).encode("utf-8"),
+            headers=dict(cookie_hdr, **{"Content-Type": "application/x-www-form-urlencoded"}),
+        )
+        self.assertEqual(st, 403)
+        self.assertEqual(json.loads(body)["error"], "invalid_csrf")
+
+        # Tampering with scope -> 403 invalid_csrf
+        tamper_scope = dict(base_fields, scope="mcp:read mcp:write")
+        st, _, body = self._req(
+            "POST", "/oauth/authorize",
+            body=urllib.parse.urlencode(tamper_scope).encode("utf-8"),
+            headers=dict(cookie_hdr, **{"Content-Type": "application/x-www-form-urlencoded"}),
+        )
+        self.assertEqual(st, 403)
+        self.assertEqual(json.loads(body)["error"], "invalid_csrf")
+
+        # Unmodified submission succeeds with 302
+        st, _, _ = self._req(
+            "POST", "/oauth/authorize",
+            body=urllib.parse.urlencode(base_fields).encode("utf-8"),
+            headers=dict(cookie_hdr, **{"Content-Type": "application/x-www-form-urlencoded"}),
+        )
+        self.assertEqual(st, 302)
+
+    def test_per_client_resource_eviction_across_six_servers(self):
+        """Token caps apply per (client_id, resource) so 6+ servers under one client stay active."""
+        servers = {
+            f"srv{i}": {"command": "node", "args": [f"srv{i}.js"], "enabled": True}
+            for i in range(1, 7)
+        }
+        self._write_registry(servers, default_server="srv1")
+        base = self.server_mod.PUBLIC_BASE
+        cli = self._dcr()
+
+        tokens_by_srv = {}
+        for i in range(1, 7):
+            sid = f"srv{i}"
+            verifier = f"verifier_evict_{sid}_0123456789abcdef"
+            code, _ = self._approve_with_resource(
+                cli["client_id"], "https://gemini.google.com/cb", _s256(verifier),
+                resource=f"{base}/mcp/{sid}",
+            )
+            st, _, body = self._exchange_code(cli, code, verifier, resource=f"{base}/mcp/{sid}")
+            self.assertEqual(st, 200)
+            tokens_by_srv[sid] = json.loads(body)
+
+        # All 6 access tokens and all 6 refresh tokens remain active despite MAX_*_PER_CLIENT=5
+        for sid, tok in tokens_by_srv.items():
+            st, _, _ = self._req(
+                "GET", f"/mcp/{sid}",
+                headers={"Authorization": f"Bearer {tok['access_token']}"},
+            )
+            self.assertEqual(st, 200, f"token for {sid} was unexpectedly evicted")
+
+        with self.server_mod._lock:
+            store = self.server_mod._load_store_readonly()
+            self.assertEqual(len(store["access"]), 6)
+            self.assertEqual(len(store["refresh"]), 6)
+
+        # Issuing MAX_ACCESS_PER_CLIENT+1 extra tokens for srv1 only evicts srv1 tokens
+        with self.server_mod._lock:
+            data = self.server_mod._load_store()
+            handler = object.__new__(self.server_mod.Handler)
+            for _ in range(self.server_mod.MAX_ACCESS_PER_CLIENT + 1):
+                handler._issue_access(
+                    data, cli["client_id"], "mcp:read mcp:write",
+                    resource=f"{base}/mcp/srv1",
+                )
+            self.server_mod._save_store(data)
+
+        for i in range(2, 7):
+            sid = f"srv{i}"
+            st, _, _ = self._req(
+                "GET", f"/mcp/{sid}",
+                headers={"Authorization": f"Bearer {tokens_by_srv[sid]['access_token']}"},
+            )
+            self.assertEqual(st, 200, f"srv1 eviction should not affect {sid}")
+
+    def test_legacy_token_fallback_and_per_server_scopes(self):
+        """Legacy tokens without resource work only on /mcp; per-server scopes enforced; master bearer overrides."""
+        self._write_registry(
+            {
+                "alpha": {"command": "node", "args": ["alpha.js"], "enabled": True},
+                "notes": {
+                    "command": "node",
+                    "args": ["notes.js"],
+                    "enabled": True,
+                    "auth": {"scopes": ["mcp:read"]},
+                },
+            },
+            default_server="alpha",
+        )
+        base = self.server_mod.PUBLIC_BASE
+        cli = self._dcr()
+
+        # 1. Pre-upgrade legacy tokens (no 'resource' key) work strictly on /mcp only
+        legacy_at = "mcp_at_legacy_pre_upgrade_token"
+        legacy_rt = "mcp_rt_legacy_pre_upgrade_token"
+        with self.server_mod._lock:
+            data = self.server_mod._load_store()
+            data["access"][legacy_at] = {
+                "client_id": cli["client_id"],
+                "scope": "mcp:read mcp:write",
+                "exp": time.time() + 3600,
+            }
+            data["refresh"][legacy_rt] = {
+                "client_id": cli["client_id"],
+                "scope": "mcp:read mcp:write",
+                "exp": time.time() + 3600,
+                "created": time.time(),
+            }
+            self.server_mod._save_store(data)
+
+        st, _, _ = self._req("GET", "/mcp", headers={"Authorization": f"Bearer {legacy_at}"})
+        self.assertEqual(st, 200)
+        st, _, _ = self._req("GET", "/mcp/alpha", headers={"Authorization": f"Bearer {legacy_at}"})
+        self.assertEqual(st, 401)
+
+        # Legacy refresh token rejects /mcp/alpha with 400 invalid_target, succeeds on /mcp
+        ref_alpha = urllib.parse.urlencode({
+            "grant_type": "refresh_token",
+            "refresh_token": legacy_rt,
+            "client_id": cli["client_id"],
+            "client_secret": cli["client_secret"],
+            "resource": f"{base}/mcp/alpha",
+        }).encode("utf-8")
+        st, _, body = self._req(
+            "POST", "/oauth/token", body=ref_alpha,
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        self.assertEqual(st, 400)
+        self.assertEqual(json.loads(body)["error"], "invalid_target")
+
+        ref_default = urllib.parse.urlencode({
+            "grant_type": "refresh_token",
+            "refresh_token": legacy_rt,
+            "client_id": cli["client_id"],
+            "client_secret": cli["client_secret"],
+        }).encode("utf-8")
+        st, _, body = self._req(
+            "POST", "/oauth/token", body=ref_default,
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        self.assertEqual(st, 200)
+        refreshed_at = json.loads(body)["access_token"]
+        st, _, _ = self._req("GET", "/mcp", headers={"Authorization": f"Bearer {refreshed_at}"})
+        self.assertEqual(st, 200)
+        st, _, _ = self._req("GET", "/mcp/alpha", headers={"Authorization": f"Bearer {refreshed_at}"})
+        self.assertEqual(st, 401)
+
+        # 2. Per-server allowed scopes: notes allows only mcp:read
+        verifier_n = "verifier_notes_scope_0123456789abcdef"
+        chal_n = _s256(verifier_n)
+        qs_write = urllib.parse.urlencode({
+            "response_type": "code",
+            "client_id": cli["client_id"],
+            "redirect_uri": "https://gemini.google.com/cb",
+            "scope": "mcp:read mcp:write",
+            "code_challenge": chal_n,
+            "code_challenge_method": "S256",
+            "resource": f"{base}/mcp/notes",
+        })
+        st, _, body = self._req("GET", f"/oauth/authorize?{qs_write}")
+        self.assertEqual(st, 400)
+        self.assertEqual(json.loads(body)["error"], "invalid_scope")
+
+        # Omitting scope defaults to notes's allowed scopes (mcp:read)
+        code_n, _ = self._approve_with_resource(
+            cli["client_id"], "https://gemini.google.com/cb", chal_n,
+            scope=None, resource=f"{base}/mcp/notes",
+        )
+        st, _, body = self._exchange_code(cli, code_n, verifier_n, resource=f"{base}/mcp/notes")
+        self.assertEqual(st, 200)
+        tok_n = json.loads(body)
+        self.assertEqual(tok_n["scope"], "mcp:read")
+
+        notes_hdrs = {
+            "Authorization": f"Bearer {tok_n['access_token']}",
+            "Content-Type": "application/json",
+        }
+        ping_body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}).encode("utf-8")
+        call_body = json.dumps({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "edit"},
+        }).encode("utf-8")
+
+        st, _, _ = self._req("POST", "/mcp/notes", body=ping_body, headers=notes_hdrs)
+        self.assertEqual(st, 200)
+        st, _, body = self._req("POST", "/mcp/notes", body=call_body, headers=notes_hdrs)
+        self.assertEqual(st, 403)
+        self.assertEqual(json.loads(body)["error"], "insufficient_scope")
+
+        # Master bearer acts as explicit admin override even on restricted-scope servers
+        st, _, _ = self._req(
+            "POST", "/mcp/notes", body=call_body,
+            headers={
+                "Authorization": f"Bearer {self.master_bearer}",
+                "Content-Type": "application/json",
+            },
+        )
+        self.assertEqual(st, 200)
+
 
 if __name__ == "__main__":
     unittest.main()
