@@ -1459,12 +1459,12 @@ class Handler(BaseHTTPRequestHandler):
     def _issue_refresh(self, data, client_id, scope):
         if MAX_REFRESH_PER_CLIENT > 0:
             existing = sorted(
-                (v.get("created", 0), k)
-                for k, v in data["refresh"].items()
+                (v.get("created", 0), idx, k)
+                for idx, (k, v) in enumerate(data["refresh"].items())
                 if v.get("client_id") == client_id
             )
             while len(existing) >= MAX_REFRESH_PER_CLIENT:
-                _, old_rt = existing.pop(0)
+                _, _, old_rt = existing.pop(0)
                 data["refresh"].pop(old_rt, None)
         rt = _new_id("mcp_rt", 32)
         data["refresh"][rt] = {

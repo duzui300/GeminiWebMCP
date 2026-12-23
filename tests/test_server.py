@@ -16,6 +16,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -1020,6 +1021,21 @@ class ServerUnitTests(unittest.TestCase):
                                 headers={"Content-Type": "application/x-www-form-urlencoded"})
         self.assertEqual(st, 200)
         self.assertEqual(json.loads(data)["scope"], "mcp:read")
+
+    def test_issue_refresh_eviction_tiebreaks_by_insertion_order(self):
+        """Identical created timestamps (e.g. Windows timer resolution) still evict oldest-issued token."""
+        cli = self._dcr()
+        data = self.server_mod._empty_store()
+        handler = object.__new__(self.server_mod.Handler)
+        issued = []
+        with mock.patch.object(self.server_mod.time, "time", return_value=1700000000.0):
+            for _ in range(self.server_mod.MAX_REFRESH_PER_CLIENT + 2):
+                issued.append(handler._issue_refresh(data, cli["client_id"], "mcp:read mcp:write"))
+        self.assertEqual(len(data["refresh"]), self.server_mod.MAX_REFRESH_PER_CLIENT)
+        self.assertNotIn(issued[0], data["refresh"])
+        self.assertNotIn(issued[1], data["refresh"])
+        for tok in issued[2:]:
+            self.assertIn(tok, data["refresh"])
 
 
 if __name__ == "__main__":
