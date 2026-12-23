@@ -125,6 +125,17 @@ for raw in sys.stdin:
         resp = {"jsonrpc": "2.0", "id": mid, "result": {"ok": True}}
         sys.stdout.write(json.dumps(resp) + "\n")
         sys.stdout.flush()
+    elif method == "server_initiated_req":
+        srv_method = (msg.get("params") or {}).get("server_method", "ping")
+        srv_id = (msg.get("params") or {}).get("server_id", "srv-req-1")
+        req_msg = {"jsonrpc": "2.0", "id": srv_id, "method": srv_method, "params": {}}
+        sys.stdout.write(json.dumps(req_msg) + "\n")
+        sys.stdout.flush()
+        reply_line = sys.stdin.readline()
+        reply_obj = json.loads(reply_line) if reply_line else None
+        resp = {"jsonrpc": "2.0", "id": mid, "result": {"bridge_reply": reply_obj}}
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
     elif mid is not None:
         resp = {"jsonrpc": "2.0", "id": mid, "result": {"echo": method}}
         sys.stdout.write(json.dumps(resp) + "\n")
@@ -1966,6 +1977,195 @@ class PoolRegistryMultiServerTests(unittest.TestCase):
             # Non-loopback Host header -> 403
             st, _, _ = self._req(port, method, path, headers={"Host": "evil.example:8010"})
             self.assertEqual(st, 403, f"{method} {path} non-loopback Host expected 403")
+
+    def test_delete_mcp_and_multi_mcp_session_teardown_paths(self):
+        """Cover DELETE /mcp and DELETE /mcp/<id> success, missing header, unknown session, and invalid paths."""
+        configs = {
+            "alpha": {"command": _mock_cmd(), "pool_size": 1},
+            "beta": {"command": _mock_cmd(), "pool_size": 1},
+        }
+        srv, _ = self._start_registry_bridge(configs, default_server="alpha")
+        port = srv.server_address[1]
+
+        # Non-MCP path -> 404
+        st, _, _ = self._req(port, "DELETE", "/not-mcp")
+        self.assertEqual(st, 404)
+
+        # Unknown server ID -> 404
+        st, _, _ = self._req(port, "DELETE", "/mcp/nonexistent", headers={"Mcp-Session-Id": "sid-1"})
+        self.assertEqual(st, 404)
+
+        # Missing Mcp-Session-Id -> 400 (-32000)
+        st, _, body = self._req(port, "DELETE", "/mcp")
+        self.assertEqual(st, 400)
+        self.assertEqual(json.loads(body)["error"]["code"], -32000)
+
+        # Uninitialized server pool -> 404 (-32001)
+        st, _, body = self._req(port, "DELETE", "/mcp/beta", headers={"Mcp-Session-Id": "sid-missing"})
+        self.assertEqual(st, 404)
+        self.assertEqual(json.loads(body)["error"]["code"], -32001)
+
+        # Initialize on /mcp (default=alpha) and /mcp/beta, then verify isolated teardown
+        st, hdrs_a, _ = self._init_session(port, "/mcp")
+        self.assertEqual(st, 200)
+        sid_a = hdrs_a["mcp-session-id"]
+
+        st, hdrs_b, _ = self._init_session(port, "/mcp/beta")
+        self.assertEqual(st, 200)
+        sid_b = hdrs_b["mcp-session-id"]
+
+        # Deleting alpha's session via /mcp/beta fails with 404
+        st, _, body = self._req(port, "DELETE", "/mcp/beta", headers={"Mcp-Session-Id": sid_a})
+        self.assertEqual(st, 404)
+        self.assertEqual(json.loads(body)["error"]["code"], -32001)
+
+        # Deleting /mcp tears down sid_a; second DELETE and subsequent POST return 404
+        st, _, body = self._req(port, "DELETE", "/mcp", headers={"Mcp-Session-Id": sid_a})
+        self.assertEqual(st, 200)
+        self.assertTrue(json.loads(body)["ok"])
+        st, _, _ = self._req(port, "DELETE", "/mcp", headers={"Mcp-Session-Id": sid_a})
+        self.assertEqual(st, 404)
+        st, _, _ = self._req(
+            port, "POST", "/mcp",
+            {"jsonrpc": "2.0", "id": 10, "method": "ping"},
+            headers={"Mcp-Session-Id": sid_a},
+        )
+        self.assertEqual(st, 404)
+
+        # Beta session is still alive and can be torn down via DELETE /mcp/beta
+        st, _, _ = self._req(
+            port, "POST", "/mcp/beta",
+            {"jsonrpc": "2.0", "id": 11, "method": "ping"},
+            headers={"Mcp-Session-Id": sid_b},
+        )
+        self.assertEqual(st, 200)
+        st, _, body = self._req(port, "DELETE", "/mcp/beta", headers={"Mcp-Session-Id": sid_b})
+        self.assertEqual(st, 200)
+        self.assertTrue(json.loads(body)["ok"])
+
+    def test_session_manager_max_sessions_eviction_and_ttl(self):
+        """SessionManager evicts expired idle sessions and prioritizes non-SSE victims at MAX_SESSIONS."""
+        sm = bridge.SessionManager(ttl=0.05, max_sessions=2, mcp_id="evict")
+        s1 = sm.create(worker_id=0)
+        q1 = bridge._SSEStream(maxsize=4)
+        self.assertTrue(sm.add_sse_queue(s1, q1))
+
+        s2 = sm.create(worker_id=0)
+        # Wait past TTL: s2 (no SSE) expires, s1 (active SSE) is preserved on next create
+        time.sleep(0.08)
+        s3 = sm.create(worker_id=0)
+        self.assertTrue(sm.touch(s1))
+        self.assertFalse(sm.touch(s2))
+        self.assertTrue(sm.touch(s3))
+
+        # At max_sessions=2 with s1 (SSE) and s3 (no SSE), creating s4 evicts s3 (non-SSE) first
+        s4 = sm.create(worker_id=0)
+        self.assertTrue(sm.touch(s1))
+        self.assertFalse(sm.touch(s3))
+        self.assertTrue(sm.touch(s4))
+
+        # Give s4 an SSE queue too; creating s5 must evict oldest SSE session (s1) and close q1
+        q4 = bridge._SSEStream(maxsize=4)
+        self.assertTrue(sm.add_sse_queue(s4, q4))
+        s5 = sm.create(worker_id=0)
+        self.assertFalse(sm.touch(s1))
+        self.assertIsNone(q1.get(timeout=0.5))
+        self.assertTrue(sm.touch(s4))
+        self.assertTrue(sm.touch(s5))
+
+    def test_server_initiated_jsonrpc_ping_and_method_not_found(self):
+        """Bridge responds to child server-initiated ping with {} and unknown methods with -32601."""
+        sessions = bridge.SessionManager(mcp_id="srv-req")
+        worker = bridge.MCPChildWorker(0, sessions, cmd_resolver=_mock_cmd, mcp_id="srv-req")
+        self.addCleanup(worker.stop)
+        worker.ensure_ready()
+
+        # 1) Child sends server-initiated "ping" -> bridge replies with result: {}
+        resp_ping = worker.request({
+            "jsonrpc": "2.0",
+            "id": 101,
+            "method": "server_initiated_req",
+            "params": {"server_method": "ping", "server_id": "srv-ping-1"},
+        })
+        self.assertEqual(resp_ping["id"], 101)
+        reply_ping = resp_ping["result"]["bridge_reply"]
+        self.assertEqual(reply_ping, {"jsonrpc": "2.0", "id": "srv-ping-1", "result": {}})
+
+        # 2) Child sends unsupported server-initiated method -> bridge replies with -32601
+        resp_unk = worker.request({
+            "jsonrpc": "2.0",
+            "id": 102,
+            "method": "server_initiated_req",
+            "params": {"server_method": "sampling/createMessage", "server_id": "srv-unk-2"},
+        })
+        self.assertEqual(resp_unk["id"], 102)
+        reply_unk = resp_unk["result"]["bridge_reply"]
+        self.assertEqual(reply_unk["id"], "srv-unk-2")
+        self.assertEqual(reply_unk["error"]["code"], -32601)
+        self.assertIn("sampling/createMessage", reply_unk["error"]["message"])
+
+    def test_multi_mcp_lazy_reaping_and_pool_registry_edge_cases(self):
+        """Cover lazy extra-worker reaping across isolated pools and PoolRegistry reload/lookup edge cases."""
+        configs = {
+            "alpha": {"command": _mock_cmd(), "pool_size": 2, "idle_ttl": 0.15},
+            "beta": {"command": _mock_cmd(), "pool_size": 1, "idle_ttl": 60.0},
+        }
+        pool_reg = bridge.PoolRegistry(configs=configs, default_server="alpha")
+        self.addCleanup(pool_reg.stop_all)
+
+        # Before first request, get_existing returns None and unknown server_health_stats returns None
+        self.assertIsNone(pool_reg.get_existing("alpha"))
+        self.assertIsNone(pool_reg.server_health_stats("unknown"))
+        self.assertIsNone(pool_reg.resolve_id("unknown"))
+
+        # Spawn 2 workers on alpha and 1 on beta
+        pool_a, _ = pool_reg.get_or_create("alpha")
+        pool_b, _ = pool_reg.get_or_create("beta")
+        pool_a.initialize_session({})
+        pool_a.initialize_session({})
+        pool_b.initialize_session({})
+        self.assertEqual(pool_a.stats()["alive_workers"], 2)
+        self.assertEqual(pool_b.stats()["alive_workers"], 1)
+
+        # Trigger lazy reap on alpha's extra slot (slot 1); slot 0 stays warm and beta stays alive
+        pool_a.worker(1)._last_rpc_at = time.monotonic() - 10.0
+        self.assertTrue(pool_a.worker(1).reap_if_idle(idle_ttl=0.15))
+        self.assertEqual(pool_a.stats()["alive_workers"], 1)
+        self.assertTrue(pool_a.worker(0).is_alive())
+        self.assertTrue(pool_b.worker(0).is_alive())
+
+        # Reload with identical configs + changed default_server keeps existing pools intact
+        alpha_pid_before = pool_a.worker(0)._proc.pid
+        beta_pid_before = pool_b.worker(0)._proc.pid
+        pool_reg.reload(configs=configs, default_server="beta")
+        self.assertEqual(pool_reg.default_server, "beta")
+        self.assertEqual(pool_a.worker(0)._proc.pid, alpha_pid_before)
+        self.assertEqual(pool_b.worker(0)._proc.pid, beta_pid_before)
+
+        # PoolRegistry.from_single_pool wraps an existing session/pool pair cleanly
+        single_sess = bridge.SessionManager(mcp_id="default")
+        single_pool = bridge.MCPChildPool(single_sess, pool_size=1, cmd_resolver=_mock_cmd)
+        single_reg = bridge.PoolRegistry.from_single_pool(single_sess, single_pool)
+        self.addCleanup(single_reg.stop_all)
+        self.assertEqual(single_reg.default_server, "default")
+        self.assertEqual(single_reg.get_existing("default"), (single_pool, single_sess))
+
+    def test_bridge_log_escapes_unicode_line_separators_and_controls(self):
+        """_escape_control_chars and _log escape CR, LF, TAB, C0/C1 controls, and U+2028/U+2029."""
+        raw = "a\nb\rc\td\x00e\x1bf\x7fg\x85h\u2028i\u2029j"
+        escaped = bridge._escape_control_chars(raw)
+        self.assertEqual(escaped, r"a\nb\rc\td\x00e\x1bf\x7fg\x85h\u2028i\u2029j")
+
+        iso_buf = bridge.LogRingBuffer(max_entries=5, max_chars=256)
+        with mock.patch.object(bridge, "_LOG_BUFFER", iso_buf), mock.patch("sys.stdout", io.StringIO()) as out:
+            bridge._log("hello\u2028world\u2029\t\x85")
+            printed = out.getvalue()
+        self.assertIn(r"\u2028", printed)
+        self.assertIn(r"\u2029", printed)
+        self.assertIn(r"\t", printed)
+        self.assertIn(r"\x85", printed)
+        self.assertNotIn("\u2028", printed)
+        self.assertNotIn("\u2029", printed)
 
 
 if __name__ == "__main__":
