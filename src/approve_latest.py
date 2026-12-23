@@ -43,8 +43,15 @@ _TRUSTED_HOSTS = {
     if h.strip()
 }
 
-# Only match successful 200 responses from /oauth/authorize (rejects 400/404 spoofing).
-_AUTHORIZE_200_RE = re.compile(r'GET /oauth/authorize\?(\S+) HTTP/\d+\.\d+"?\s+200\b')
+# Only match line-anchored successful 200 responses from /oauth/authorize
+# (rejects 400/404 spoofing and crafted/unanchored log lines).
+_AUTHORIZE_200_RE = re.compile(
+    r'^(?:(?:\S+[ \t]+){0,2}(?:\d{4}-\d{2}-\d{2}[T ])?\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?[ \t]+\S+[ \t]+\S+:[ \t]+)?'
+    r'(?:\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?[ \t]+)?'
+    r'\S+(?:[ \t]+-[ \t]+-[ \t]+\[[^\]]+\])?[ \t]+'
+    r'(?P<q>"?)GET /oauth/authorize\?(?P<query>\S+) HTTP/\d+\.\d+(?P=q)[ \t]+200(?:[ \t]+(?:-|\d+))?[ \t]*\r?$',
+    re.MULTILINE,
+)
 
 
 def _looks_utf16(chunk):
@@ -98,9 +105,21 @@ def _read_log_tail(path, max_lines=400, max_bytes=262144):
     return "".join(text.splitlines(keepends=True)[-max_lines:])
 
 
+def _parse_unique_query_params(query_str):
+    """Parse query parameters, returning None if any key appears more than once."""
+    params = {}
+    for k, v in urllib.parse.parse_qsl(query_str, keep_blank_values=True):
+        if k in params:
+            return None
+        params[k] = v
+    return params
+
+
 def _is_trusted_redirect(query_str, trusted_hosts=None):
     hosts = _TRUSTED_HOSTS if trusted_hosts is None else trusted_hosts
-    params = dict(urllib.parse.parse_qsl(query_str))
+    params = _parse_unique_query_params(query_str)
+    if params is None:
+        return False
     ru = params.get("redirect_uri", "")
     try:
         u = urllib.parse.urlsplit(ru)
@@ -111,16 +130,21 @@ def _is_trusted_redirect(query_str, trusted_hosts=None):
 
 
 def extract_latest_authorize_params(log_text, trusted_hosts=None):
-    matches = _AUTHORIZE_200_RE.findall(log_text)
+    matches = [m.group("query") for m in _AUTHORIZE_200_RE.finditer(log_text)]
     matches = [m for m in matches if _is_trusted_redirect(m, trusted_hosts=trusted_hosts)]
     if not matches:
         return None
-    return dict(urllib.parse.parse_qsl(matches[-1]))
+    return _parse_unique_query_params(matches[-1])
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
+
+
+def _build_local_opener():
+    """Build a urllib opener for loopback requests that bypasses ambient HTTP(S)_PROXY."""
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
 
 
 def _default_log_path(platform=None, conf_dir=CONF):
@@ -130,28 +154,46 @@ def _default_log_path(platform=None, conf_dir=CONF):
     return os.path.join(conf_dir, "proxy.log")
 
 
-def main():
-    if LOG_FILE:
-        out = _read_log_tail(os.path.expanduser(LOG_FILE))
-    elif sys.platform == "darwin":
-        default_log = _default_log_path("darwin", CONF)
+def _load_log_text(log_file=None, platform=None, conf_dir=None, unit=None):
+    lf = LOG_FILE if log_file is None else log_file
+    plat = sys.platform if platform is None else platform
+    cdir = CONF if conf_dir is None else conf_dir
+    svc_unit = UNIT if unit is None else unit
+
+    if lf:
+        return _read_log_tail(os.path.expanduser(lf))
+    if plat == "darwin":
+        default_log = _default_log_path("darwin", cdir)
         if not os.path.exists(default_log):
             raise SystemExit(
                 f"{default_log} does not exist; set MCP_PROXY_LOG"
             )
-        out = _read_log_tail(default_log)
-    else:
-        try:
-            out = subprocess.run(
-                ["journalctl", "--user", "-u", UNIT, "--no-pager", "-n", "400"],
-                capture_output=True, text=True).stdout
-        except FileNotFoundError:
-            default_log = _default_log_path(sys.platform, CONF)
-            if not os.path.exists(default_log):
-                raise SystemExit(
-                    f"journalctl not found and {default_log} does not exist; set MCP_PROXY_LOG"
-                )
-            out = _read_log_tail(default_log)
+        return _read_log_tail(default_log)
+
+    out = ""
+    journalctl_missing = False
+    try:
+        out = subprocess.run(
+            ["journalctl", "--user", "-u", svc_unit, "--no-pager", "-n", "400"],
+            capture_output=True, text=True,
+        ).stdout or ""
+    except FileNotFoundError:
+        journalctl_missing = True
+
+    stripped = out.strip()
+    if not stripped or stripped == "-- No entries --":
+        default_log = _default_log_path(plat, cdir)
+        if os.path.exists(default_log):
+            return _read_log_tail(default_log)
+        if journalctl_missing:
+            raise SystemExit(
+                f"journalctl not found and {default_log} does not exist; set MCP_PROXY_LOG"
+            )
+    return out
+
+
+def main():
+    out = _load_log_text()
 
     params = extract_latest_authorize_params(out)
     if not params:
@@ -162,7 +204,7 @@ def main():
         params["owner_code"] = f.read().strip()
 
     data = urllib.parse.urlencode(params).encode()
-    opener = urllib.request.build_opener(_NoRedirect)
+    opener = _build_local_opener()
     req = urllib.request.Request(BASE + "/oauth/authorize", data=data,
                                  method="POST")
     try:
