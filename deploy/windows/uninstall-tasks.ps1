@@ -1,8 +1,9 @@
 $ErrorActionPreference = "Stop"
 
 $ServiceDir = Join-Path $HOME "services\mcp-auth-proxy"
+$ConfDir = if ($env:MCP_PROXY_CONF) { $env:MCP_PROXY_CONF } else { Join-Path $HOME ".config\mcp-auth-proxy" }
 
-foreach ($name in @("McpAuthProxy", "DesktopCommanderBridge")) {
+foreach ($name in @("McpAdminGui", "McpAuthProxy", "DesktopCommanderBridge")) {
     if (Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue) {
         Stop-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
         Unregister-ScheduledTask -TaskName $name -Confirm:$false
@@ -23,7 +24,7 @@ $roots = @(
     $allProcs | Where-Object {
         -not $protected.Contains([int]$_.ProcessId) -and
         $_.Name -in @("pythonw.exe", "python.exe", "powershell.exe", "wscript.exe") -and
-        $_.CommandLine -match "$escapedSvc\\(run-service\.pyw|bridge\.py|server\.py|start-(bridge|proxy)\.ps1|run-hidden\.vbs)"
+        $_.CommandLine -match "$escapedSvc\\(run-service\.pyw|bridge\.py|server\.py|admin\.py|start-(bridge|proxy)\.ps1|run-hidden\.vbs)"
     }
 )
 $toKill = New-Object 'System.Collections.Generic.HashSet[int]'
@@ -43,3 +44,5 @@ while ($queue.Count -gt 0) {
 foreach ($killPid in $toKill) {
     Stop-Process -Id $killPid -Force -ErrorAction SilentlyContinue
 }
+
+Write-Host "Preserved configuration and secrets in $ConfDir (including env and mcp_servers.json)."

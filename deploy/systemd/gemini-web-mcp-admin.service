@@ -1,0 +1,22 @@
+[Unit]
+Description=GeminiWebMCP Local Admin GUI (loopback only)
+After=network.target gemini-web-mcp-bridge.service gemini-web-mcp-proxy.service
+Wants=gemini-web-mcp-bridge.service gemini-web-mcp-proxy.service
+
+[Service]
+Type=simple
+UMask=0077
+ExecStart=/usr/bin/python3 %h/services/mcp-auth-proxy/admin.py
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONUTF8=1
+Environment=MCP_ADMIN_HOST=127.0.0.1
+Environment=MCP_ADMIN_PORT=8030
+Environment=MCP_BRIDGE_PORT=8010
+Environment=MCP_PROXY_PORT=8020
+Environment=MCP_PROXY_CONF=%h/.config/mcp-auth-proxy
+EnvironmentFile=-%h/.config/mcp-auth-proxy/env
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

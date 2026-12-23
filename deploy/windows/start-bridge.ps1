@@ -4,6 +4,28 @@ $ErrorActionPreference = "Stop"
 $ConfDir = if ($env:MCP_PROXY_CONF) { $env:MCP_PROXY_CONF } else { Join-Path $HOME ".config\mcp-auth-proxy" }
 New-Item -ItemType Directory -Force -Path $ConfDir | Out-Null
 
+# Load <MCP_PROXY_CONF>\env without overriding explicit process environment variables
+$EnvFile = Join-Path $ConfDir "env"
+if (Test-Path $EnvFile) {
+    foreach ($raw in Get-Content -Path $EnvFile -Encoding UTF8) {
+        $line = $raw.Trim()
+        if ([string]::IsNullOrEmpty($line) -or $line.StartsWith("#")) { continue }
+        if ($line.StartsWith("export ")) { $line = $line.Substring(7).TrimStart() }
+        $idx = $line.IndexOf("=")
+        if ($idx -le 0) { continue }
+        $k = $line.Substring(0, $idx).Trim()
+        $v = $line.Substring($idx + 1).Trim()
+        if ($v.Length -ge 2 -and (($v.StartsWith('"') -and $v.EndsWith('"')) -or ($v.StartsWith("'") -and $v.EndsWith("'")))) {
+            $q = $v[0]
+            $v = $v.Substring(1, $v.Length - 2)
+            if ($q -eq '"') { $v = $v.Replace('\"', '"').Replace('\\', '\') }
+        }
+        if ($k -and -not (Test-Path "Env:$k")) {
+            Set-Item -Path "Env:$k" -Value $v
+        }
+    }
+}
+
 $env:PYTHONUNBUFFERED = "1"
 $env:PYTHONUTF8 = "1"
 $env:MCP_PROXY_CONF = $ConfDir
@@ -14,30 +36,59 @@ if (-not $env:MCP_CHILD_IDLE_TTL) { $env:MCP_CHILD_IDLE_TTL = "300" }
 
 $BridgePy = Join-Path $PSScriptRoot "bridge.py"
 $LogFile = Join-Path $ConfDir "bridge.log"
-$env:MCP_LOG_FILE = $LogFile
+if (-not $env:MCP_LOG_FILE) { $env:MCP_LOG_FILE = $LogFile }
 
-# Prefer py launcher; resolve real python.exe so there is no py.exe hop and
+# Prefer py launcher; resolve real python.exe (3.9+) so there is no py.exe hop and
 # AssignProcessToJobObject runs well before bridge.py spawns desktop-commander.
+$PyExe = $null
+$CmdArgs = '"' + $BridgePy + '"'
 $PyLauncher = Get-Command py -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
 if ($PyLauncher) {
-    $ResolvedPy = (& $PyLauncher.Source -3 -c "import sys; print(sys.executable)" 2>$null | Select-Object -First 1)
-    if ($ResolvedPy -and (Test-Path $ResolvedPy.Trim())) {
-        $PyExe = $ResolvedPy.Trim()
-        $CmdArgs = '"' + $BridgePy + '"'
-    } else {
-        $PyExe = $PyLauncher.Source
-        $CmdArgs = '-3 "' + $BridgePy + '"'
+    & $PyLauncher.Source -3 -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 9) else 1)" 2>$null | Out-Null
+    if ($LASTEXITCODE -eq 0) {
+        $ResolvedPy = (& $PyLauncher.Source -3 -c "import sys; print(sys.executable)" 2>$null | Select-Object -First 1)
+        if ($ResolvedPy -and (Test-Path $ResolvedPy.Trim())) {
+            $PyExe = $ResolvedPy.Trim()
+        } else {
+            $PyExe = $PyLauncher.Source
+            $CmdArgs = '-3 "' + $BridgePy + '"'
+        }
     }
-} else {
-    $PyBin = Get-Command python -All -CommandType Application -ErrorAction SilentlyContinue |
-        Where-Object { $_.Source -notlike "*\WindowsApps\*" } |
-        Select-Object -First 1
-    if (-not $PyBin) {
-        [Console]::Error.WriteLine("Python 3.9+ not found (Microsoft Store stub in WindowsApps was skipped).")
+}
+if (-not $PyExe) {
+    $PyBins = @(
+        Get-Command python -All -CommandType Application -ErrorAction SilentlyContinue |
+            Where-Object { $_.Source -notlike "*\WindowsApps\*" }
+    )
+    foreach ($PyBin in $PyBins) {
+        & $PyBin.Source -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 9) else 1)" 2>$null | Out-Null
+        if ($LASTEXITCODE -eq 0) {
+            $PyExe = $PyBin.Source
+            break
+        }
+    }
+}
+if (-not $PyExe) {
+    [Console]::Error.WriteLine("Python 3.9+ not found (Microsoft Store stub in WindowsApps was skipped).")
+    exit 1
+}
+
+# Verify Node 20+ / npx only when MCP_CHILD_CMD is unset and mcp_servers.json is absent
+$RegistryFile = Join-Path $ConfDir "mcp_servers.json"
+if ([string]::IsNullOrWhiteSpace($env:MCP_CHILD_CMD) -and -not (Test-Path $RegistryFile)) {
+    $nodeCmd = Get-Command node -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    $npxCmd = Get-Command npx -ErrorAction SilentlyContinue | Select-Object -First 1
+    $nodeOk = $false
+    if ($nodeCmd -and $npxCmd) {
+        $nodeVer = (& $nodeCmd.Source -v 2>$null | Select-Object -First 1)
+        if ($nodeVer -and $nodeVer.Trim() -match '^v(\d+)' -and [int]$Matches[1] -ge 20) {
+            $nodeOk = $true
+        }
+    }
+    if (-not $nodeOk) {
+        [Console]::Error.WriteLine("Node.js 20+ and npx are required when MCP_CHILD_CMD and mcp_servers.json are unset.")
         exit 1
     }
-    $PyExe = $PyBin.Source
-    $CmdArgs = '"' + $BridgePy + '"'
 }
 
 # Bind the Python process tree to a Win32 Job Object with KILL_ON_JOB_CLOSE
