@@ -114,6 +114,7 @@ def _build_servers_summary(
                 "enabled": spec.enabled,
                 "is_default": spec.id == snap.default_server,
                 "pool_size": spec.pool.pool_size,
+                "session_isolation": spec.pool.isolation,
                 "endpoint_path": f"/mcp/{spec.id}",
                 "description": spec.description,
                 "host_alias": spec.host_alias,
