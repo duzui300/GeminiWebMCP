@@ -1091,7 +1091,7 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
             tokens_count = len(p_data.get("tokens", []))
         else:
             # Check plain /healthz to distinguish unreachable vs auth mismatch
-            hz_status, _, hz_err = _loopback_http_request(
+            hz_status, _, _, hz_err = _loopback_http_request(
                 self.server.proxy_port, "GET", "/healthz", timeout=2.0
             )
             if hz_err is None and hz_status == 200:
