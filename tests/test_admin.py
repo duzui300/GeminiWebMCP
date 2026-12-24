@@ -459,7 +459,19 @@ class TestAdminServer(unittest.TestCase):
     # ---- 2. Security headers & static asset CSP hygiene ----
 
     def test_security_headers_and_zero_external_static_assets(self):
-        for path in ("/", "/static/app.css", "/static/app.js", "/api/auth/session"):
+        js_modules = (
+            "state.js",
+            "api.js",
+            "auth.js",
+            "overview.js",
+            "logs.js",
+            "servers.js",
+            "oauth.js",
+            "tester.js",
+        )
+        static_js_paths = ("/static/app.js",) + tuple(f"/static/js/{m}" for m in js_modules)
+
+        for path in ("/", "/static/app.css", "/api/auth/session") + static_js_paths:
             status, hdrs, _ = self._req("GET", path)
             self.assertEqual(status, 200, f"GET {path} failed")
             self.assertEqual(hdrs.get("content-security-policy"), "default-src 'self'")
@@ -468,8 +480,27 @@ class TestAdminServer(unittest.TestCase):
             self.assertEqual(hdrs.get("referrer-policy"), "no-referrer")
             self.assertEqual(hdrs.get("cache-control"), "no-store")
 
+        for path in static_js_paths:
+            for method in ("GET", "HEAD"):
+                status, hdrs, body = self._req(method, path)
+                self.assertEqual(status, 200, f"{method} {path} failed")
+                self.assertEqual(
+                    hdrs.get("content-type"),
+                    "application/javascript; charset=utf-8",
+                    f"{method} {path} wrong MIME type",
+                )
+                if method == "HEAD":
+                    self.assertEqual(body, b"")
+
         static_dir = os.path.join(_SRC_DIR, "admin_static")
-        for fname in ("index.html", "app.css", "app.js"):
+        js_dir = os.path.join(static_dir, "js")
+        disk_js_files = sorted(f for f in os.listdir(js_dir) if f.endswith(".js"))
+        self.assertEqual(set(disk_js_files), set(js_modules))
+
+        scan_files = ["index.html", "app.css", "app.js"] + [
+            os.path.join("js", fname) for fname in disk_js_files
+        ]
+        for fname in scan_files:
             with open(os.path.join(static_dir, fname), "r", encoding="utf-8") as f:
                 content = f.read()
             self.assertNotIn("fonts.googleapis.com", content)
@@ -477,11 +508,23 @@ class TestAdminServer(unittest.TestCase):
             self.assertNotIn("cdn.", content)
             self.assertNotIn("https://", content)
             if fname == "index.html":
-                # Zero inline <script> blocks (only external src="/static/app.js")
+                # Zero inline <script> blocks (only external type="module" src="/static/app.js")
                 inline_scripts = re.findall(r"<script(?![^>]*\bsrc=)[^>]*>", content, re.I)
                 self.assertEqual(inline_scripts, [])
+                self.assertIn('<script type="module" src="/static/app.js"></script>', content)
                 # Zero inline style= attributes
                 self.assertIsNone(re.search(r'\bstyle\s*=', content, re.I))
+
+    def test_static_asset_allowlist_and_traversal_rejected(self):
+        for bad_path in (
+            "/static/js/../admin.py",
+            "/static/js/%2e%2e/admin.py",
+            "/static/../admin.py",
+            "/static/js/unknown.js",
+            "/static/unknown.txt",
+        ):
+            status, _, _ = self._req("GET", bad_path)
+            self.assertIn(status, (403, 404), f"Expected 403/404 for {bad_path}, got {status}")
 
     # ---- 3. Host, Tunnel headers, Origin, CSRF, Session Auth ----
 
