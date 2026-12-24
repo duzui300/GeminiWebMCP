@@ -25,7 +25,7 @@ try:
 except ImportError:
     from ..common.net import ct_eq as _ct_eq  # type: ignore[no-redef]
 
-from . import config, store
+from . import config, origin as origin_mod, store
 
 _RegistryError: Type[Exception] = (
     _registry_mod.RegistryError if _registry_mod is not None else RuntimeError
@@ -45,48 +45,9 @@ _RESERVED_SERVER_IDS: frozenset[str] = (
 )
 
 
-class _FallbackAuthConfig:
-    __slots__ = ("scopes",)
-
-    def __init__(self, scopes: Sequence[str]) -> None:
-        self.scopes: Tuple[str, ...] = tuple(scopes)
-
-
-class _FallbackServerSpec:
-    __slots__ = ("id", "enabled", "auth", "synthetic")
-
-    def __init__(self, server_id: str, scopes: Sequence[str]) -> None:
-        self.id: str = server_id
-        self.enabled: bool = True
-        self.auth: _FallbackAuthConfig = _FallbackAuthConfig(scopes)
-        self.synthetic: bool = True
-
-
-class _FallbackRegistrySnapshot:
-    """Single-server fallback snapshot used when registry.py is unavailable."""
-
-    def __init__(self) -> None:
-        self.default_server: str = "default"
-        self.synthetic: bool = True
-        self._default_spec: _FallbackServerSpec = _FallbackServerSpec("default", config.SCOPES)
-        self.servers: dict[str, _FallbackServerSpec] = {"default": self._default_spec}
-
-    def get_server(
-        self,
-        server_id: str,
-        *,
-        enabled_only: bool = False,
-    ) -> Optional[_FallbackServerSpec]:
-        spec = self.servers.get(server_id)
-        if spec is None or (enabled_only and not spec.enabled):
-            return None
-        return spec
-
-    def get_default_server(self) -> _FallbackServerSpec:
-        return self._default_spec
-
-    def list_enabled_servers(self) -> Tuple[_FallbackServerSpec, ...]:
-        return (self._default_spec,)
+_FallbackAuthConfig = origin_mod._FallbackAuthConfig
+_FallbackServerSpec = origin_mod._FallbackServerSpec
+_FallbackRegistrySnapshot = origin_mod._FallbackRegistrySnapshot
 
 
 class _McpRoute:
@@ -124,92 +85,154 @@ def _load_registry_readonly() -> Any:
     return _FallbackRegistrySnapshot()
 
 
-def _resolve_mcp_route(path: str) -> Optional[_McpRoute]:
-    """Resolve /mcp or /mcp/<id> to an _McpRoute, or None if invalid/unknown/disabled."""
-    public_base = str(config.get_setting("PUBLIC_BASE"))
-    resource_url = str(config.get_setting("RESOURCE_URL"))
+def _resolve_primary_mcp_route(
+    path: str,
+    base_url: str,
+    res_url: str,
+) -> Tuple[Optional[_McpRoute], Optional[str]]:
     upstream_cfg = str(config.get_setting("UPSTREAM_PATH"))
     if path == "/mcp":
         snap = _load_registry_readonly()
+        if origin_mod.is_aggregate_mode_active(snap):
+            return _McpRoute(
+                server_id="aggregate",
+                is_default=True,
+                resource=res_url,
+                metadata_url=f"{base_url}/.well-known/oauth-protected-resource",
+                upstream_path="/mcp",
+                scopes=origin_mod.union_enabled_scopes(snap),
+            ), None
         spec = snap.get_default_server()
         upstream_path = (
-            upstream_cfg
-            if (snap.synthetic or upstream_cfg != "/mcp")
-            else f"/mcp/{spec.id}"
+            upstream_cfg if (snap.synthetic or upstream_cfg != "/mcp") else f"/mcp/{spec.id}"
         )
         return _McpRoute(
-            server_id=spec.id,
-            is_default=True,
-            resource=resource_url,
-            metadata_url=f"{public_base}/.well-known/oauth-protected-resource",
-            upstream_path=upstream_path,
-            scopes=spec.auth.scopes,
-        )
+            server_id=spec.id, is_default=True, resource=res_url,
+            metadata_url=f"{base_url}/.well-known/oauth-protected-resource",
+            upstream_path=upstream_path, scopes=spec.auth.scopes,
+        ), None
     if path.startswith("/mcp/"):
         server_id = path[len("/mcp/"):]
         if not _is_valid_server_id(server_id):
-            return None
+            return None, "invalid_server_id"
         snap = _load_registry_readonly()
-        spec = snap.get_server(server_id, enabled_only=True)
-        if spec is None:
-            return None
-        return _McpRoute(
-            server_id=spec.id,
-            is_default=False,
-            resource=f"{public_base}/mcp/{spec.id}",
-            metadata_url=f"{public_base}/.well-known/oauth-protected-resource/mcp/{spec.id}",
-            upstream_path=f"/mcp/{spec.id}",
-            scopes=spec.auth.scopes,
-        )
-    return None
+        spec = snap.get_server(server_id, enabled_only=False)
+        if spec is not None:
+            if not spec.enabled:
+                return None, "disabled_server"
+            return _McpRoute(
+                server_id=spec.id, is_default=False, resource=f"{base_url}/mcp/{spec.id}",
+                metadata_url=f"{base_url}/.well-known/oauth-protected-resource/mcp/{spec.id}",
+                upstream_path=f"/mcp/{spec.id}", scopes=spec.auth.scopes,
+            ), None
+        b_scopes, b_reason = origin_mod.resolve_bundle(snap, server_id)
+        if b_scopes is not None:
+            return _McpRoute(
+                server_id=server_id, is_default=False, resource=f"{base_url}/mcp/{server_id}",
+                metadata_url=f"{base_url}/.well-known/oauth-protected-resource/mcp/{server_id}",
+                upstream_path=f"/mcp/{server_id}", scopes=b_scopes,
+            ), None
+        return None, b_reason or "unknown_server"
+    return None, None
 
 
-def _resolve_protected_resource_route(path: str) -> Optional[_McpRoute]:
-    """Resolve RFC 9728 protected-resource metadata paths to an _McpRoute, or None."""
+def _resolve_mcp_route_with_reason(
+    path: str,
+    origin: Optional[origin_mod._RequestOrigin] = None,
+) -> Tuple[Optional[_McpRoute], Optional[str]]:
+    """Resolve /mcp or /mcp/<id> to (_McpRoute, None) or (None, failure_reason)."""
+    if origin is not None and origin.is_subdomain:
+        if path == "/mcp" and origin.server_id and origin.upstream_path:
+            return _McpRoute(
+                server_id=origin.server_id,
+                is_default=True,
+                resource=origin.default_resource,
+                metadata_url=f"{origin.base_url}/.well-known/oauth-protected-resource",
+                upstream_path=origin.upstream_path,
+                scopes=origin.scopes or config.SCOPES,
+            ), None
+        if path.startswith("/mcp/"):
+            return None, "cross_server_not_allowed"
+        return None, None
+    base_url = origin.base_url if origin is not None else str(config.get_setting("PUBLIC_BASE"))
+    res_url = origin.default_resource if origin is not None else str(config.get_setting("RESOURCE_URL"))
+    return _resolve_primary_mcp_route(path, base_url, res_url)
+
+
+def _resolve_mcp_route(
+    path: str,
+    origin: Optional[origin_mod._RequestOrigin] = None,
+) -> Optional[_McpRoute]:
+    """Resolve /mcp or /mcp/<id> to an _McpRoute, or None if invalid/unknown/disabled."""
+    route, _ = _resolve_mcp_route_with_reason(path, origin=origin)
+    return route
+
+
+def _call_route_resolver(
+    path: str,
+    origin: Optional[origin_mod._RequestOrigin] = None,
+) -> Optional[_McpRoute]:
     resolver = config.resolve_attr("_resolve_mcp_route", _resolve_mcp_route)
+    if origin is None:
+        return resolver(path)
+    try:
+        return resolver(path, origin=origin)
+    except TypeError:
+        return resolver(path)
+
+
+def _resolve_protected_resource_route(
+    path: str,
+    origin: Optional[origin_mod._RequestOrigin] = None,
+) -> Optional[_McpRoute]:
+    """Resolve RFC 9728 protected-resource metadata paths to an _McpRoute, or None."""
     if path in (
         "/.well-known/oauth-protected-resource",
         "/.well-known/oauth-protected-resource/mcp",
     ):
-        return resolver("/mcp")
+        return _call_route_resolver("/mcp", origin=origin)
     prefix = "/.well-known/oauth-protected-resource/mcp/"
     if path.startswith(prefix):
+        if origin is not None and origin.is_subdomain:
+            return None
         server_id = path[len(prefix):]
-        return resolver(f"/mcp/{server_id}")
+        return _call_route_resolver(f"/mcp/{server_id}", origin=origin)
     return None
 
 
-def _resolve_target_resource(raw_resource: Any) -> Optional[_McpRoute]:
+def _resolve_target_resource(
+    raw_resource: Any,
+    origin: Optional[origin_mod._RequestOrigin] = None,
+) -> Optional[_McpRoute]:
     """Validate and normalize an RFC 8707 resource indicator to an _McpRoute, or None."""
-    resolver = config.resolve_attr("_resolve_mcp_route", _resolve_mcp_route)
     if raw_resource is None or raw_resource == "":
-        return resolver("/mcp")
+        return _call_route_resolver("/mcp", origin=origin)
     if not isinstance(raw_resource, str):
         return None
     cleaned = raw_resource.strip()
     if not cleaned:
-        return resolver("/mcp")
+        return _call_route_resolver("/mcp", origin=origin)
     try:
         u = urllib.parse.urlsplit(cleaned)
         _ = u.port
     except ValueError:
         return None
-    if (
-        u.scheme.lower() != "https"
-        or u.query
-        or u.fragment
-        or u.username is not None
-        or u.password is not None
-    ):
-        return None
-    pub = urllib.parse.urlsplit(str(config.get_setting("PUBLIC_BASE")))
-    if u.netloc.lower() != pub.netloc.lower():
+    if u.scheme.lower() != "https" or u.query or u.fragment or u.username is not None or u.password is not None:
         return None
     norm_path = u.path.rstrip("/")
-    if norm_path in ("", "/mcp"):
-        return resolver("/mcp")
-    if norm_path.startswith("/mcp/"):
-        return resolver(norm_path)
+    target_path = "/mcp" if norm_path in ("", "/mcp") else (norm_path if norm_path.startswith("/mcp/") else "")
+    if not target_path:
+        return None
+    if origin is not None:
+        if u.netloc.lower() != urllib.parse.urlsplit(origin.base_url).netloc.lower():
+            return None
+        return _call_route_resolver(target_path, origin=origin)
+    if u.netloc.lower() == urllib.parse.urlsplit(str(config.get_setting("PUBLIC_BASE"))).netloc.lower():
+        return _call_route_resolver(target_path)
+    if u.port is None and u.hostname and target_path == "/mcp":
+        sub_origin = origin_mod.resolve_subdomain_origin(u.hostname)
+        if sub_origin is not None:
+            return _call_route_resolver("/mcp", origin=sub_origin)
     return None
 
 
@@ -319,11 +342,11 @@ def _check_mcp_auth(
     handler: Any,
     expected_resource: Optional[str] = None,
     allowed_scopes: Optional[Sequence[str]] = None,
-) -> Tuple[bool, Optional[str], Set[str]]:
-    """Return (ok, client_id_or_master, scopes_set)."""
+) -> Tuple[bool, Optional[str], Set[str], Optional[str]]:
+    """Return (ok, client_id_or_master, scopes_set, failure_reason)."""
     token = _bearer_from_headers(handler.headers)
     if not token:
-        return False, None, set()
+        return False, None, set(), "missing_token"
     target_resource = (
         str(config.get_setting("RESOURCE_URL"))
         if expected_resource is None
@@ -337,19 +360,22 @@ def _check_mcp_auth(
         master_scopes = set(config.SCOPES)
         if allowed_scopes:
             master_scopes |= set(allowed_scopes)
-        return True, "master", master_scopes
+        return True, "master", master_scopes, None
     with store._lock:
         data = store._load_store_readonly()
         rec = data["access"].get(token)
-        if rec and rec.get("exp", 0) >= time.time():
-            if store._record_resource(rec) != target_resource:
-                return False, None, set()
-            return (
-                True,
-                rec.get("client_id", "?"),
-                _parse_scopes(rec.get("scope", ""), allowed_scopes=allowed_scopes),
-            )
-    return False, None, set()
+        if rec is None:
+            return False, None, set(), "invalid_token"
+        if rec.get("exp", 0) < time.time():
+            return False, None, set(), "token_expired"
+        if store._record_resource(rec) != target_resource:
+            return False, None, set(), "wrong_resource"
+        return (
+            True,
+            rec.get("client_id", "?"),
+            _parse_scopes(rec.get("scope", ""), allowed_scopes=allowed_scopes),
+            None,
+        )
 
 
 def _has_non_identity_encoding(headers: Any) -> bool:

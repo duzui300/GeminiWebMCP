@@ -14,7 +14,7 @@ try:
 except ImportError:
     from ..common.net import ct_eq as _ct_eq  # type: ignore[no-redef]
 
-from . import config, routing, security, store
+from . import config, origin as origin_mod, routing, security, store
 
 
 def _esc(val: Optional[str]) -> str:
@@ -186,9 +186,14 @@ def _send_consent_html(handler: Any, page: bytes, redirect_uri: str) -> None:
     handler.wfile.write(page)
 
 
-def handle_authorize_form(handler: Any, parsed: urllib.parse.ParseResult) -> None:
+def handle_authorize_form(
+    handler: Any,
+    parsed: urllib.parse.ParseResult,
+    req_origin: Optional[origin_mod._RequestOrigin] = None,
+) -> None:
     """Validate GET /oauth/authorize parameters, create pending request, and render consent HTML."""
-    if not security._valid_authorize_origin(handler):
+    resolved = req_origin if req_origin is not None else origin_mod._resolve_request_context(handler)
+    if not security._valid_authorize_origin(handler, req_origin=resolved):
         return security._send_json(handler, 403, {"error": "forbidden_origin"})
     q = urllib.parse.parse_qs(parsed.query)
     client_id = (q.get("client_id") or [""])[0]
@@ -209,7 +214,7 @@ def handle_authorize_form(handler: Any, parsed: urllib.parse.ParseResult) -> Non
         })
     if redirect_uri not in cli_redirects:
         return security._send_json(handler, 400, {"error": "invalid_redirect_uri"})
-    route = routing._resolve_target_resource(resource)
+    route = routing._resolve_target_resource(resource, origin=resolved)
     if route is None:
         return security._send_json(handler, 400, {"error": "invalid_target"})
     scope_input = raw_scope if "scope" in q else " ".join(route.scopes)
@@ -242,9 +247,14 @@ def handle_authorize_form(handler: Any, parsed: urllib.parse.ParseResult) -> Non
     _send_consent_html(handler, page, redirect_uri)
 
 
-def handle_authorize_status(handler: Any, parsed: urllib.parse.ParseResult) -> None:
+def handle_authorize_status(
+    handler: Any,
+    parsed: urllib.parse.ParseResult,
+    req_origin: Optional[origin_mod._RequestOrigin] = None,
+) -> None:
     """Handle GET /oauth/authorize/status?id=... polling for pending approvals."""
-    if not security._valid_authorize_origin(handler):
+    resolved = req_origin if req_origin is not None else origin_mod._resolve_request_context(handler)
+    if not security._valid_authorize_origin(handler, req_origin=resolved):
         return security._send_json(handler, 403, {"error": "forbidden_origin"})
     q = urllib.parse.parse_qs(parsed.query)
     req_id = (q.get("id") or [""])[0].strip()
@@ -367,9 +377,13 @@ def _issue_approved_code(
     return dest, None
 
 
-def handle_authorize_submit(handler: Any) -> None:
+def handle_authorize_submit(
+    handler: Any,
+    req_origin: Optional[origin_mod._RequestOrigin] = None,
+) -> None:
     """Handle POST /oauth/authorize approval submission and redirect with authorization code."""
-    if not security._valid_authorize_origin(handler):
+    resolved = req_origin if req_origin is not None else origin_mod._resolve_request_context(handler)
+    if not security._valid_authorize_origin(handler, req_origin=resolved):
         return security._send_json(handler, 403, {"error": "forbidden_origin"})
     raw, err = handler._body(max_bytes=int(config.get_setting("FORM_MAX_BYTES")))
     if raw is None:
@@ -383,7 +397,7 @@ def handle_authorize_submit(handler: Any) -> None:
     challenge, method, resource = (
         g("code_challenge"), g("code_challenge_method") or "S256", g("resource")
     )
-    route = routing._resolve_target_resource(resource)
+    route = routing._resolve_target_resource(resource, origin=resolved)
     if route is None:
         return security._send_json(handler, 400, {"error": "invalid_target"})
     scope_input = g("scope") if "scope" in form else " ".join(route.scopes)

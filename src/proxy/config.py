@@ -98,6 +98,9 @@ REGISTRY_FILE: str = ""
 PUBLIC_HOST: str = "mcp.example.com"
 PUBLIC_BASE: str = "https://mcp.example.com"
 RESOURCE_URL: str = "https://mcp.example.com/mcp"
+PUBLIC_BASE_DOMAIN: str = ""
+TRUST_FORWARDED_HOST: bool = False
+AGGREGATE_MODE: str = ""
 
 ACCESS_TTL: int = 30 * 86400
 REFRESH_TTL: int = 0
@@ -131,6 +134,7 @@ CONFIG_NAMES: Tuple[str, ...] = (
     "CONF_DIR", "MASTER_BEARER_FILE", "OWNER_CODE_FILE", "COOKIE_SECRET_FILE",
     "BRIDGE_TOKEN_FILE", "STORE_FILE", "REGISTRY_FILE",
     "PUBLIC_HOST", "PUBLIC_BASE", "RESOURCE_URL",
+    "PUBLIC_BASE_DOMAIN", "TRUST_FORWARDED_HOST", "AGGREGATE_MODE",
     "SCOPES", "MCP_READ_ONLY_METHODS",
     "ACCESS_TTL", "REFRESH_TTL", "REFRESH_ROTATE",
     "CODE_TTL", "PENDING_TTL", "MAX_PENDING_REQUESTS", "CSRF_TTL",
@@ -169,6 +173,11 @@ def _parse_network_and_paths(env_map: Mapping[str, str]) -> Dict[str, Any]:
         env_map.get("MCP_PUBLIC_HOST", "mcp.example.com").strip() or "mcp.example.com"
     ).lower().rstrip(".")
     pub_base = f"https://{pub_host}"
+    pub_base_domain = (
+        env_map.get("MCP_PUBLIC_BASE_DOMAIN", "").strip().lower().rstrip(".")
+    )
+    trust_xfh = env_map.get("MCP_TRUST_FORWARDED_HOST", "0").strip() == "1"
+    agg_mode = env_map.get("MCP_AGGREGATE_MODE", "").strip().lower()
     return {
         "LISTEN_HOST": env_map.get("MCP_PROXY_HOST", "127.0.0.1").strip() or "127.0.0.1",
         "LISTEN_PORT": _env_int("MCP_PROXY_PORT", 8020, minimum=1, maximum=65535, env=env_map),
@@ -188,6 +197,9 @@ def _parse_network_and_paths(env_map: Mapping[str, str]) -> Dict[str, Any]:
         "PUBLIC_HOST": pub_host,
         "PUBLIC_BASE": pub_base,
         "RESOURCE_URL": f"{pub_base}/mcp",
+        "PUBLIC_BASE_DOMAIN": pub_base_domain,
+        "TRUST_FORWARDED_HOST": trust_xfh,
+        "AGGREGATE_MODE": agg_mode,
     }
 
 

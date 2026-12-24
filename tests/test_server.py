@@ -434,7 +434,9 @@ class ServerUnitTests(unittest.TestCase):
         call_payload = json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "x"}}).encode("utf-8")
         st, resp_hdrs, body = self._req("POST", "/mcp", body=call_payload, headers=read_hdrs)
         self.assertEqual(st, 403)
-        self.assertEqual(json.loads(body)["error"], "insufficient_scope")
+        err_obj = json.loads(body)["error"]
+        self.assertEqual(err_obj["code"], -32003)
+        self.assertEqual(err_obj["data"]["reason"], "insufficient_scope")
         self.assertIn('error="insufficient_scope"', resp_hdrs.get("www-authenticate", ""))
 
         # Master bearer (has mcp:write) succeeds on tools/call
@@ -858,7 +860,7 @@ class ServerUnitTests(unittest.TestCase):
         }).encode("utf-8")
         st, _, body = self._req("POST", "/mcp", body=bom_write, headers=read_hdrs)
         self.assertEqual(st, 403)
-        self.assertEqual(json.loads(body)["error"], "insufficient_scope")
+        self.assertEqual(json.loads(body)["error"]["data"]["reason"], "insufficient_scope")
 
         # UTF-8 BOM + read-only ping is parsed cleanly and allowed.
         bom_ping = b"\xef\xbb\xbf" + json.dumps({
@@ -874,14 +876,14 @@ class ServerUnitTests(unittest.TestCase):
         gz_hdrs = dict(read_hdrs, **{"Content-Encoding": "gzip"})
         st, _, body = self._req("POST", "/mcp", body=gz_write, headers=gz_hdrs)
         self.assertEqual(st, 403)
-        self.assertEqual(json.loads(body)["error"], "insufficient_scope")
+        self.assertEqual(json.loads(body)["error"]["data"]["reason"], "insufficient_scope")
 
         gz_ping = gzip.compress(json.dumps({
             "jsonrpc": "2.0", "id": 4, "method": "ping",
         }).encode("utf-8"))
         st, _, body = self._req("POST", "/mcp", body=gz_ping, headers=gz_hdrs)
         self.assertEqual(st, 403)
-        self.assertEqual(json.loads(body)["error"], "insufficient_scope")
+        self.assertEqual(json.loads(body)["error"]["data"]["reason"], "insufficient_scope")
 
         # Tokens with mcp:write still succeed with Content-Encoding: gzip.
         write_gz_hdrs = {
@@ -896,7 +898,7 @@ class ServerUnitTests(unittest.TestCase):
         for bad_payload in (b"{not-valid-json", b"\xff\xfe\x00", b"123", b'["ping"]'):
             st, _, body = self._req("POST", "/mcp", body=bad_payload, headers=read_hdrs)
             self.assertEqual(st, 403, f"expected 403 for payload {bad_payload!r}")
-            self.assertEqual(json.loads(body)["error"], "insufficient_scope")
+            self.assertEqual(json.loads(body)["error"]["data"]["reason"], "insufficient_scope")
 
     def test_grant_refresh_scope_narrowing_and_widening_rejection(self):
         """RFC 6749 §6: refresh_token allows narrowing, preserves omitted scope, rejects widening/unknown."""
@@ -962,7 +964,7 @@ class ServerUnitTests(unittest.TestCase):
             headers=narrow_hdrs,
         )
         self.assertEqual(st_call, 403)
-        self.assertEqual(json.loads(call_body)["error"], "insufficient_scope")
+        self.assertEqual(json.loads(call_body)["error"]["data"]["reason"], "insufficient_scope")
 
         # Unknown or whitespace-only scope is rejected with invalid_scope.
         for bad_scope in ("mcp:read admin:all", "   "):
@@ -1684,7 +1686,7 @@ class ServerUnitTests(unittest.TestCase):
         self.assertEqual(st, 200)
         st, _, body = self._req("POST", "/mcp/notes", body=call_body, headers=notes_hdrs)
         self.assertEqual(st, 403)
-        self.assertEqual(json.loads(body)["error"], "insufficient_scope")
+        self.assertEqual(json.loads(body)["error"]["data"]["reason"], "insufficient_scope")
 
         # Master bearer acts as explicit admin override even on restricted-scope servers
         st, _, _ = self._req(
@@ -1796,7 +1798,8 @@ class ServerUnitTests(unittest.TestCase):
         self.assertEqual(page1["entries"][0]["level"], "INFO")
         self.assertTrue(page1["entries"][0]["ts"].endswith("Z"))
         self.assertEqual(page1["entries"][0]["message"], "normal event alpha")
-        self.assertEqual(page1["entries"][1]["message"], "[redacted]")
+        self.assertIn("[REDACTED]", page1["entries"][1]["message"])
+        self.assertNotIn("super_secret_token_123", page1["entries"][1]["message"])
 
         st2, _, body2 = self._req(
             "GET", f"/internal/logs?after={page1['next_seq']}&limit=10",
@@ -1805,7 +1808,8 @@ class ServerUnitTests(unittest.TestCase):
         self.assertEqual(st2, 200)
         page2 = json.loads(body2)
         self.assertEqual(len(page2["entries"]), 3)
-        self.assertEqual(page2["entries"][0]["message"], "[redacted]")
+        self.assertIn("[REDACTED]", page2["entries"][0]["message"])
+        self.assertNotIn("mcp_at_should_never_leak_999", page2["entries"][0]["message"])
         self.assertEqual(page2["entries"][1]["message"], "ctrl\\x00line\\x0d\\x0abreak")
         self.assertEqual(len(page2["entries"][2]["message"]), self.server_mod.LOG_RING_MAX_LINE_LEN)
 
@@ -2216,16 +2220,23 @@ class ServerUnitTests(unittest.TestCase):
             w.start()
         self.assertTrue(entered.wait(timeout=5), "Expected 2 concurrent connections")
 
-        # 3rd concurrent connection exceeds max_connections=2 and is closed immediately
-        rejected = False
-        try:
-            with socket.create_connection(("127.0.0.1", port), timeout=2) as s:
-                s.settimeout(2)
-                s.sendall(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
-                rejected = (s.recv(4096) == b"")
-        except OSError:
-            rejected = True
-        self.assertTrue(rejected, "3rd connection should be rejected at MAX_CONNECTIONS cap")
+        # 3rd concurrent connection exceeds max_connections=2 and receives HTTP 503 + Retry-After + JSON
+        raw_503 = b""
+        with socket.create_connection(("127.0.0.1", port), timeout=2) as s:
+            s.settimeout(2)
+            s.sendall(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            while True:
+                part = s.recv(4096)
+                if not part:
+                    break
+                raw_503 += part
+        self.assertIn(b"503 Service Unavailable", raw_503)
+        self.assertIn(b"Retry-After:", raw_503)
+        _, _, body_503 = raw_503.partition(b"\r\n\r\n")
+        parsed_503 = json.loads(body_503.decode("utf-8"))
+        self.assertEqual(parsed_503["error"], "server_busy")
+        self.assertTrue(parsed_503["retryable"])
+        self.assertIn("hint", parsed_503)
 
         release.set()
         for w in workers:
@@ -2590,8 +2601,8 @@ class ServerUnitTests(unittest.TestCase):
         self.assertNotIn("\u2028", sanitized)
         self.assertNotIn("\u2029", sanitized)
 
-        # Secret redaction and length cap
-        self.assertEqual(sm._sanitize_log_message("owner_code=mysecret"), "[redacted]")
+        # Secret redaction and length cap (value-scoped)
+        self.assertEqual(sm._sanitize_log_message("owner_code=mysecret"), "owner_code=[REDACTED]")
         self.assertEqual(len(sm._sanitize_log_message("A" * 500, max_len=64)), 64)
 
         buf = io.StringIO()

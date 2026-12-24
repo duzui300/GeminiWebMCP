@@ -5,10 +5,23 @@ Python 3.9+ standard library only.
 from __future__ import annotations
 
 import http.client
+import time
 import urllib.parse
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Set, Tuple
 
-from . import config, routing, security, store
+from . import config, errors, log_summary, origin as origin_mod, routing, security, store
+
+_MCP_CORS_HEADERS: Dict[str, str] = {
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Expose-Headers": "WWW-Authenticate, Mcp-Session-Id",
+}
+
+
+def _unpack_auth_result(res: Tuple[Any, ...]) -> Tuple[bool, Optional[str], Set[str], Optional[str]]:
+    if len(res) == 4:
+        return bool(res[0]), res[1], res[2], res[3]
+    ok, who, scopes = res[0], res[1], res[2]
+    return bool(ok), who, scopes, (None if ok else "invalid_token")
 
 
 def read_request_body(
@@ -112,39 +125,44 @@ def _send_empty_head(
 
 def handle_head(handler: Any) -> None:
     """Handle HEAD requests for /healthz and /mcp[/<id>]."""
-    if not security._valid_host(handler):
-        return _send_empty_head(handler, 403)
     try:
         path = urllib.parse.urlparse(handler.path).path
     except ValueError:
         return _send_empty_head(handler, 400)
+    if path.startswith("/internal/"):
+        rejected = security._check_internal_admin_request(handler)
+        return _send_empty_head(handler, rejected[0] if rejected is not None else 405)
+    try:
+        req_origin = origin_mod._resolve_request_context(handler)
+    except routing._RegistryError as e:
+        security._log(f"{security._client_ip(handler)} registry error: {e}")
+        return _send_empty_head(handler, 500)
+    if req_origin is None:
+        return _send_empty_head(handler, 403)
     if path == "/healthz":
         handler.send_response(200)
         handler.send_header("Content-Type", "text/plain")
         handler.send_header("Content-Length", "2")
         handler.end_headers()
         return
-    resolve_route = config.resolve_attr("_resolve_mcp_route", routing._resolve_mcp_route)
     try:
-        route = resolve_route(path)
+        route = routing._call_route_resolver(path, origin=req_origin)
     except routing._RegistryError as e:
-        security._log(f"{handler.address_string()} registry error: {e}")
+        security._log(f"{security._client_ip(handler)} registry error: {e}")
         return _send_empty_head(handler, 500)
     if route is None:
         return _send_empty_head(handler, 404)
     check_auth = config.resolve_attr("_check_mcp_auth", routing._check_mcp_auth)
     try:
-        ok, who, scopes = check_auth(
-            handler, expected_resource=route.resource, allowed_scopes=route.scopes
+        ok, who, scopes, _ = _unpack_auth_result(
+            check_auth(handler, expected_resource=route.resource, allowed_scopes=route.scopes)
         )
     except store.StoreCorruptError as e:
-        security._log(f"{handler.address_string()} store error: {e}")
+        security._log(f"{security._client_ip(handler)} store error: {e}")
         return _send_empty_head(handler, 500)
     if not ok:
         return _send_empty_head(
-            handler,
-            401,
-            cors=True,
+            handler, 401, cors=True,
             www_authenticate=f'Bearer resource_metadata="{route.metadata_url}"',
         )
     missing_scope = routing._mcp_scope_error(
@@ -152,9 +170,7 @@ def handle_head(handler: Any) -> None:
     )
     if missing_scope:
         return _send_empty_head(
-            handler,
-            403,
-            cors=True,
+            handler, 403, cors=True,
             www_authenticate=f'Bearer error="insufficient_scope", scope="{missing_scope}"',
         )
     return _send_empty_head(handler, 200, close=False, cors=True)
@@ -173,16 +189,22 @@ def _build_upstream_headers(handler: Any) -> Dict[str, str]:
     return fwd
 
 
-def _stream_upstream_response(handler: Any, resp: http.client.HTTPResponse) -> None:
+def _stream_upstream_response(
+    handler: Any,
+    resp: http.client.HTTPResponse,
+) -> Tuple[int, Optional[int]]:
     handler.send_response(resp.status)
     sent_headers = set()
     has_te = any(k.lower() == "transfer-encoding" for k, _ in resp.getheaders())
+    ctype = ""
     for k, v in resp.getheaders():
         kl = k.lower()
         if kl in config.RESPONSE_HOP_BY_HOP:
             continue
         if kl == "content-length" and has_te:
             continue
+        if kl == "content-type":
+            ctype = v.split(";")[0].strip().lower()
         handler.send_header(k, v)
         sent_headers.add(kl)
     if "access-control-allow-origin" not in sent_headers:
@@ -190,41 +212,74 @@ def _stream_upstream_response(handler: Any, resp: http.client.HTTPResponse) -> N
     handler.send_header("Connection", "close")
     handler.end_headers()
     handler.close_connection = True
+    first_chunk: bytes = b""
     while True:
         try:
             chunk = resp.read1(65536)
         except (TimeoutError, OSError, http.client.HTTPException) as e:
-            security._log(f"{handler.address_string()} upstream read interrupted: {e}")
+            security._log(f"{security._client_ip(handler)} upstream read interrupted: {e}")
             break
         if not chunk:
             break
+        if not first_chunk and ctype == "application/json":
+            first_chunk = chunk
         try:
             handler.wfile.write(chunk)
             handler.wfile.flush()
         except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
             break
+    rpc_err = log_summary.extract_rpc_error_code(first_chunk) if first_chunk else None
+    return resp.status, rpc_err
 
 
-def _send_well_known_oauth(handler: Any) -> None:
-    pub = str(config.get_setting("PUBLIC_BASE"))
+def _send_well_known_oauth(
+    handler: Any,
+    req_origin: Optional[origin_mod._RequestOrigin],
+) -> None:
+    base = req_origin.base_url if req_origin is not None else str(config.get_setting("PUBLIC_BASE"))
+    scopes = (
+        list(req_origin.scopes)
+        if (req_origin is not None and req_origin.is_subdomain and req_origin.scopes)
+        else routing._all_supported_scopes()
+    )
     security._send_json(handler, 200, {
-        "issuer": pub,
-        "authorization_endpoint": f"{pub}/oauth/authorize",
-        "token_endpoint": f"{pub}/oauth/token",
-        "registration_endpoint": f"{pub}/oauth/register",
+        "issuer": base,
+        "authorization_endpoint": f"{base}/oauth/authorize",
+        "token_endpoint": f"{base}/oauth/token",
+        "registration_endpoint": f"{base}/oauth/register",
         "response_types_supported": ["code"],
         "grant_types_supported": ["authorization_code", "refresh_token"],
         "code_challenge_methods_supported": ["S256"],
         "token_endpoint_auth_methods_supported": [
             "client_secret_basic", "client_secret_post", "none",
         ],
-        "scopes_supported": routing._all_supported_scopes(),
+        "scopes_supported": scopes,
     }, {"Access-Control-Allow-Origin": "*"})
 
 
-def dispatch_route(handler: Any, parsed: urllib.parse.ParseResult) -> None:
+def _resolve_dispatch_mcp_route(
+    path: str,
+    req_origin: Optional[origin_mod._RequestOrigin],
+) -> Tuple[Optional[routing._McpRoute], Optional[str]]:
+    custom = config.resolve_attr("_resolve_mcp_route", routing._resolve_mcp_route)
+    if custom is not routing._resolve_mcp_route:
+        route = routing._call_route_resolver(path, origin=req_origin)
+        return route, (None if route is not None else "unknown_server")
+    return routing._resolve_mcp_route_with_reason(path, origin=req_origin)
+
+
+def dispatch_route(
+    handler: Any,
+    parsed: urllib.parse.ParseResult,
+    req_origin: Optional[origin_mod._RequestOrigin] = None,
+) -> None:
     """Dispatch validated HTTP requests to health, metadata, OAuth, internal, or MCP handlers."""
     path = parsed.path
+    if path.startswith("/internal/"):
+        return handler._handle_internal(parsed)
+    resolved = req_origin if req_origin is not None else origin_mod._resolve_request_context(handler)
+    if resolved is None:
+        return security._send_json(handler, 403, {"error": "forbidden_host"})
     if path == "/healthz":
         handler.send_response(200)
         handler.send_header("Content-Type", "text/plain")
@@ -234,14 +289,13 @@ def dispatch_route(handler: Any, parsed: urllib.parse.ParseResult) -> None:
         return
     if path == "/health":
         snap = routing._load_registry_readonly()
-        security._send_json(handler, 200, {
+        return security._send_json(handler, 200, {
             "ok": True, "status": "ok", "default_server": snap.default_server,
             "servers": [spec.id for spec in snap.list_enabled_servers()],
             "synthetic": snap.synthetic,
         })
-        return
     if path in ("/.well-known/oauth-authorization-server", "/.well-known/openid-configuration"):
-        return _send_well_known_oauth(handler)
+        return _send_well_known_oauth(handler, resolved)
     if path == "/oauth/register":
         return handler._dcr() if handler.command == "POST" else security._send_json(handler, 405, {"error": "method_not_allowed"})
     if path == "/oauth/authorize":
@@ -254,72 +308,81 @@ def dispatch_route(handler: Any, parsed: urllib.parse.ParseResult) -> None:
         return handler._authorize_status(parsed) if handler.command == "GET" else security._send_json(handler, 405, {"error": "method_not_allowed"})
     if path == "/oauth/token":
         return handler._token() if handler.command == "POST" else security._send_json(handler, 405, {"error": "method_not_allowed"})
-    if path.startswith("/internal/"):
-        return handler._handle_internal(parsed)
-    pr_route = routing._resolve_protected_resource_route(path)
+    pr_route = routing._resolve_protected_resource_route(path, origin=resolved)
     if pr_route is not None:
         return security._send_json(handler, 200, {
             "resource": pr_route.resource,
-            "authorization_servers": [str(config.get_setting("PUBLIC_BASE"))],
+            "authorization_servers": [resolved.base_url],
             "scopes_supported": list(pr_route.scopes),
             "bearer_methods_supported": ["header"],
         }, {"Access-Control-Allow-Origin": "*"})
-    mcp_route = config.resolve_attr("_resolve_mcp_route", routing._resolve_mcp_route)(path)
-    if mcp_route is not None:
-        if handler.command not in ("GET", "POST", "DELETE"):
-            return security._send_json(handler, 405, {"error": "method_not_allowed"})
-        return handler._proxy_mcp(parsed, mcp_route)
+    if path == "/mcp" or path.startswith("/mcp/"):
+        return _dispatch_mcp_path(handler, parsed, resolved)
     security._send_json(handler, 404, {"error": "not_found"})
+
+
+def _dispatch_mcp_path(
+    handler: Any,
+    parsed: urllib.parse.ParseResult,
+    req_origin: origin_mod._RequestOrigin,
+) -> None:
+    mcp_route, reason = _resolve_dispatch_mcp_route(parsed.path, req_origin)
+    if mcp_route is None:
+        eff_reason = reason or "unknown_server"
+        msg, hint = errors.route_not_found_details(eff_reason, parsed.path)
+        payload = errors.jsonrpc_error_payload(
+            errors.JSONRPC_NOT_FOUND, msg, reason=eff_reason, hint=hint, retryable=False,
+        )
+        return security._send_json(handler, 404, payload, _MCP_CORS_HEADERS)
+    if handler.command not in ("GET", "POST", "DELETE"):
+        payload = errors.jsonrpc_error_payload(
+            errors.JSONRPC_INVALID_REQUEST,
+            f"HTTP method {handler.command} is not allowed on MCP endpoints.",
+            reason="method_not_allowed",
+            hint="Use GET, POST, or DELETE for MCP requests.",
+            retryable=False,
+        )
+        return security._send_json(handler, 405, payload, _MCP_CORS_HEADERS)
+    return handler._proxy_mcp(parsed, mcp_route)
 
 
 def _authorize_mcp_request(
     handler: Any,
     route: routing._McpRoute,
-) -> Optional[bytes]:
-    """Check bearer token, read body, and verify scope; return body bytes or None if rejected."""
+    req_origin: Optional[origin_mod._RequestOrigin],
+) -> Tuple[Optional[bytes], str, int, Optional[int]]:
+    """Check bearer token, read body, and verify scope; return (body, who, err_status, rpc_err)."""
     check_auth = config.resolve_attr("_check_mcp_auth", routing._check_mcp_auth)
-    ok, who, scopes = check_auth(
-        handler, expected_resource=route.resource, allowed_scopes=route.scopes
+    ok, who, scopes, reason = _unpack_auth_result(
+        check_auth(handler, expected_resource=route.resource, allowed_scopes=route.scopes)
     )
     if not ok:
-        public_base = str(config.get_setting("PUBLIC_BASE"))
-        security._send_json(handler, 401, {
-            "jsonrpc": "2.0",
-            "id": None,
-            "error": {
-                "code": -32001,
-                "message": (
-                    "missing or invalid Bearer token. Use OAuth flow at "
-                    f"{public_base}/.well-known/oauth-authorization-server"
-                ),
-            },
-        }, {
+        auth_reason = reason or "invalid_token"
+        base = req_origin.base_url if req_origin is not None else str(config.get_setting("PUBLIC_BASE"))
+        msg, hint = errors.auth_failure_details(auth_reason, base)
+        payload = errors.jsonrpc_error_payload(
+            errors.JSONRPC_AUTH_ERROR, msg, reason=auth_reason, hint=hint, retryable=True,
+        )
+        security._send_json(handler, 401, payload, {
             "WWW-Authenticate": f'Bearer resource_metadata="{route.metadata_url}"',
-            "Access-Control-Allow-Origin": "*",
-            "Access-Control-Expose-Headers": "WWW-Authenticate, Mcp-Session-Id",
+            **_MCP_CORS_HEADERS,
         })
-        return None
+        return None, "anonymous", 401, errors.JSONRPC_AUTH_ERROR
     body, err = handler._body()
     if body is None:
-        security._send_json(
-            handler, err, {"error": "too_large" if err == 413 else "invalid_request"}
-        )
-        return None
+        security._send_json(handler, err, errors.mcp_body_error_payload(err), _MCP_CORS_HEADERS)
+        return None, who or "?", err, errors.JSONRPC_INVALID_REQUEST
     missing_scope = routing._mcp_scope_error(
         handler.command, body, scopes, headers=handler.headers,
         allowed_scopes=None if who == "master" else route.scopes,
     )
     if missing_scope:
-        security._send_json(handler, 403, {
-            "error": "insufficient_scope",
-            "error_description": f"{missing_scope} scope is required for this operation",
-        }, {
+        security._send_json(handler, 403, errors.mcp_scope_error_payload(missing_scope), {
             "WWW-Authenticate": f'Bearer error="insufficient_scope", scope="{missing_scope}"',
-            "Access-Control-Allow-Origin": "*",
-            "Access-Control-Expose-Headers": "WWW-Authenticate, Mcp-Session-Id",
+            **_MCP_CORS_HEADERS,
         })
-        return None
-    return body
+        return None, who or "?", 403, errors.JSONRPC_AUTH_ERROR
+    return body, who or "?", 0, None
 
 
 def proxy_mcp(
@@ -327,10 +390,19 @@ def proxy_mcp(
     parsed: urllib.parse.ParseResult,
     route: routing._McpRoute,
 ) -> None:
-    """Authenticate, enforce scopes, and stream MCP HTTP/SSE requests to upstream bridge."""
-    body = _authorize_mcp_request(handler, route)
+    """Authenticate, enforce scopes, stream MCP HTTP/SSE requests, and log redacted summary."""
+    t0 = time.monotonic()
+    sid_hash = log_summary.hash_session_id(handler.headers.get("Mcp-Session-Id"))
+    req_origin = origin_mod._resolve_request_context(handler)
+    body, who, err_status, err_rpc = _authorize_mcp_request(handler, route, req_origin)
     if body is None:
+        security._log(log_summary.format_mcp_summary(
+            server_id=route.server_id, client_id=who, sid_hash=sid_hash,
+            method=handler.command.lower(), status=err_status, rpc_err=err_rpc,
+            duration_ms=int((time.monotonic() - t0) * 1000),
+        ))
         return
+    summary = log_summary.summarize_jsonrpc_body(body, handler.headers, http_method=handler.command)
     fwd = _build_upstream_headers(handler)
     upstream_path = route.upstream_path + (f"?{parsed.query}" if parsed.query else "")
     upstream_timeout = (
@@ -348,12 +420,28 @@ def proxy_mcp(
         resp = conn.getresponse()
     except (OSError, http.client.HTTPException) as e:
         conn.close()
-        security._log(f"{handler.address_string()} upstream error: {e}")
-        return security._send_json(handler, 502, {"error": "upstream unavailable"}, {
-            "Access-Control-Allow-Origin": "*",
-            "Access-Control-Expose-Headers": "WWW-Authenticate, Mcp-Session-Id",
-        })
+        security._log(f"{security._client_ip(handler)} upstream error: {e}")
+        payload = errors.jsonrpc_error_payload(
+            errors.JSONRPC_UPSTREAM_ERROR,
+            "Upstream MCP bridge is unavailable.",
+            reason="upstream_unavailable",
+            hint="Verify the local MCP bridge is running and retry shortly.",
+            retryable=True,
+        )
+        security._send_json(handler, 502, payload, _MCP_CORS_HEADERS)
+        security._log(log_summary.format_mcp_summary(
+            server_id=route.server_id, client_id=who, sid_hash=sid_hash,
+            method=summary["method"], tool=summary["tool"], batch=summary["batch"],
+            status=502, rpc_err=errors.JSONRPC_UPSTREAM_ERROR,
+            duration_ms=int((time.monotonic() - t0) * 1000),
+        ))
+        return
     try:
-        _stream_upstream_response(handler, resp)
+        status, rpc_err = _stream_upstream_response(handler, resp)
     finally:
         conn.close()
+    security._log(log_summary.format_mcp_summary(
+        server_id=route.server_id, client_id=who, sid_hash=sid_hash,
+        method=summary["method"], tool=summary["tool"], batch=summary["batch"],
+        status=status, rpc_err=rpc_err, duration_ms=int((time.monotonic() - t0) * 1000),
+    ))
