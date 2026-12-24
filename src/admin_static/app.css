@@ -125,8 +125,48 @@ code {
   background: var(--brass-gold);
 }
 
+/* ---- Full-Viewport Celestial Star-Chart Backdrop ---- */
+.celestial-backdrop {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100vh;
+  pointer-events: none;
+  z-index: 0;
+  overflow: hidden;
+}
+
+.celestial-backdrop-svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+@keyframes celestial-star-twinkle {
+  0%, 100% {
+    opacity: 0.3;
+  }
+  50% {
+    opacity: 0.78;
+  }
+}
+
+.celestial-star {
+  animation: celestial-star-twinkle 5.6s ease-in-out infinite;
+}
+
+.celestial-star-slow {
+  animation: celestial-star-twinkle 7.8s ease-in-out 1.4s infinite;
+}
+
+.celestial-star-alt {
+  animation: celestial-star-twinkle 6.4s ease-in-out 2.8s infinite;
+}
+
 /* ---- Login Gate ---- */
 .login-gate {
+  position: relative;
+  z-index: 1;
   min-height: 100vh;
   display: flex;
   align-items: center;
@@ -201,6 +241,8 @@ code {
 
 /* ---- Shell & Topbar ---- */
 .app-shell {
+  position: relative;
+  z-index: 1;
   min-height: 100vh;
   display: flex;
   flex-direction: column;
@@ -689,6 +731,11 @@ input[type="checkbox"]:focus-visible,
   display: none;
 }
 
+.workspace.widget-mode .almanac-divider,
+.workspace.widget-mode .almanac-panel {
+  display: none;
+}
+
 .app-shell.widget-mode .topbar {
   max-width: 460px;
   width: calc(100% - 32px);
@@ -750,27 +797,70 @@ input[type="checkbox"]:focus-visible,
     0 14px 36px rgba(0, 0, 0, 0.42);
 }
 
-.pane-left::before,
-.pane-left::after {
+.pane-corner {
+  position: absolute;
+  width: 13px;
+  height: 13px;
+  pointer-events: none;
+  z-index: 2;
+}
+
+.pane-corner::after {
   content: "";
   position: absolute;
-  width: 10px;
-  height: 10px;
-  pointer-events: none;
+  width: 4px;
+  height: 4px;
+  background: var(--brass-gold);
+  opacity: 0.72;
+  transform: rotate(45deg);
 }
 
-.pane-left::before {
+.pane-corner-tl {
   top: 5px;
   left: 5px;
-  border-top: 1px solid rgba(212, 175, 55, 0.48);
-  border-left: 1px solid rgba(212, 175, 55, 0.48);
+  border-top: 1px solid rgba(212, 175, 55, 0.58);
+  border-left: 1px solid rgba(212, 175, 55, 0.58);
 }
 
-.pane-left::after {
+.pane-corner-tl::after {
+  top: 2px;
+  left: 2px;
+}
+
+.pane-corner-tr {
+  top: 5px;
+  right: 5px;
+  border-top: 1px solid rgba(212, 175, 55, 0.58);
+  border-right: 1px solid rgba(212, 175, 55, 0.58);
+}
+
+.pane-corner-tr::after {
+  top: 2px;
+  right: 2px;
+}
+
+.pane-corner-bl {
+  bottom: 5px;
+  left: 5px;
+  border-bottom: 1px solid rgba(212, 175, 55, 0.58);
+  border-left: 1px solid rgba(212, 175, 55, 0.58);
+}
+
+.pane-corner-bl::after {
+  bottom: 2px;
+  left: 2px;
+}
+
+.pane-corner-br {
   bottom: 5px;
   right: 5px;
-  border-bottom: 1px solid rgba(212, 175, 55, 0.48);
-  border-right: 1px solid rgba(212, 175, 55, 0.48);
+  border-bottom: 1px solid rgba(212, 175, 55, 0.58);
+  border-right: 1px solid rgba(212, 175, 55, 0.58);
+}
+
+.pane-corner-br::after {
+  bottom: 2px;
+  right: 2px;
 }
 
 .pane-header {
@@ -787,15 +877,21 @@ input[type="checkbox"]:focus-visible,
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 10px 4px 12px;
-  background: radial-gradient(circle at 50% 50%, rgba(212, 175, 55, 0.085) 0%, rgba(74, 66, 40, 0.045) 40%, rgba(10, 11, 14, 0) 70%);
+  padding: 8px 4px 10px;
+  background: radial-gradient(circle at 50% 50%, rgba(212, 175, 55, 0.105) 0%, rgba(74, 66, 40, 0.055) 42%, rgba(10, 11, 14, 0) 72%);
 }
 
 .astrolabe-svg {
   width: 100%;
-  max-width: 348px;
+  max-width: 344px;
   height: auto;
   overflow: visible;
+}
+
+.svg-corner-label {
+  font-family: var(--font-mono);
+  font-size: 6.8px;
+  letter-spacing: 0.9px;
 }
 
 .svg-mono-label {
@@ -1057,6 +1153,254 @@ input[type="checkbox"]:focus-visible,
   margin-top: 4px;
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
+}
+
+/* ---- Celestial Almanac & Conduit Sigil Module ---- */
+.almanac-divider {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 8px 0 4px;
+}
+
+.almanac-divider-line {
+  flex: 1;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, rgba(74, 66, 40, 0.85), transparent);
+}
+
+.almanac-divider-ornament {
+  flex: 0 0 auto;
+  display: block;
+}
+
+.almanac-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 11px 10px;
+  background: linear-gradient(180deg, rgba(13, 15, 22, 0.96) 0%, rgba(9, 10, 14, 0.98) 100%);
+  border: 1px solid rgba(74, 66, 40, 0.55);
+  box-shadow:
+    inset 0 1px 0 rgba(212, 175, 55, 0.08),
+    inset 0 2px 10px rgba(0, 0, 0, 0.45);
+  min-width: 0;
+}
+
+.almanac-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 7px;
+  border-bottom: 1px solid var(--border-hairline);
+  min-width: 0;
+}
+
+.almanac-lunar-wrap {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+
+.almanac-lunar-svg {
+  flex: 0 0 auto;
+  display: block;
+}
+
+.almanac-title-block {
+  min-width: 0;
+}
+
+.almanac-title {
+  font-size: 11px;
+  letter-spacing: 0.14em;
+  color: var(--text-starlight);
+}
+
+.almanac-phase-sub {
+  font-size: 9.5px;
+  letter-spacing: 0.06em;
+  margin-top: 2px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.almanac-badge {
+  flex: 0 0 auto;
+  font-size: 9.5px;
+  letter-spacing: 0.08em;
+  padding: 2px 6px;
+  background: var(--bg-obsidian);
+  border: 1px solid var(--brass-dim);
+  white-space: nowrap;
+}
+
+.almanac-telemetry-plate {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.almanac-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  background: linear-gradient(180deg, #0D0F16 0%, #0A0B0F 100%);
+  border: 1px solid var(--border-hairline);
+  box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.5);
+  min-width: 0;
+}
+
+.almanac-row-meter {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 5px;
+}
+
+.almanac-row-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.almanac-row-lead {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.almanac-sigil {
+  flex: 0 0 auto;
+  display: block;
+  color: var(--brass-dim);
+  transition: color 180ms ease;
+}
+
+.almanac-sigil.is-brass {
+  color: var(--brass-gold);
+}
+
+.almanac-sigil.is-eclipse {
+  color: var(--eclipse-red);
+}
+
+.almanac-sigil.is-muted {
+  color: var(--text-slate);
+}
+
+.almanac-row-key {
+  font-size: 9.5px;
+  letter-spacing: 0.1em;
+  color: var(--text-slate);
+}
+
+.almanac-row-val {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 10.5px;
+  color: var(--text-starlight);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.almanac-route-path {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.almanac-pill {
+  flex-shrink: 0;
+  font-size: 9px;
+  letter-spacing: 0.08em;
+  padding: 1px 5px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-obsidian);
+  color: var(--text-slate);
+}
+
+.almanac-pill.is-brass {
+  border-color: var(--brass-dim);
+  color: var(--brass-gold);
+}
+
+.almanac-pill.is-eclipse {
+  border-color: rgba(220, 38, 38, 0.7);
+  background: var(--eclipse-bg);
+  color: #FCA5A5;
+}
+
+.almanac-meter-svg {
+  width: 100%;
+  height: 8px;
+  display: block;
+}
+
+.almanac-horizon {
+  margin-top: 2px;
+  width: 100%;
+  overflow: hidden;
+}
+
+.almanac-horizon-svg {
+  width: 100%;
+  height: auto;
+  display: block;
+}
+
+.svg-horizon-label {
+  font-family: var(--font-mono);
+  font-size: 6.5px;
+  letter-spacing: 0.7px;
+}
+
+@keyframes horizon-pip-glide {
+  0%, 100% {
+    transform: translateX(0px);
+    opacity: 0.85;
+  }
+  50% {
+    transform: translateX(18px);
+    opacity: 1;
+  }
+}
+
+@keyframes horizon-pip-drift {
+  0%, 100% {
+    transform: translateX(0px);
+    opacity: 0.65;
+  }
+  50% {
+    transform: translateX(-14px);
+    opacity: 0.95;
+  }
+}
+
+.horizon-transit-pip {
+  animation: horizon-pip-glide 16s ease-in-out infinite;
+}
+
+.horizon-transit-pip-alt {
+  animation: horizon-pip-drift 20s ease-in-out infinite;
+}
+
+.horizon-star {
+  animation: celestial-star-twinkle 4.8s ease-in-out infinite;
+}
+
+.horizon-star-alt {
+  animation: celestial-star-twinkle 6.2s ease-in-out 1.6s infinite;
 }
 
 /* ---- Right Pane Tabs ---- */
@@ -1835,6 +2179,14 @@ input[type="checkbox"]:focus-visible,
 
   .pane-left {
     padding: 14px 12px;
+  }
+
+  .almanac-panel {
+    padding: 9px 9px;
+  }
+
+  .almanac-row-val {
+    font-size: 10px;
   }
 
   .kpi-label {
@@ -2684,7 +3036,14 @@ input[type="checkbox"]:focus-visible,
   .worker-rune.is-busy .worker-rune-poly,
   .worker-rune.is-busy .worker-rune-filament,
   .worker-rune.is-fault .worker-rune-poly,
-  .btn-seal-approve.is-sealing {
+  .btn-seal-approve.is-sealing,
+  .celestial-star,
+  .celestial-star-slow,
+  .celestial-star-alt,
+  .horizon-star,
+  .horizon-star-alt,
+  .horizon-transit-pip,
+  .horizon-transit-pip-alt {
     animation: none !important;
   }
 

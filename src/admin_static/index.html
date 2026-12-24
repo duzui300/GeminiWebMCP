@@ -7,6 +7,121 @@
   <link rel="stylesheet" href="/static/app.css">
 </head>
 <body>
+  <!-- Atmospheric Full-Viewport Celestial Star-Chart Backdrop -->
+  <div id="celestial-backdrop" class="celestial-backdrop" aria-hidden="true">
+    <svg id="celestial-backdrop-svg" class="celestial-backdrop-svg" viewBox="0 0 1440 900" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
+      <defs>
+        <radialGradient id="celestial-glow-tl" cx="14%" cy="14%" r="36%">
+          <stop offset="0%" stop-color="#D4AF37" stop-opacity="0.09"/>
+          <stop offset="48%" stop-color="#4A4228" stop-opacity="0.045"/>
+          <stop offset="100%" stop-color="#0A0B0E" stop-opacity="0"/>
+        </radialGradient>
+        <radialGradient id="celestial-glow-bl" cx="10%" cy="92%" r="42%">
+          <stop offset="0%" stop-color="#D4AF37" stop-opacity="0.1"/>
+          <stop offset="45%" stop-color="#4A4228" stop-opacity="0.05"/>
+          <stop offset="100%" stop-color="#0A0B0E" stop-opacity="0"/>
+        </radialGradient>
+        <radialGradient id="celestial-glow-tr" cx="92%" cy="12%" r="28%">
+          <stop offset="0%" stop-color="#4A4228" stop-opacity="0.05"/>
+          <stop offset="100%" stop-color="#0A0B0E" stop-opacity="0"/>
+        </radialGradient>
+      </defs>
+
+      <!-- Subtle Ambient Obsidian-Brass Washes -->
+      <rect x="0" y="0" width="1440" height="900" fill="url(#celestial-glow-tl)"/>
+      <rect x="0" y="0" width="1440" height="900" fill="url(#celestial-glow-bl)"/>
+      <rect x="0" y="0" width="1440" height="900" fill="url(#celestial-glow-tr)"/>
+
+      <!-- Sweeping Ecliptic & Celestial Meridian Graticule -->
+      <g class="celestial-graticule" fill="none">
+        <!-- Long sweeping ecliptic & meridian arcs -->
+        <path d="M -80,210 Q 420,90 960,260 T 1540,140" stroke="#4A4228" stroke-width="0.85" stroke-dasharray="6 8" opacity="0.34"/>
+        <path d="M -60,640 Q 460,510 980,680 T 1520,560" stroke="#272A34" stroke-width="0.75" opacity="0.48"/>
+        <path d="M 190,-40 Q 120,420 340,940" stroke="#272A34" stroke-width="0.7" stroke-dasharray="3 7" opacity="0.46"/>
+        <path d="M 480,-40 Q 410,430 580,940" stroke="#272A34" stroke-width="0.6" opacity="0.34"/>
+        <path d="M 1180,-40 Q 1270,440 1120,940" stroke="#272A34" stroke-width="0.6" stroke-dasharray="2 8" opacity="0.28"/>
+
+        <!-- Upper-Left Celestial Meridian Arcs -->
+        <circle cx="52" cy="48" r="190" stroke="#4A4228" stroke-width="0.8" stroke-dasharray="3 6" opacity="0.32"/>
+        <circle cx="52" cy="48" r="275" stroke="#272A34" stroke-width="0.65" opacity="0.42"/>
+        <line x1="52" y1="48" x2="290" y2="185" stroke="#4A4228" stroke-width="0.55" stroke-dasharray="2 7" opacity="0.26"/>
+        <line x1="52" y1="48" x2="185" y2="295" stroke="#272A34" stroke-width="0.55" stroke-dasharray="2 7" opacity="0.32"/>
+
+        <!-- Lower-Left Brass-Etched Planisphere / Sextant Quadrant Arc -->
+        <circle cx="0" cy="900" r="210" stroke="#4A4228" stroke-width="0.9" opacity="0.36"/>
+        <circle cx="0" cy="900" r="268" stroke="#4A4228" stroke-width="0.8" stroke-dasharray="2 6 10 6" opacity="0.38"/>
+        <circle cx="0" cy="900" r="348" stroke="#272A34" stroke-width="0.85" opacity="0.52"/>
+        <circle cx="0" cy="900" r="432" stroke="#4A4228" stroke-width="0.7" stroke-dasharray="4 8" opacity="0.26"/>
+        <circle cx="0" cy="900" r="520" stroke="#272A34" stroke-width="0.6" opacity="0.32"/>
+
+        <!-- Planisphere Radial Azimuth Spokes (15, 30, 45, 60, 75 deg from bottom-left) -->
+        <line x1="0" y1="900" x2="502" y2="765" stroke="#272A34" stroke-width="0.6" opacity="0.38"/>
+        <line x1="0" y1="900" x2="450" y2="640" stroke="#4A4228" stroke-width="0.65" stroke-dasharray="3 6" opacity="0.28"/>
+        <line x1="0" y1="900" x2="368" y2="532" stroke="#4A4228" stroke-width="0.7" opacity="0.32"/>
+        <line x1="0" y1="900" x2="260" y2="450" stroke="#272A34" stroke-width="0.6" stroke-dasharray="2 6" opacity="0.34"/>
+        <line x1="0" y1="900" x2="135" y2="398" stroke="#272A34" stroke-width="0.55" opacity="0.3"/>
+
+        <!-- Fine Sextant Rim Ticks on r=348 -->
+        <line x1="338" y1="809" x2="346" y2="807" stroke="#D4AF37" stroke-width="0.9" opacity="0.38"/>
+        <line x1="296" y1="729" x2="303" y2="725" stroke="#D4AF37" stroke-width="0.9" opacity="0.38"/>
+        <line x1="240" y1="660" x2="246" y2="654" stroke="#D4AF37" stroke-width="1" opacity="0.45"/>
+        <line x1="171" y1="604" x2="175" y2="597" stroke="#D4AF37" stroke-width="0.9" opacity="0.38"/>
+        <line x1="91" y1="562" x2="93" y2="554" stroke="#D4AF37" stroke-width="0.9" opacity="0.38"/>
+      </g>
+
+      <!-- Constellation Filaments (Upper-Left, Lower-Left & Subtle Right Balance) -->
+      <g class="celestial-constellations" fill="none" stroke="#4A4228" stroke-width="0.65" opacity="0.34">
+        <!-- Upper-Left Constellation (Draco / Cassiopeia arc) -->
+        <polyline points="42,118 96,86 154,126 218,98 264,148 318,120"/>
+        <line x1="154" y1="126" x2="128" y2="188"/>
+        <line x1="96" y1="86" x2="68" y2="44"/>
+
+        <!-- Lower-Left Constellation (Astrolabe Sextans cluster) -->
+        <polyline points="54,742 118,694 188,722 252,664 334,704 398,652"/>
+        <polyline points="118,694 146,812 232,844 308,790 334,704"/>
+        <line x1="54" y1="742" x2="88" y2="854"/>
+
+        <!-- Subtle Right-Edge Balancing Filament -->
+        <polyline points="1290,140 1344,186 1396,154 1418,228" opacity="0.65"/>
+        <polyline points="1310,740 1368,788 1412,732" opacity="0.65"/>
+      </g>
+
+      <!-- Starlight Nodes & Four-Point Brass Star Diamonds -->
+      <g class="celestial-stars">
+        <!-- Upper-Left Stars -->
+        <polygon class="celestial-star" points="96,81 98,85 102,86 98,87 96,91 94,87 90,86 94,85" fill="#D4AF37" opacity="0.58"/>
+        <circle class="celestial-star-slow" cx="42" cy="118" r="1.5" fill="#F3F4F6" opacity="0.45"/>
+        <circle class="celestial-star-alt" cx="154" cy="126" r="1.8" fill="#D4AF37" opacity="0.52"/>
+        <circle class="celestial-star" cx="218" cy="98" r="1.4" fill="#F3F4F6" opacity="0.42"/>
+        <circle class="celestial-star-slow" cx="264" cy="148" r="1.3" fill="#9CA3AF" opacity="0.38"/>
+        <circle class="celestial-star-alt" cx="318" cy="120" r="1.6" fill="#D4AF37" opacity="0.44"/>
+        <circle class="celestial-star" cx="128" cy="188" r="1.2" fill="#F3F4F6" opacity="0.36"/>
+        <circle class="celestial-star-slow" cx="68" cy="44" r="1.3" fill="#D4AF37" opacity="0.4"/>
+
+        <!-- Lower-Left Stars -->
+        <polygon class="celestial-star-alt" points="118,688 120,692 124,694 120,696 118,700 116,696 112,694 116,692" fill="#D4AF37" opacity="0.62"/>
+        <polygon class="celestial-star" points="252,659 253.5,662.5 257,664 253.5,665.5 252,669 250.5,665.5 247,664 250.5,662.5" fill="#F2CA50" opacity="0.52"/>
+        <circle class="celestial-star" cx="54" cy="742" r="1.7" fill="#F3F4F6" opacity="0.46"/>
+        <circle class="celestial-star-slow" cx="188" cy="722" r="1.5" fill="#D4AF37" opacity="0.48"/>
+        <circle class="celestial-star-alt" cx="334" cy="704" r="1.8" fill="#F3F4F6" opacity="0.42"/>
+        <circle class="celestial-star" cx="398" cy="652" r="1.3" fill="#D4AF37" opacity="0.4"/>
+        <circle class="celestial-star-slow" cx="146" cy="812" r="1.6" fill="#F3F4F6" opacity="0.44"/>
+        <circle class="celestial-star-alt" cx="232" cy="844" r="1.9" fill="#D4AF37" opacity="0.5"/>
+        <circle class="celestial-star" cx="308" cy="790" r="1.4" fill="#9CA3AF" opacity="0.42"/>
+        <circle class="celestial-star-slow" cx="88" cy="854" r="1.5" fill="#D4AF37" opacity="0.46"/>
+        <circle class="celestial-star" cx="28" cy="642" r="1.2" fill="#9CA3AF" opacity="0.34"/>
+        <circle class="celestial-star-alt" cx="448" cy="832" r="1.4" fill="#D4AF37" opacity="0.36"/>
+
+        <!-- Subtle Right-Edge Stars -->
+        <circle class="celestial-star-slow" cx="1290" cy="140" r="1.4" fill="#D4AF37" opacity="0.36"/>
+        <circle class="celestial-star" cx="1344" cy="186" r="1.5" fill="#F3F4F6" opacity="0.34"/>
+        <circle class="celestial-star-alt" cx="1396" cy="154" r="1.3" fill="#D4AF37" opacity="0.38"/>
+        <circle class="celestial-star" cx="1368" cy="788" r="1.5" fill="#D4AF37" opacity="0.36"/>
+        <circle class="celestial-star-slow" cx="1412" cy="732" r="1.2" fill="#F3F4F6" opacity="0.3"/>
+      </g>
+    </svg>
+  </div>
+
   <!-- Login Gate (shown when unauthenticated) -->
   <div id="login-gate" class="login-gate hidden" role="dialog" aria-labelledby="login-title">
     <div class="login-card">
@@ -94,8 +209,14 @@
 
     <!-- Main Split Two-Pane Workspace -->
     <main id="workspace" class="workspace">
-      <!-- Left Pane: Concentric Astrolabe Dial & Telemetry Counters -->
+      <!-- Left Pane: Concentric Astrolabe Dial, Telemetry Counters & Celestial Almanac -->
       <section class="pane pane-left" aria-label="Orbital Telemetry">
+        <!-- Four-Corner Engraved Brass Filigree Brackets -->
+        <span class="pane-corner pane-corner-tl" aria-hidden="true"></span>
+        <span class="pane-corner pane-corner-tr" aria-hidden="true"></span>
+        <span class="pane-corner pane-corner-bl" aria-hidden="true"></span>
+        <span class="pane-corner pane-corner-br" aria-hidden="true"></span>
+
         <div class="pane-header">
           <h2 class="ceremonial-label">ORBITAL TELEMETRY</h2>
           <span id="telemetry-epoch" class="mono text-brass">EPOCH —</span>
@@ -105,12 +226,12 @@
           <svg id="astrolabe-svg" class="astrolabe-svg" viewBox="0 0 400 400" role="img" aria-label="Astrolabe Gateway and Bridge Dial">
             <defs>
               <radialGradient id="dial-plate-bg" cx="50%" cy="46%" r="54%">
-                <stop offset="0%" stop-color="#171A24"/>
-                <stop offset="58%" stop-color="#0E1016"/>
+                <stop offset="0%" stop-color="#1A1E2A"/>
+                <stop offset="56%" stop-color="#0F1118"/>
                 <stop offset="100%" stop-color="#08090C"/>
               </radialGradient>
               <radialGradient id="core-medallion-bg" cx="50%" cy="38%" r="62%">
-                <stop offset="0%" stop-color="#1C202C"/>
+                <stop offset="0%" stop-color="#1E2230"/>
                 <stop offset="68%" stop-color="#101219"/>
                 <stop offset="100%" stop-color="#090A0E"/>
               </radialGradient>
@@ -139,9 +260,71 @@
               </filter>
             </defs>
 
+            <!-- Corner Astronomical / Alchemical Motifs Outside Outer Dial Ring -->
+            <g id="svg-corner-motifs" class="astrolabe-corner-motifs" aria-hidden="true">
+              <!-- Top-Left: Solar/Crescent Astrolabe Crest & Quadrant Vernier Arc -->
+              <g class="corner-motif-tl">
+                <path d="M 8,62 A 54,54 0 0 1 62,8" fill="none" stroke="#4A4228" stroke-width="0.9" opacity="0.82"/>
+                <path d="M 13,56 A 43,43 0 0 1 56,13" fill="none" stroke="#272A34" stroke-width="0.65" stroke-dasharray="2 3"/>
+                <line x1="16" y1="42" x2="21" y2="44" stroke="#D4AF37" stroke-width="0.8" opacity="0.72"/>
+                <line x1="28" y1="28" x2="32" y2="32" stroke="#D4AF37" stroke-width="0.9" opacity="0.82"/>
+                <line x1="42" y1="16" x2="44" y2="21" stroke="#D4AF37" stroke-width="0.8" opacity="0.72"/>
+                <!-- Crescent Moon & 4-Point Solar Star -->
+                <path d="M 21,15 A 7.5,7.5 0 1 0 21,29 A 5.6,5.6 0 1 1 21,15 Z" fill="#D4AF37" opacity="0.85"/>
+                <polygon points="27,18 28.2,20.8 31,22 28.2,23.2 27,26 25.8,23.2 23,22 25.8,20.8" fill="#F2CA50" opacity="0.9"/>
+                <text x="12" y="74" text-anchor="start" fill="#6E613B" class="svg-corner-label">N·000°</text>
+              </g>
+
+              <!-- Top-Right: Sextant Quadrant Arc & Compass Fleur -->
+              <g class="corner-motif-tr">
+                <path d="M 338,8 A 54,54 0 0 1 392,62" fill="none" stroke="#4A4228" stroke-width="0.9" opacity="0.82"/>
+                <path d="M 344,13 A 43,43 0 0 1 387,56" fill="none" stroke="#272A34" stroke-width="0.65" stroke-dasharray="2 3"/>
+                <line x1="358" y1="16" x2="356" y2="21" stroke="#D4AF37" stroke-width="0.8" opacity="0.72"/>
+                <line x1="372" y1="28" x2="368" y2="32" stroke="#D4AF37" stroke-width="0.9" opacity="0.82"/>
+                <line x1="384" y1="42" x2="379" y2="44" stroke="#D4AF37" stroke-width="0.8" opacity="0.72"/>
+                <!-- Compass Fleur / Armillary -->
+                <circle cx="378" cy="22" r="6.5" fill="none" stroke="#4A4228" stroke-width="0.85"/>
+                <polygon points="378,13 379.5,20.5 387,22 379.5,23.5 378,31 376.5,23.5 369,22 376.5,20.5" fill="#D4AF37" opacity="0.82"/>
+                <text x="388" y="74" text-anchor="end" fill="#6E613B" class="svg-corner-label">E·090°</text>
+              </g>
+
+              <!-- Bottom-Left: Engraved Vernier Arc & Constellation Cluster -->
+              <g class="corner-motif-bl">
+                <path d="M 8,338 A 54,54 0 0 0 62,392" fill="none" stroke="#4A4228" stroke-width="0.9" opacity="0.82"/>
+                <path d="M 13,344 A 43,43 0 0 0 56,387" fill="none" stroke="#272A34" stroke-width="0.65" stroke-dasharray="2 3"/>
+                <line x1="16" y1="358" x2="21" y2="356" stroke="#D4AF37" stroke-width="0.8" opacity="0.72"/>
+                <line x1="28" y1="372" x2="32" y2="368" stroke="#D4AF37" stroke-width="0.9" opacity="0.82"/>
+                <line x1="42" y1="384" x2="44" y2="379" stroke="#D4AF37" stroke-width="0.8" opacity="0.72"/>
+                <!-- 3-Star Constellation & Alchemical Diamond -->
+                <polyline points="14,380 23,372 32,383" fill="none" stroke="#4A4228" stroke-width="0.75" opacity="0.85"/>
+                <circle cx="14" cy="380" r="1.4" fill="#F3F4F6" opacity="0.78"/>
+                <polygon points="23,368 25,372 23,376 21,372" fill="#D4AF37" opacity="0.88"/>
+                <circle cx="32" cy="383" r="1.4" fill="#D4AF37" opacity="0.78"/>
+                <text x="12" y="331" text-anchor="start" fill="#6E613B" class="svg-corner-label">W·270°</text>
+              </g>
+
+              <!-- Bottom-Right: Matching Vernier Arc & Planetary Orbit Marker -->
+              <g class="corner-motif-br">
+                <path d="M 338,392 A 54,54 0 0 0 392,338" fill="none" stroke="#4A4228" stroke-width="0.9" opacity="0.82"/>
+                <path d="M 344,387 A 43,43 0 0 0 387,344" fill="none" stroke="#272A34" stroke-width="0.65" stroke-dasharray="2 3"/>
+                <line x1="358" y1="384" x2="356" y2="379" stroke="#D4AF37" stroke-width="0.8" opacity="0.72"/>
+                <line x1="372" y1="372" x2="368" y2="368" stroke="#D4AF37" stroke-width="0.9" opacity="0.82"/>
+                <line x1="384" y1="358" x2="379" y2="356" stroke="#D4AF37" stroke-width="0.8" opacity="0.72"/>
+                <!-- Planetary Orbit & Starlight Diamond -->
+                <ellipse cx="378" cy="378" rx="9" ry="4.2" transform="rotate(-32 378 378)" fill="none" stroke="#4A4228" stroke-width="0.85"/>
+                <circle cx="378" cy="378" r="2.6" fill="#D4AF37" opacity="0.85"/>
+                <circle cx="385" cy="373" r="1.1" fill="#F2CA50" opacity="0.85"/>
+                <text x="388" y="331" text-anchor="end" fill="#6E613B" class="svg-corner-label">S·180°</text>
+              </g>
+            </g>
+
             <!-- Recessed Obsidian Dial Plate & Outer Bezel -->
             <circle cx="200" cy="200" r="181" fill="url(#dial-plate-bg)" stroke="#272A34" stroke-width="1"/>
             <circle cx="200" cy="200" r="177" fill="none" stroke="url(#brass-aged)" stroke-width="0.75" opacity="0.75"/>
+            <!-- Subtle Concentric Micro-Engraving Plate Rings -->
+            <circle cx="200" cy="200" r="173" fill="none" stroke="#1E222E" stroke-width="0.55" stroke-dasharray="1 4"/>
+            <circle cx="200" cy="200" r="148" fill="none" stroke="#1E222E" stroke-width="0.6" stroke-dasharray="3 6" opacity="0.85"/>
+            <circle cx="200" cy="200" r="110" fill="none" stroke="#1B1E28" stroke-width="0.6" stroke-dasharray="2 5" opacity="0.85"/>
 
             <!-- 360-Degree Astronomical Tick Ring (populated once in overview.js) -->
             <g id="svg-degree-ticks" aria-hidden="true"></g>
@@ -228,6 +411,146 @@
           <div class="kpi-cell">
             <div class="kpi-label mono">Polling Status</div>
             <div id="kpi-polling" class="kpi-value mono text-brass">LIVE</div>
+          </div>
+        </div>
+
+        <!-- Ornate Engraved Brass Hairline + Diamond Ornament Divider -->
+        <div class="almanac-divider" aria-hidden="true">
+          <span class="almanac-divider-line"></span>
+          <svg class="almanac-divider-ornament" viewBox="0 0 48 12" width="48" height="12" aria-hidden="true">
+            <line x1="0" y1="6" x2="16" y2="6" stroke="#4A4228" stroke-width="0.9"/>
+            <polygon points="24,1 29,6 24,11 19,6" fill="none" stroke="#D4AF37" stroke-width="1"/>
+            <polygon points="24,3.5 26.5,6 24,8.5 21.5,6" fill="#D4AF37"/>
+            <circle cx="14" cy="6" r="1.1" fill="#4A4228"/>
+            <circle cx="34" cy="6" r="1.1" fill="#4A4228"/>
+            <line x1="32" y1="6" x2="48" y2="6" stroke="#4A4228" stroke-width="0.9"/>
+          </svg>
+          <span class="almanac-divider-line"></span>
+        </div>
+
+        <!-- Celestial Almanac & Conduit Sigil Module (hidden in Widget View) -->
+        <div id="almanac-panel" class="almanac-panel" role="region" aria-label="Celestial Almanac and Conduit Telemetry">
+          <!-- 1. Almanac Header & Live Lunar Phase Medallion -->
+          <div class="almanac-header">
+            <div class="almanac-lunar-wrap">
+              <svg id="almanac-lunar-svg" class="almanac-lunar-svg" viewBox="0 0 36 36" width="34" height="34" role="img" aria-label="Current lunar phase">
+                <circle cx="18" cy="18" r="16.5" fill="none" stroke="#4A4228" stroke-width="0.8" stroke-dasharray="2 3"/>
+                <circle cx="18" cy="18" r="13.5" fill="#0B0C10" stroke="#D4AF37" stroke-width="1"/>
+                <path id="almanac-lunar-lit" d="M 18 6 A 12 12 0 0 1 18 30 A 6 12 0 0 0 18 6 Z" fill="#D4AF37"/>
+                <circle cx="18" cy="18" r="12" fill="none" stroke="#272A34" stroke-width="0.6"/>
+              </svg>
+              <div class="almanac-title-block">
+                <h3 class="ceremonial-label almanac-title">CELESTIAL ALMANAC</h3>
+                <div id="almanac-phase-label" class="almanac-phase-sub mono text-muted">LUNAR PHASE · —</div>
+              </div>
+            </div>
+            <span id="almanac-sidereal-badge" class="almanac-badge mono text-brass">UTC —</span>
+          </div>
+
+          <!-- 2. Engraved Conduit & Covenant Telemetry Plate -->
+          <div class="almanac-telemetry-plate">
+            <!-- Row 1: Active Route & Isolation Sigil -->
+            <div class="almanac-row">
+              <div class="almanac-row-lead">
+                <svg id="almanac-route-sigil" class="almanac-sigil is-brass" viewBox="0 0 16 16" width="15" height="15" aria-hidden="true">
+                  <polygon points="8,1 15,8 8,15 1,8" fill="none" stroke="currentColor" stroke-width="1.2"/>
+                  <circle cx="8" cy="8" r="2.2" fill="currentColor"/>
+                </svg>
+                <span class="almanac-row-key mono">ROUTE</span>
+              </div>
+              <div class="almanac-row-val mono">
+                <span id="almanac-route-value" class="almanac-route-path">/mcp/default</span>
+                <span id="almanac-isolation-badge" class="almanac-pill">SHARED</span>
+              </div>
+            </div>
+
+            <!-- Row 2: OAuth Covenant Posture & Engraved Hairline Brass Meter -->
+            <div class="almanac-row almanac-row-meter">
+              <div class="almanac-row-top">
+                <div class="almanac-row-lead">
+                  <svg id="almanac-covenant-sigil" class="almanac-sigil is-brass" viewBox="0 0 16 16" width="15" height="15" aria-hidden="true">
+                    <circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" stroke-width="1.2"/>
+                    <polygon points="8,4 11,8 8,12 5,8" fill="currentColor"/>
+                  </svg>
+                  <span class="almanac-row-key mono">COVENANT</span>
+                </div>
+                <span id="almanac-oauth-summary" class="almanac-row-val mono text-muted">0 CLIENTS · 0 TOKENS · 0 PENDING</span>
+              </div>
+              <svg id="almanac-covenant-meter" class="almanac-meter-svg" viewBox="0 0 220 8" preserveAspectRatio="none" role="img" aria-label="OAuth covenant activity meter">
+                <rect x="0" y="2.5" width="220" height="3" fill="#0B0C10" stroke="#272A34" stroke-width="0.7"/>
+                <rect id="almanac-meter-fill" x="0.5" y="3" width="18" height="2" fill="#D4AF37"/>
+                <line x1="55" y1="0.5" x2="55" y2="7.5" stroke="#4A4228" stroke-width="0.75"/>
+                <line x1="110" y1="0.5" x2="110" y2="7.5" stroke="#4A4228" stroke-width="0.75"/>
+                <line x1="165" y1="0.5" x2="165" y2="7.5" stroke="#4A4228" stroke-width="0.75"/>
+              </svg>
+            </div>
+
+            <!-- Row 3: Loopback Seal & Gateway Conduit -->
+            <div class="almanac-row">
+              <div class="almanac-row-lead">
+                <svg id="almanac-conduit-sigil" class="almanac-sigil is-brass" viewBox="0 0 16 16" width="15" height="15" aria-hidden="true">
+                  <rect x="2" y="2" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.2"/>
+                  <line x1="2" y1="8" x2="14" y2="8" stroke="currentColor" stroke-width="1"/>
+                  <circle cx="8" cy="8" r="2" fill="currentColor"/>
+                </svg>
+                <span class="almanac-row-key mono">CONDUIT</span>
+              </div>
+              <div class="almanac-row-val mono">
+                <span id="almanac-conduit-ports">8020 → 8010</span>
+                <span id="almanac-conduit-state" class="almanac-pill is-brass">SEALED</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- 3. Miniature Celestial Horizon / Ecliptic Transit Strip -->
+          <div class="almanac-horizon">
+            <svg id="almanac-horizon-svg" class="almanac-horizon-svg" viewBox="0 0 360 54" aria-hidden="true">
+              <!-- Recessed Horizon Frame -->
+              <rect x="0.5" y="0.5" width="359" height="53" fill="#0B0C11" stroke="#272A34" stroke-width="0.9"/>
+              <!-- Horizon Baseline & Meridian Scale Ticks -->
+              <line x1="10" y1="40" x2="350" y2="40" stroke="#272A34" stroke-width="0.8"/>
+              <line x1="10" y1="36" x2="10" y2="43" stroke="#4A4228" stroke-width="0.9"/>
+              <line x1="95" y1="36" x2="95" y2="43" stroke="#4A4228" stroke-width="0.9"/>
+              <line x1="180" y1="34" x2="180" y2="44" stroke="#D4AF37" stroke-width="1"/>
+              <line x1="265" y1="36" x2="265" y2="43" stroke="#4A4228" stroke-width="0.9"/>
+              <line x1="350" y1="36" x2="350" y2="43" stroke="#4A4228" stroke-width="0.9"/>
+              <line x1="52" y1="38" x2="52" y2="41" stroke="#272A34" stroke-width="0.7"/>
+              <line x1="137" y1="38" x2="137" y2="41" stroke="#272A34" stroke-width="0.7"/>
+              <line x1="222" y1="38" x2="222" y2="41" stroke="#272A34" stroke-width="0.7"/>
+              <line x1="307" y1="38" x2="307" y2="41" stroke="#272A34" stroke-width="0.7"/>
+
+              <!-- Meridian Labels -->
+              <text x="12" y="50" text-anchor="start" fill="#4A4228" class="svg-horizon-label">00h</text>
+              <text x="95" y="50" text-anchor="middle" fill="#4A4228" class="svg-horizon-label">06h</text>
+              <text x="180" y="50" text-anchor="middle" fill="#D4AF37" class="svg-horizon-label">12h · ZENITH</text>
+              <text x="265" y="50" text-anchor="middle" fill="#4A4228" class="svg-horizon-label">18h</text>
+              <text x="348" y="50" text-anchor="end" fill="#4A4228" class="svg-horizon-label">24h</text>
+
+              <!-- Ecliptic Sine Arc & Secondary Equator Hairline -->
+              <path d="M 10,33 Q 95,5 180,22 T 350,15" fill="none" stroke="#D4AF37" stroke-width="1" opacity="0.72"/>
+              <path d="M 10,25 Q 95,38 180,25 T 350,25" fill="none" stroke="#4A4228" stroke-width="0.65" stroke-dasharray="2 4" opacity="0.6"/>
+
+              <!-- Mini Constellation Filaments & Stars -->
+              <polyline points="26,18 56,11 86,21 118,12" fill="none" stroke="#4A4228" stroke-width="0.6" opacity="0.65"/>
+              <polyline points="244,12 276,22 308,10 338,19" fill="none" stroke="#4A4228" stroke-width="0.6" opacity="0.65"/>
+              <circle class="horizon-star" cx="26" cy="18" r="1.2" fill="#F3F4F6" opacity="0.7"/>
+              <circle class="horizon-star-alt" cx="56" cy="11" r="1.4" fill="#D4AF37" opacity="0.8"/>
+              <circle class="horizon-star" cx="86" cy="21" r="1.1" fill="#9CA3AF" opacity="0.65"/>
+              <circle class="horizon-star-alt" cx="118" cy="12" r="1.3" fill="#F3F4F6" opacity="0.72"/>
+              <circle class="horizon-star" cx="244" cy="12" r="1.3" fill="#D4AF37" opacity="0.75"/>
+              <circle class="horizon-star-alt" cx="276" cy="22" r="1.1" fill="#F3F4F6" opacity="0.65"/>
+              <circle class="horizon-star" cx="308" cy="10" r="1.5" fill="#F2CA50" opacity="0.82"/>
+              <circle class="horizon-star-alt" cx="338" cy="19" r="1.2" fill="#9CA3AF" opacity="0.68"/>
+
+              <!-- Slowly Gliding Planetary / Transit Pips -->
+              <g class="horizon-transit-pip">
+                <circle cx="132" cy="15" r="4.2" fill="none" stroke="#4A4228" stroke-width="0.75"/>
+                <circle cx="132" cy="15" r="2" fill="#D4AF37"/>
+              </g>
+              <g class="horizon-transit-pip-alt">
+                <polygon points="228,17 231,20 228,23 225,20" fill="#F2CA50" opacity="0.85"/>
+              </g>
+            </svg>
           </div>
         </div>
       </section>

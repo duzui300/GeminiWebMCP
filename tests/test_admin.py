@@ -603,6 +603,63 @@ class TestAdminServer(unittest.TestCase):
         self.assertNotIn('setAttribute("style"', overview_js)
         self.assertNotIn("setAttribute('style'", overview_js)
 
+    def test_celestial_backdrop_motifs_and_almanac_contracts(self):
+        static_dir = os.path.join(_SRC_DIR, "admin_static")
+        with open(os.path.join(static_dir, "index.html"), "r", encoding="utf-8") as f:
+            html = f.read()
+        with open(os.path.join(static_dir, "app.css"), "r", encoding="utf-8") as f:
+            css = f.read()
+        with open(os.path.join(static_dir, "js", "overview.js"), "r", encoding="utf-8") as f:
+            overview_js = f.read()
+
+        # 1. Full-viewport celestial backdrop & four-corner brass brackets + dial motifs
+        for token in (
+            'id="celestial-backdrop"',
+            'id="celestial-backdrop-svg"',
+            'class="pane-corner pane-corner-tl"',
+            'class="pane-corner pane-corner-tr"',
+            'class="pane-corner pane-corner-bl"',
+            'class="pane-corner pane-corner-br"',
+            'id="svg-corner-motifs"',
+            'class="corner-motif-tl"',
+            'class="corner-motif-tr"',
+            'class="corner-motif-bl"',
+            'class="corner-motif-br"',
+        ):
+            self.assertIn(token, html)
+
+        # 2. Celestial Almanac & Conduit Sigil companion panel inside .pane-left
+        for token in (
+            'class="almanac-divider"',
+            'id="almanac-panel"',
+            'id="almanac-lunar-svg"',
+            'id="almanac-lunar-lit"',
+            'id="almanac-phase-label"',
+            'id="almanac-route-sigil"',
+            'id="almanac-covenant-sigil"',
+            'id="almanac-covenant-meter"',
+            'id="almanac-meter-fill"',
+            'id="almanac-conduit-sigil"',
+            'id="almanac-horizon-svg"',
+        ):
+            self.assertIn(token, html)
+
+        # 3. CSS layering, widget-mode hiding, and reduced-motion guards
+        self.assertRegex(css, r"\.celestial-backdrop\s*\{[^}]*pointer-events:\s*none;")
+        self.assertIn(".workspace.widget-mode .almanac-panel", css)
+        self.assertIn("@keyframes celestial-star-twinkle", css)
+        self.assertIn("@keyframes horizon-pip-glide", css)
+        reduced_block = css.split("prefers-reduced-motion: reduce", 1)[1]
+        for anim_sel in (".celestial-star", ".horizon-transit-pip", ".horizon-star"):
+            self.assertIn(anim_sel, reduced_block)
+
+        # 4. Live Almanac renderer in overview.js with zero inline style= mutations
+        for token in ("computeLunarPhase", "renderCelestialAlmanac", "almanac-lunar-lit", "almanac-meter-fill"):
+            self.assertIn(token, overview_js)
+        self.assertNotIn(".style.", overview_js)
+        self.assertNotIn("data:", css.lower())
+        self.assertIsNone(re.search(r'\bstyle\s*=', html, re.I))
+
     def test_static_asset_allowlist_and_traversal_rejected(self):
         for bad_path in (
             "/static/js/../admin.py",
