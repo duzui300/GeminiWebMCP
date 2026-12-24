@@ -1,0 +1,426 @@
+"""OAuth2 Dynamic Client Registration, client authentication, and token grants.
+
+Python 3.9+ standard library only.
+"""
+from __future__ import annotations
+
+import base64
+import json
+import secrets
+import time
+import urllib.parse
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+try:
+    from common.net import ct_eq as _ct_eq
+except ImportError:
+    from ..common.net import ct_eq as _ct_eq  # type: ignore[no-redef]
+
+from . import config, origin as origin_mod, routing, security, store
+from .oauth_consent import (
+    handle_authorize_form,
+    handle_authorize_status,
+    handle_authorize_submit,
+)
+
+
+def _evict_idle_clients(data: Dict[str, Any], max_clients: int) -> bool:
+    """Evict oldest inactive clients until below max_clients; return False if still full."""
+    if len(data["clients"]) < max_clients:
+        return True
+    active_cids = (
+        {v.get("client_id") for v in data["access"].values()}
+        | {v.get("client_id") for v in data["refresh"].values()}
+        | {v.get("client_id") for v in data["codes"].values()}
+    )
+    evictable = sorted(
+        (v.get("created", 0), idx, k)
+        for idx, (k, v) in enumerate(data["clients"].items())
+        if k not in active_cids
+    )
+    while len(data["clients"]) >= max_clients and evictable:
+        _, _, old_cid = evictable.pop(0)
+        del data["clients"][old_cid]
+    return len(data["clients"]) < max_clients
+
+
+def _parse_dcr_payload(
+    handler: Any,
+    req_origin: Optional[origin_mod._RequestOrigin] = None,
+) -> Optional[Tuple[Dict[str, Any], List[str], str]]:
+    """Validate DCR headers, JSON body, redirect_uris, and auth method."""
+    if not security._valid_machine_origin(handler, req_origin=req_origin):
+        security._send_json(handler, 403, {"error": "forbidden_origin"})
+        return None
+    ctype = (handler.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+    if ctype != "application/json":
+        security._send_json(handler, 415, {"error": "unsupported_media_type"})
+        return None
+    raw, err = handler._body(max_bytes=int(config.get_setting("FORM_MAX_BYTES")))
+    if raw is None:
+        security._send_json(
+            handler, err, {"error": "too_large" if err == 413 else "invalid_request"}
+        )
+        return None
+    try:
+        req = json.loads(raw.decode("utf-8") or "{}")
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        security._send_json(handler, 400, {"error": "invalid_request"})
+        return None
+    if not isinstance(req, dict):
+        security._send_json(handler, 400, {"error": "invalid_request"})
+        return None
+    redirect_uris = req.get("redirect_uris") or []
+    max_uris = int(config.get_setting("DCR_MAX_REDIRECT_URIS"))
+    if not isinstance(redirect_uris, list) or not redirect_uris or len(redirect_uris) > max_uris:
+        security._send_json(handler, 400, {"error": "invalid_redirect_uri"})
+        return None
+    for idx, u in enumerate(redirect_uris):
+        if not routing._valid_redirect(u):
+            security._send_json(handler, 400, {
+                "error": "invalid_redirect_uri",
+                "error_description": f"redirect_uris[{idx}] is invalid",
+            })
+            return None
+    auth_method = req.get("token_endpoint_auth_method") or "client_secret_post"
+    if auth_method not in ("client_secret_post", "client_secret_basic", "none"):
+        security._send_json(handler, 400, {"error": "invalid_client_metadata"})
+        return None
+    return req, redirect_uris, auth_method
+
+
+def handle_dcr(
+    handler: Any,
+    req_origin: Optional[origin_mod._RequestOrigin] = None,
+) -> None:
+    """Handle POST /oauth/register Dynamic Client Registration."""
+    resolved = req_origin if req_origin is not None else origin_mod._resolve_request_context(handler)
+    parsed = _parse_dcr_payload(handler, req_origin=resolved)
+    if parsed is None:
+        return
+    req, redirect_uris, auth_method = parsed
+    ok_rate, retry_after = security._check_dcr_rate(security._client_ip(handler))
+    if not ok_rate:
+        return security._send_json(
+            handler, 429, {"error": "too_many_requests"}, {"Retry-After": str(retry_after)}
+        )
+    new_id = config.resolve_attr("_new_id", store._new_id)
+    client_id = new_id("mcp_cli", 12)
+    client_secret = "" if auth_method == "none" else secrets.token_urlsafe(32)
+    max_clients = int(config.get_setting("DCR_MAX_CLIENTS"))
+    with store._lock, store.store_file_lock():
+        data = store._load_store()
+        store._purge_expired(data)
+        if not _evict_idle_clients(data, max_clients):
+            return security._send_json(handler, 429, {
+                "error": "too_many_requests",
+                "error_description": "client registration limit reached",
+            })
+        data["clients"][client_id] = {
+            "secret": client_secret,
+            "auth_method": auth_method,
+            "redirect_uris": redirect_uris,
+            "name": str(req.get("client_name", ""))[:120],
+            "created": int(time.time()),
+        }
+        store._save_store(data)
+    dcr_scopes = (
+        list(resolved.scopes)
+        if (resolved is not None and resolved.is_subdomain and resolved.scopes)
+        else routing._all_supported_scopes()
+    )
+    resp: Dict[str, Any] = {
+        "client_id": client_id,
+        "redirect_uris": redirect_uris,
+        "token_endpoint_auth_method": auth_method,
+        "grant_types": ["authorization_code", "refresh_token"],
+        "response_types": ["code"],
+        "scope": " ".join(dcr_scopes),
+    }
+    if client_secret:
+        resp["client_secret"] = client_secret
+    security._send_json(handler, 201, resp)
+
+
+def authenticate_client(handler: Any, form: Dict[str, List[str]]) -> Tuple[str, bool]:
+    """Return (client_id, authed_bool). Enforces registered token_endpoint_auth_method."""
+    auth = handler.headers.get("Authorization", "")
+    used_basic = auth.lower().startswith("basic ")
+    cid = (form.get("client_id") or [""])[0]
+    csec = (form.get("client_secret") or [""])[0]
+    has_post_secret = bool(csec)
+    if used_basic:
+        try:
+            dec = base64.b64decode(auth[6:].strip()).decode("utf-8")
+            cid, _, csec = dec.partition(":")
+            cid = urllib.parse.unquote_plus(cid)
+            csec = urllib.parse.unquote_plus(csec)
+        except (ValueError, UnicodeDecodeError):
+            return "", False
+    with store._lock:
+        data = store._load_store_readonly()
+        cli = data["clients"].get(cid) if cid else None
+        has_cli = cli is not None
+        secret = cli.get("secret") if has_cli else None
+        auth_method = cli.get("auth_method") if has_cli else None
+    if not has_cli:
+        return cid, False
+    if auth_method == "client_secret_basic" and (not used_basic or has_post_secret):
+        return cid, False
+    if auth_method == "client_secret_post" and used_basic:
+        return cid, False
+    if auth_method == "none":
+        if used_basic or csec:
+            return cid, False
+        return cid, True
+    if secret:
+        if not csec or not _ct_eq(csec, secret):
+            return cid, False
+        return cid, True
+    return cid, True  # public client (PKCE-bound)
+
+
+def issue_access_token(
+    data: Dict[str, Any],
+    client_id: str,
+    scope: str,
+    resource: Optional[str] = None,
+) -> str:
+    """Issue a new access token, enforcing per-(client_id, resource) cap."""
+    resource_url = str(config.get_setting("RESOURCE_URL"))
+    canon_resource = resource_url if not resource else resource.rstrip("/")
+    max_access = int(config.get_setting("MAX_ACCESS_PER_CLIENT"))
+    if max_access > 0:
+        existing = sorted(
+            (v.get("exp", 0), idx, k)
+            for idx, (k, v) in enumerate(data["access"].items())
+            if v.get("client_id") == client_id
+            and store._record_resource(v) == canon_resource
+        )
+        while len(existing) >= max_access:
+            _, _, old_at = existing.pop(0)
+            data["access"].pop(old_at, None)
+    new_id = config.resolve_attr("_new_id", store._new_id)
+    at = new_id("mcp_at", 32)
+    now = time.time()
+    access_ttl = int(config.get_setting("ACCESS_TTL"))
+    data["access"][at] = {
+        "client_id": client_id,
+        "scope": scope,
+        "resource": canon_resource,
+        "exp": now + access_ttl,
+        "created": now,
+    }
+    return at
+
+
+def issue_refresh_token(
+    data: Dict[str, Any],
+    client_id: str,
+    scope: str,
+    resource: Optional[str] = None,
+) -> str:
+    """Issue a new refresh token, enforcing per-(client_id, resource) cap."""
+    resource_url = str(config.get_setting("RESOURCE_URL"))
+    canon_resource = resource_url if not resource else resource.rstrip("/")
+    max_refresh = int(config.get_setting("MAX_REFRESH_PER_CLIENT"))
+    if max_refresh > 0:
+        existing = sorted(
+            (v.get("created", 0), idx, k)
+            for idx, (k, v) in enumerate(data["refresh"].items())
+            if v.get("client_id") == client_id
+            and store._record_resource(v) == canon_resource
+        )
+        while len(existing) >= max_refresh:
+            _, _, old_rt = existing.pop(0)
+            data["refresh"].pop(old_rt, None)
+    new_id = config.resolve_attr("_new_id", store._new_id)
+    rt = new_id("mcp_rt", 32)
+    refresh_ttl = int(config.get_setting("REFRESH_TTL"))
+    data["refresh"][rt] = {
+        "client_id": client_id,
+        "scope": scope,
+        "resource": canon_resource,
+        "exp": store._refresh_exp(refresh_ttl=refresh_ttl),
+        "created": time.time(),
+        "non_expiring": refresh_ttl == 0,
+    }
+    return rt
+
+
+def _parse_token_form(handler: Any, raw: bytes) -> Optional[Dict[str, List[str]]]:
+    ctype = (handler.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+    if ctype != "application/json":
+        return urllib.parse.parse_qs(raw.decode("utf-8", errors="replace"))
+    try:
+        j = json.loads(raw.decode("utf-8") or "{}")
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        security._send_json(handler, 400, {"error": "invalid_request"})
+        return None
+    if not isinstance(j, dict):
+        security._send_json(handler, 400, {"error": "invalid_request"})
+        return None
+    form: Dict[str, List[str]] = {}
+    for k, v in j.items():
+        if v is None:
+            continue
+        if isinstance(v, (dict, list)):
+            security._send_json(handler, 400, {"error": "invalid_request"})
+            return None
+        form[k] = [str(v)]
+    return form
+
+
+def handle_token(
+    handler: Any,
+    req_origin: Optional[origin_mod._RequestOrigin] = None,
+) -> None:
+    """Handle POST /oauth/token for authorization_code and refresh_token grants."""
+    resolved = req_origin if req_origin is not None else origin_mod._resolve_request_context(handler)
+    if not security._valid_machine_origin(handler, req_origin=resolved):
+        return security._send_json(handler, 403, {"error": "forbidden_origin"})
+    raw, err = handler._body(max_bytes=int(config.get_setting("FORM_MAX_BYTES")))
+    if raw is None:
+        return security._send_json(
+            handler, err, {"error": "too_large" if err == 413 else "invalid_request"}
+        )
+    form = _parse_token_form(handler, raw)
+    if form is None:
+        return
+    g: Callable[[str], str] = lambda k: (form.get(k) or [""])[0]
+    grant = g("grant_type")
+    if grant == "authorization_code":
+        return handle_grant_code(handler, form, g, req_origin=resolved)
+    if grant == "refresh_token":
+        return handle_grant_refresh(handler, form, g, req_origin=resolved)
+    return security._send_json(handler, 400, {"error": "unsupported_grant_type"})
+
+
+def handle_grant_code(
+    handler: Any,
+    form: Dict[str, List[str]],
+    g: Callable[[str], str],
+    req_origin: Optional[origin_mod._RequestOrigin] = None,
+) -> None:
+    """Exchange an authorization_code for access and refresh tokens."""
+    resolved = req_origin if req_origin is not None else origin_mod._resolve_request_context(handler)
+    code, verifier, redirect_uri = g("code"), g("code_verifier"), g("redirect_uri")
+    raw_resource = g("resource")
+    cid, authed = authenticate_client(handler, form)
+    if not code or not redirect_uri:
+        return security._send_json(handler, 400, {"error": "invalid_request"})
+    req_route = None
+    if raw_resource:
+        req_route = routing._resolve_target_resource(raw_resource, origin=resolved)
+        if req_route is None:
+            return security._send_json(handler, 400, {"error": "invalid_target"})
+    with store._lock, store.store_file_lock():
+        data = store._load_store()
+        store._purge_expired(data)
+        rec = data["codes"].get(code)
+        if rec is None:
+            return security._send_json(handler, 400, {"error": "invalid_grant"})
+        if rec["client_id"] != cid or not authed:
+            return security._send_json(handler, 400, {"error": "invalid_client"})
+        if rec["redirect_uri"] != redirect_uri:
+            return security._send_json(handler, 400, {"error": "invalid_grant"})
+        bound_resource = store._record_resource(rec)
+        if req_route is not None and req_route.resource != bound_resource:
+            return security._send_json(handler, 400, {"error": "invalid_target"})
+        if routing._resolve_target_resource(bound_resource, origin=resolved) is None:
+            return security._send_json(handler, 400, {"error": "invalid_target"})
+        chal = rec.get("challenge")
+        if chal:
+            pkce_ok = False
+            if (rec.get("method") or "S256") == "S256" and verifier:
+                try:
+                    pkce_ok = _ct_eq(routing._s256(verifier), chal)
+                except (ValueError, UnicodeError):
+                    pkce_ok = False
+            if not pkce_ok:
+                del data["codes"][code]
+                store._save_store(data)
+                return security._send_json(handler, 400, {"error": "invalid_grant"})
+        del data["codes"][code]
+        scope = rec.get("scope", " ".join(config.SCOPES))
+        at = issue_access_token(data, cid, scope, resource=bound_resource)
+        rt = issue_refresh_token(data, cid, scope, resource=bound_resource)
+        store._save_store(data)
+    return security._send_json(handler, 200, {
+        "access_token": at,
+        "token_type": "Bearer",
+        "expires_in": int(config.get_setting("ACCESS_TTL")),
+        "refresh_token": rt,
+        "scope": scope,
+    })
+
+
+def handle_grant_refresh(
+    handler: Any,
+    form: Dict[str, List[str]],
+    g: Callable[[str], str],
+    req_origin: Optional[origin_mod._RequestOrigin] = None,
+) -> None:
+    """Exchange a refresh_token for a new access token (and optionally rotate refresh token)."""
+    resolved = req_origin if req_origin is not None else origin_mod._resolve_request_context(handler)
+    rt = g("refresh_token")
+    raw_resource = g("resource")
+    cid, authed = authenticate_client(handler, form)
+    if not rt:
+        return security._send_json(handler, 400, {"error": "invalid_request"})
+    req_route = None
+    if raw_resource:
+        req_route = routing._resolve_target_resource(raw_resource, origin=resolved)
+        if req_route is None:
+            return security._send_json(handler, 400, {"error": "invalid_target"})
+    with store._lock, store.store_file_lock():
+        data = store._load_store()
+        store._purge_expired(data)
+        rec = data["refresh"].get(rt)
+        if rec is None or rec["client_id"] != cid or not authed:
+            return security._send_json(handler, 400, {"error": "invalid_grant"})
+        bound_resource = store._record_resource(rec)
+        if req_route is not None and req_route.resource != bound_resource:
+            return security._send_json(handler, 400, {"error": "invalid_target"})
+        target_route = routing._resolve_target_resource(bound_resource, origin=resolved)
+        if target_route is None:
+            return security._send_json(handler, 400, {"error": "invalid_target"})
+        allowed_scopes = target_route.scopes
+        granted_scope = rec.get("scope", "")
+        granted_set = routing._parse_scopes(granted_scope, allowed_scopes=allowed_scopes)
+        if "scope" in form:
+            norm_req = routing._normalize_scope(g("scope"), allowed_scopes=allowed_scopes)
+            if norm_req is None or not set(norm_req.split(" ")).issubset(granted_set):
+                return security._send_json(handler, 400, {"error": "invalid_scope"})
+            scope = norm_req
+        else:
+            preserved = [t for t in granted_scope.split(" ") if t in granted_set]
+            if not preserved:
+                return security._send_json(handler, 400, {"error": "invalid_scope"})
+            scope = " ".join(preserved)
+        at = issue_access_token(data, cid, scope, resource=bound_resource)
+        if bool(config.get_setting("REFRESH_ROTATE")):
+            del data["refresh"][rt]
+            rt = issue_refresh_token(data, cid, scope, resource=bound_resource)
+        store._save_store(data)
+    return security._send_json(handler, 200, {
+        "access_token": at,
+        "token_type": "Bearer",
+        "expires_in": int(config.get_setting("ACCESS_TTL")),
+        "refresh_token": rt,
+        "scope": scope,
+    })
+
+
+__all__ = [
+    "authenticate_client",
+    "handle_authorize_form",
+    "handle_authorize_status",
+    "handle_authorize_submit",
+    "handle_dcr",
+    "handle_grant_code",
+    "handle_grant_refresh",
+    "handle_token",
+    "issue_access_token",
+    "issue_refresh_token",
+]

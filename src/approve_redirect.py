@@ -19,18 +19,49 @@ verify). This helper avoids transcription entirely:
 
 Usage: approve_redirect.py [location_file] [port] [ttl_seconds]
 """
+from __future__ import annotations
+
+import argparse
 import hmac
+import json
 import os
 import secrets
 import sys
 import threading
 import urllib.parse
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
+from typing import Any, Optional, Sequence, Tuple, Type
+
+try:
+    from common.env import env_int as _common_env_int
+    from common.http_server import BoundedThreadingHTTPServer
+except ImportError:
+    from .common.env import env_int as _common_env_int  # type: ignore[no-redef]
+    from .common.http_server import BoundedThreadingHTTPServer  # type: ignore[no-redef]
+
 
 CLIENT_SOCKET_TIMEOUT = float(os.environ.get("MCP_CLIENT_TIMEOUT", "30"))
 
 
-def validate_location(location):
+def _env_int(name: str, default: int, minimum: int = 1) -> int:
+    return _common_env_int(name, default, minimum=minimum, on_invalid="default")
+
+
+MAX_CONNECTIONS = _env_int("MCP_MAX_CONNECTIONS", 32, minimum=1)
+
+
+class BoundedRedirectServer(BoundedThreadingHTTPServer):
+    def __init__(
+        self,
+        server_address: Tuple[str, int],
+        handler_cls: Type[Any],
+        max_connections: Optional[int] = None,
+    ) -> None:
+        cap = MAX_CONNECTIONS if max_connections is None else max(1, int(max_connections))
+        super().__init__(server_address, handler_cls, max_connections=cap)
+
+
+def validate_location(location: object) -> bool:
     """Return True iff location is a safe, well-formed https URL with a hostname."""
     if not isinstance(location, str) or not location or "\\" in location:
         return False
@@ -46,31 +77,85 @@ def validate_location(location):
     return u.scheme == "https" and bool(u.hostname)
 
 
-def main(argv=None):
-    args = sys.argv[1:] if argv is None else argv
-    loc_file = os.path.expanduser(
-        args[0] if len(args) > 0 else "~/.config/mcp-auth-proxy/loc.txt"
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="approve_redirect.py",
+        description="Serve an OAuth approval redirect Location behind a short one-shot token URL.",
     )
-    port = int(args[1]) if len(args) > 1 else 18799
-    ttl = int(args[2]) if len(args) > 2 else 180
+    parser.add_argument(
+        "location_file",
+        nargs="?",
+        default="~/.config/mcp-auth-proxy/loc.txt",
+        help="Path to file containing the HTTPS redirect Location (default: ~/.config/mcp-auth-proxy/loc.txt).",
+    )
+    parser.add_argument(
+        "port",
+        nargs="?",
+        default="18799",
+        help="Loopback TCP port to listen on (0..65535; default: 18799).",
+    )
+    parser.add_argument(
+        "ttl_seconds",
+        nargs="?",
+        default="180",
+        help="Auto-shutdown timeout in seconds (>= 1; default: 180).",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON output.",
+    )
+    return parser
 
-    with open(loc_file, "r", encoding="utf-8") as f:
-        location = f.read().strip()
+
+def _emit_error(as_json: bool, message: str) -> int:
+    if as_json:
+        print(json.dumps({"ok": False, "error": message}, indent=2), flush=True)
+    else:
+        print(f"Error: {message}", file=sys.stderr, flush=True)
+    return 1
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+
+    loc_file = os.path.expanduser(args.location_file)
+
+    try:
+        port = int(str(args.port).strip())
+    except ValueError:
+        return _emit_error(args.json, f"invalid port: {args.port!r}")
+    if port < 0 or port > 65535:
+        return _emit_error(args.json, f"port must be between 0 and 65535, got {port}")
+
+    try:
+        ttl = int(str(args.ttl_seconds).strip())
+    except ValueError:
+        return _emit_error(args.json, f"invalid ttl_seconds: {args.ttl_seconds!r}")
+    if ttl < 1:
+        return _emit_error(args.json, f"ttl_seconds must be >= 1, got {ttl}")
+
+    try:
+        with open(loc_file, "r", encoding="utf-8") as f:
+            location = f.read().strip()
+    except (FileNotFoundError, OSError) as exc:
+        return _emit_error(args.json, f"failed to read location file {loc_file!r}: {exc}")
 
     if not validate_location(location):
-        raise SystemExit("invalid redirect location in " + loc_file)
+        return _emit_error(args.json, f"invalid redirect location in {loc_file}")
 
     token = "go-" + secrets.token_urlsafe(24)
     served_lock = threading.Lock()
     served = False
 
     class Handler(BaseHTTPRequestHandler):
-        def setup(self):
+        def setup(self) -> None:
             super().setup()
             if CLIENT_SOCKET_TIMEOUT > 0:
                 self.connection.settimeout(CLIENT_SOCKET_TIMEOUT)
 
-        def do_GET(self):
+        def do_GET(self) -> None:
             nonlocal served
             matched = False
             if hmac.compare_digest(
@@ -94,22 +179,39 @@ def main(argv=None):
                 self.send_header("Content-Length", "0")
                 self.end_headers()
 
-        def log_message(self, *args):
+        def log_message(self, *args: Any) -> None:
             pass
 
-    srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
-    srv.daemon_threads = True
+    try:
+        srv = BoundedRedirectServer(("127.0.0.1", port), Handler)
+    except OSError as exc:
+        return _emit_error(args.json, f"failed to bind 127.0.0.1:{port}: {exc}")
+
+    bound_port = int(srv.server_address[1])
+    one_shot_url = f"http://127.0.0.1:{bound_port}/{token}"
     timer = threading.Timer(ttl, srv.shutdown)
     timer.daemon = True
     timer.start()
 
-    print(f"open (one-shot, {ttl}s TTL): http://127.0.0.1:{port}/{token}", flush=True)
+    if args.json:
+        print(json.dumps({
+            "ok": True,
+            "url": one_shot_url,
+            "port": bound_port,
+            "ttl_seconds": ttl,
+            "location_file": loc_file,
+        }, indent=2), flush=True)
+    else:
+        print(f"open (one-shot, {ttl}s TTL): {one_shot_url}", flush=True)
     try:
         srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
     finally:
         timer.cancel()
         srv.server_close()
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

@@ -1,0 +1,1176 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>ASTROLABE — GeminiWebMCP Local Admin</title>
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+  <!-- Atmospheric Full-Viewport Celestial Star-Chart Backdrop -->
+  <div id="celestial-backdrop" class="celestial-backdrop" aria-hidden="true">
+    <svg id="celestial-backdrop-svg" class="celestial-backdrop-svg" viewBox="0 0 1440 900" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
+      <defs>
+        <radialGradient id="celestial-glow-tl" cx="14%" cy="14%" r="36%">
+          <stop offset="0%" stop-color="#D4AF37" stop-opacity="0.09"/>
+          <stop offset="48%" stop-color="#4A4228" stop-opacity="0.045"/>
+          <stop offset="100%" stop-color="#0A0B0E" stop-opacity="0"/>
+        </radialGradient>
+        <radialGradient id="celestial-glow-bl" cx="10%" cy="92%" r="42%">
+          <stop offset="0%" stop-color="#D4AF37" stop-opacity="0.1"/>
+          <stop offset="45%" stop-color="#4A4228" stop-opacity="0.05"/>
+          <stop offset="100%" stop-color="#0A0B0E" stop-opacity="0"/>
+        </radialGradient>
+        <radialGradient id="celestial-glow-tr" cx="92%" cy="12%" r="28%">
+          <stop offset="0%" stop-color="#4A4228" stop-opacity="0.05"/>
+          <stop offset="100%" stop-color="#0A0B0E" stop-opacity="0"/>
+        </radialGradient>
+      </defs>
+
+      <!-- Subtle Ambient Obsidian-Brass Washes -->
+      <rect x="0" y="0" width="1440" height="900" fill="url(#celestial-glow-tl)"/>
+      <rect x="0" y="0" width="1440" height="900" fill="url(#celestial-glow-bl)"/>
+      <rect x="0" y="0" width="1440" height="900" fill="url(#celestial-glow-tr)"/>
+
+      <!-- Sweeping Ecliptic & Celestial Meridian Graticule -->
+      <g class="celestial-graticule" fill="none">
+        <!-- Long sweeping ecliptic & meridian arcs -->
+        <path d="M -80,210 Q 420,90 960,260 T 1540,140" stroke="#4A4228" stroke-width="0.85" stroke-dasharray="6 8" opacity="0.34"/>
+        <path d="M -60,640 Q 460,510 980,680 T 1520,560" stroke="#272A34" stroke-width="0.75" opacity="0.48"/>
+        <path d="M 190,-40 Q 120,420 340,940" stroke="#272A34" stroke-width="0.7" stroke-dasharray="3 7" opacity="0.46"/>
+        <path d="M 480,-40 Q 410,430 580,940" stroke="#272A34" stroke-width="0.6" opacity="0.34"/>
+        <path d="M 1180,-40 Q 1270,440 1120,940" stroke="#272A34" stroke-width="0.6" stroke-dasharray="2 8" opacity="0.28"/>
+
+        <!-- Upper-Left Celestial Meridian Arcs -->
+        <circle cx="52" cy="48" r="190" stroke="#4A4228" stroke-width="0.8" stroke-dasharray="3 6" opacity="0.32"/>
+        <circle cx="52" cy="48" r="275" stroke="#272A34" stroke-width="0.65" opacity="0.42"/>
+        <line x1="52" y1="48" x2="290" y2="185" stroke="#4A4228" stroke-width="0.55" stroke-dasharray="2 7" opacity="0.26"/>
+        <line x1="52" y1="48" x2="185" y2="295" stroke="#272A34" stroke-width="0.55" stroke-dasharray="2 7" opacity="0.32"/>
+
+        <!-- Lower-Left Brass-Etched Planisphere / Sextant Quadrant Arc -->
+        <circle cx="0" cy="900" r="210" stroke="#4A4228" stroke-width="0.9" opacity="0.36"/>
+        <circle cx="0" cy="900" r="268" stroke="#4A4228" stroke-width="0.8" stroke-dasharray="2 6 10 6" opacity="0.38"/>
+        <circle cx="0" cy="900" r="348" stroke="#272A34" stroke-width="0.85" opacity="0.52"/>
+        <circle cx="0" cy="900" r="432" stroke="#4A4228" stroke-width="0.7" stroke-dasharray="4 8" opacity="0.26"/>
+        <circle cx="0" cy="900" r="520" stroke="#272A34" stroke-width="0.6" opacity="0.32"/>
+
+        <!-- Planisphere Radial Azimuth Spokes (15, 30, 45, 60, 75 deg from bottom-left) -->
+        <line x1="0" y1="900" x2="502" y2="765" stroke="#272A34" stroke-width="0.6" opacity="0.38"/>
+        <line x1="0" y1="900" x2="450" y2="640" stroke="#4A4228" stroke-width="0.65" stroke-dasharray="3 6" opacity="0.28"/>
+        <line x1="0" y1="900" x2="368" y2="532" stroke="#4A4228" stroke-width="0.7" opacity="0.32"/>
+        <line x1="0" y1="900" x2="260" y2="450" stroke="#272A34" stroke-width="0.6" stroke-dasharray="2 6" opacity="0.34"/>
+        <line x1="0" y1="900" x2="135" y2="398" stroke="#272A34" stroke-width="0.55" opacity="0.3"/>
+
+        <!-- Fine Sextant Rim Ticks on r=348 -->
+        <line x1="338" y1="809" x2="346" y2="807" stroke="#D4AF37" stroke-width="0.9" opacity="0.38"/>
+        <line x1="296" y1="729" x2="303" y2="725" stroke="#D4AF37" stroke-width="0.9" opacity="0.38"/>
+        <line x1="240" y1="660" x2="246" y2="654" stroke="#D4AF37" stroke-width="1" opacity="0.45"/>
+        <line x1="171" y1="604" x2="175" y2="597" stroke="#D4AF37" stroke-width="0.9" opacity="0.38"/>
+        <line x1="91" y1="562" x2="93" y2="554" stroke="#D4AF37" stroke-width="0.9" opacity="0.38"/>
+      </g>
+
+      <!-- Constellation Filaments (Upper-Left, Lower-Left & Subtle Right Balance) -->
+      <g class="celestial-constellations" fill="none" stroke="#4A4228" stroke-width="0.65" opacity="0.34">
+        <!-- Upper-Left Constellation (Draco / Cassiopeia arc) -->
+        <polyline points="42,118 96,86 154,126 218,98 264,148 318,120"/>
+        <line x1="154" y1="126" x2="128" y2="188"/>
+        <line x1="96" y1="86" x2="68" y2="44"/>
+
+        <!-- Lower-Left Constellation (Astrolabe Sextans cluster) -->
+        <polyline points="54,742 118,694 188,722 252,664 334,704 398,652"/>
+        <polyline points="118,694 146,812 232,844 308,790 334,704"/>
+        <line x1="54" y1="742" x2="88" y2="854"/>
+
+        <!-- Subtle Right-Edge Balancing Filament -->
+        <polyline points="1290,140 1344,186 1396,154 1418,228" opacity="0.65"/>
+        <polyline points="1310,740 1368,788 1412,732" opacity="0.65"/>
+      </g>
+
+      <!-- Starlight Nodes & Four-Point Brass Star Diamonds -->
+      <g class="celestial-stars">
+        <!-- Upper-Left Stars -->
+        <polygon class="celestial-star" points="96,81 98,85 102,86 98,87 96,91 94,87 90,86 94,85" fill="#D4AF37" opacity="0.58"/>
+        <circle class="celestial-star-slow" cx="42" cy="118" r="1.5" fill="#F3F4F6" opacity="0.45"/>
+        <circle class="celestial-star-alt" cx="154" cy="126" r="1.8" fill="#D4AF37" opacity="0.52"/>
+        <circle class="celestial-star" cx="218" cy="98" r="1.4" fill="#F3F4F6" opacity="0.42"/>
+        <circle class="celestial-star-slow" cx="264" cy="148" r="1.3" fill="#9CA3AF" opacity="0.38"/>
+        <circle class="celestial-star-alt" cx="318" cy="120" r="1.6" fill="#D4AF37" opacity="0.44"/>
+        <circle class="celestial-star" cx="128" cy="188" r="1.2" fill="#F3F4F6" opacity="0.36"/>
+        <circle class="celestial-star-slow" cx="68" cy="44" r="1.3" fill="#D4AF37" opacity="0.4"/>
+
+        <!-- Lower-Left Stars -->
+        <polygon class="celestial-star-alt" points="118,688 120,692 124,694 120,696 118,700 116,696 112,694 116,692" fill="#D4AF37" opacity="0.62"/>
+        <polygon class="celestial-star" points="252,659 253.5,662.5 257,664 253.5,665.5 252,669 250.5,665.5 247,664 250.5,662.5" fill="#F2CA50" opacity="0.52"/>
+        <circle class="celestial-star" cx="54" cy="742" r="1.7" fill="#F3F4F6" opacity="0.46"/>
+        <circle class="celestial-star-slow" cx="188" cy="722" r="1.5" fill="#D4AF37" opacity="0.48"/>
+        <circle class="celestial-star-alt" cx="334" cy="704" r="1.8" fill="#F3F4F6" opacity="0.42"/>
+        <circle class="celestial-star" cx="398" cy="652" r="1.3" fill="#D4AF37" opacity="0.4"/>
+        <circle class="celestial-star-slow" cx="146" cy="812" r="1.6" fill="#F3F4F6" opacity="0.44"/>
+        <circle class="celestial-star-alt" cx="232" cy="844" r="1.9" fill="#D4AF37" opacity="0.5"/>
+        <circle class="celestial-star" cx="308" cy="790" r="1.4" fill="#9CA3AF" opacity="0.42"/>
+        <circle class="celestial-star-slow" cx="88" cy="854" r="1.5" fill="#D4AF37" opacity="0.46"/>
+        <circle class="celestial-star" cx="28" cy="642" r="1.2" fill="#9CA3AF" opacity="0.34"/>
+        <circle class="celestial-star-alt" cx="448" cy="832" r="1.4" fill="#D4AF37" opacity="0.36"/>
+
+        <!-- Subtle Right-Edge Stars -->
+        <circle class="celestial-star-slow" cx="1290" cy="140" r="1.4" fill="#D4AF37" opacity="0.36"/>
+        <circle class="celestial-star" cx="1344" cy="186" r="1.5" fill="#F3F4F6" opacity="0.34"/>
+        <circle class="celestial-star-alt" cx="1396" cy="154" r="1.3" fill="#D4AF37" opacity="0.38"/>
+        <circle class="celestial-star" cx="1368" cy="788" r="1.5" fill="#D4AF37" opacity="0.36"/>
+        <circle class="celestial-star-slow" cx="1412" cy="732" r="1.2" fill="#F3F4F6" opacity="0.3"/>
+      </g>
+    </svg>
+  </div>
+
+  <!-- Login Gate (shown when unauthenticated) -->
+  <div id="login-gate" class="login-gate hidden" role="dialog" aria-labelledby="login-title">
+    <div class="login-card">
+      <div class="login-emblem">
+        <svg viewBox="0 0 64 64" width="48" height="48" aria-hidden="true">
+          <circle cx="32" cy="32" r="28" fill="none" stroke="#4A4228" stroke-width="1"/>
+          <circle cx="32" cy="32" r="20" fill="none" stroke="#D4AF37" stroke-width="1.25" stroke-dasharray="4 3"/>
+          <circle cx="32" cy="32" r="8" fill="none" stroke="#D4AF37" stroke-width="1.5"/>
+          <polygon points="32,12 36,16 32,20 28,16" fill="#D4AF37"/>
+          <line x1="32" y1="2" x2="32" y2="62" stroke="#272A34" stroke-width="0.75"/>
+          <line x1="2" y1="32" x2="62" y2="32" stroke="#272A34" stroke-width="0.75"/>
+        </svg>
+      </div>
+      <h1 id="login-title" class="ceremonial-title">ASTROLABE</h1>
+      <p class="login-subtitle mono">SEALED LOOPBACK CONTROL · 127.0.0.1</p>
+      <form id="login-form" class="login-form" autocomplete="off">
+        <label for="owner-code-input" class="field-label mono">HOST OWNER CODE</label>
+        <input id="owner-code-input" name="owner_code" type="password" class="input-field mono" placeholder="Enter owner_code" required>
+        <div id="login-error" class="alert-error mono hidden" role="alert"></div>
+        <div id="login-guidance" class="login-guidance mono hidden" role="region" aria-label="Setup guidance"></div>
+        <button type="submit" class="btn btn-brass btn-full ceremonial">UNLOCK SESSION</button>
+      </form>
+      <p class="login-footnote mono">Zero external requests · HttpOnly SameSite=Strict · CSRF guarded</p>
+    </div>
+  </div>
+
+  <!-- Main Authenticated Shell -->
+  <div id="app-shell" class="app-shell hidden">
+    <!-- Top Header Bar -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand">
+          <svg class="brand-icon" viewBox="0 0 28 28" width="22" height="22" aria-hidden="true">
+            <circle cx="14" cy="14" r="12" fill="none" stroke="#D4AF37" stroke-width="1.25"/>
+            <circle cx="14" cy="14" r="5" fill="none" stroke="#D4AF37" stroke-width="1"/>
+            <polygon points="14,2 16,5 14,8 12,5" fill="#D4AF37"/>
+            <polygon points="14,20 16,23 14,26 12,23" fill="#4A4228"/>
+            <polygon points="2,14 5,12 8,14 5,16" fill="#4A4228"/>
+            <polygon points="20,14 23,12 26,14 23,16" fill="#4A4228"/>
+          </svg>
+          <span class="brand-title ceremonial">ASTROLABE</span>
+        </div>
+        <div class="topbar-divider"></div>
+        <div class="server-switcher-wrap">
+          <label class="sr-only" for="mcp-switcher">MCP Server Selector</label>
+          <select id="mcp-switcher" class="select-field mono" aria-label="Select MCP server">
+            <option value="default">/mcp/default</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="topbar-center" id="topbar-status-drawer">
+        <div class="status-badge" id="badge-admin-sealed" title="SEALED 127.0.0.1:8030 Local Only">
+          <span class="badge-dot dot-brass"></span>
+          <span class="mono" id="badge-admin-text">SEALED :8030</span>
+        </div>
+        <div class="status-badge" id="badge-tunnel-isolated" title="Port 8020 Tunnel Isolated">
+          <span class="badge-dot dot-brass" id="dot-proxy"></span>
+          <span class="mono" id="badge-proxy-text">8020 ISOLATED</span>
+        </div>
+        <div class="status-badge" id="badge-bridge-health" title="BRIDGE 127.0.0.1:8010">
+          <span class="badge-dot dot-muted" id="dot-bridge"></span>
+          <span class="mono" id="badge-bridge-text">8010 OK</span>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <button id="status-drawer-toggle" type="button" class="btn btn-outline-sm mono status-drawer-toggle" aria-expanded="false" aria-controls="topbar-status-drawer" title="Toggle isolation and service health details">
+          <span class="badge-dot dot-brass" id="status-summary-dot"></span>
+          <span id="status-summary-text">ALL OK</span>
+        </button>
+        <button id="widget-view-btn" type="button" class="btn btn-outline mono" aria-pressed="false">WIDGET VIEW</button>
+        <button id="logout-btn" type="button" class="btn btn-brass-outline ceremonial">Lock Session</button>
+      </div>
+    </header>
+
+    <!-- Polite Screen-Reader Live Region for Destructive Confirmations -->
+    <div id="sr-status-region" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
+
+    <!-- Toast / Global Status Banner -->
+    <div id="global-toast" class="toast hidden mono" role="status" aria-live="polite">
+      <span id="global-toast-msg" class="toast-msg"></span>
+      <button id="global-toast-close" type="button" class="toast-close mono" aria-label="Dismiss notification">&times;</button>
+    </div>
+
+    <!-- Main Split Two-Pane Workspace -->
+    <main id="workspace" class="workspace">
+      <!-- Left Pane: Concentric Astrolabe Dial, Telemetry Counters & Celestial Almanac -->
+      <section class="pane pane-left" aria-label="Orbital Telemetry">
+        <!-- Four-Corner Engraved Brass Filigree Brackets -->
+        <span class="pane-corner pane-corner-tl" aria-hidden="true"></span>
+        <span class="pane-corner pane-corner-tr" aria-hidden="true"></span>
+        <span class="pane-corner pane-corner-bl" aria-hidden="true"></span>
+        <span class="pane-corner pane-corner-br" aria-hidden="true"></span>
+
+        <div class="pane-header">
+          <h2 class="ceremonial-label">ORBITAL TELEMETRY</h2>
+          <span id="telemetry-epoch" class="mono text-brass">EPOCH —</span>
+        </div>
+
+        <div class="astrolabe-stage">
+          <svg id="astrolabe-svg" class="astrolabe-svg" viewBox="0 0 400 400" role="img" aria-label="Astrolabe Gateway and Bridge Dial">
+            <defs>
+              <radialGradient id="dial-plate-bg" cx="50%" cy="46%" r="54%">
+                <stop offset="0%" stop-color="#1A1E2A"/>
+                <stop offset="56%" stop-color="#0F1118"/>
+                <stop offset="100%" stop-color="#08090C"/>
+              </radialGradient>
+              <radialGradient id="core-medallion-bg" cx="50%" cy="38%" r="62%">
+                <stop offset="0%" stop-color="#1E2230"/>
+                <stop offset="68%" stop-color="#101219"/>
+                <stop offset="100%" stop-color="#090A0E"/>
+              </radialGradient>
+              <linearGradient id="brass-bevel" x1="0%" y1="0%" x2="100%" y2="100%">
+                <stop offset="0%" stop-color="#F2CA50"/>
+                <stop offset="42%" stop-color="#D4AF37"/>
+                <stop offset="76%" stop-color="#9A7A20"/>
+                <stop offset="100%" stop-color="#DFBC52"/>
+              </linearGradient>
+              <linearGradient id="brass-aged" x1="0%" y1="0%" x2="100%" y2="100%">
+                <stop offset="0%" stop-color="#6E613B"/>
+                <stop offset="50%" stop-color="#4A4228"/>
+                <stop offset="100%" stop-color="#2F2A1A"/>
+              </linearGradient>
+              <linearGradient id="eclipse-bevel" x1="0%" y1="0%" x2="100%" y2="100%">
+                <stop offset="0%" stop-color="#EF4444"/>
+                <stop offset="55%" stop-color="#DC2626"/>
+                <stop offset="100%" stop-color="#991B1B"/>
+              </linearGradient>
+              <filter id="brass-glow" x="-35%" y="-35%" width="170%" height="170%">
+                <feGaussianBlur stdDeviation="2.6" result="blur"/>
+                <feComposite in="SourceGraphic" in2="blur" operator="over"/>
+              </filter>
+              <filter id="core-shadow" x="-20%" y="-20%" width="140%" height="140%">
+                <feDropShadow dx="0" dy="2" stdDeviation="4" flood-color="#000000" flood-opacity="0.65"/>
+              </filter>
+            </defs>
+
+            <!-- Corner Astronomical / Alchemical Motifs Outside Outer Dial Ring -->
+            <g id="svg-corner-motifs" class="astrolabe-corner-motifs" aria-hidden="true">
+              <!-- Top-Left: Solar/Crescent Astrolabe Crest & Quadrant Vernier Arc -->
+              <g class="corner-motif-tl">
+                <path d="M 8,62 A 54,54 0 0 1 62,8" fill="none" stroke="#4A4228" stroke-width="0.9" opacity="0.82"/>
+                <path d="M 13,56 A 43,43 0 0 1 56,13" fill="none" stroke="#272A34" stroke-width="0.65" stroke-dasharray="2 3"/>
+                <line x1="16" y1="42" x2="21" y2="44" stroke="#D4AF37" stroke-width="0.8" opacity="0.72"/>
+                <line x1="28" y1="28" x2="32" y2="32" stroke="#D4AF37" stroke-width="0.9" opacity="0.82"/>
+                <line x1="42" y1="16" x2="44" y2="21" stroke="#D4AF37" stroke-width="0.8" opacity="0.72"/>
+                <!-- Crescent Moon & 4-Point Solar Star -->
+                <path d="M 21,15 A 7.5,7.5 0 1 0 21,29 A 5.6,5.6 0 1 1 21,15 Z" fill="#D4AF37" opacity="0.85"/>
+                <polygon points="27,18 28.2,20.8 31,22 28.2,23.2 27,26 25.8,23.2 23,22 25.8,20.8" fill="#F2CA50" opacity="0.9"/>
+                <text x="12" y="74" text-anchor="start" fill="#6E613B" class="svg-corner-label">N·000°</text>
+              </g>
+
+              <!-- Top-Right: Sextant Quadrant Arc & Compass Fleur -->
+              <g class="corner-motif-tr">
+                <path d="M 338,8 A 54,54 0 0 1 392,62" fill="none" stroke="#4A4228" stroke-width="0.9" opacity="0.82"/>
+                <path d="M 344,13 A 43,43 0 0 1 387,56" fill="none" stroke="#272A34" stroke-width="0.65" stroke-dasharray="2 3"/>
+                <line x1="358" y1="16" x2="356" y2="21" stroke="#D4AF37" stroke-width="0.8" opacity="0.72"/>
+                <line x1="372" y1="28" x2="368" y2="32" stroke="#D4AF37" stroke-width="0.9" opacity="0.82"/>
+                <line x1="384" y1="42" x2="379" y2="44" stroke="#D4AF37" stroke-width="0.8" opacity="0.72"/>
+                <!-- Compass Fleur / Armillary -->
+                <circle cx="378" cy="22" r="6.5" fill="none" stroke="#4A4228" stroke-width="0.85"/>
+                <polygon points="378,13 379.5,20.5 387,22 379.5,23.5 378,31 376.5,23.5 369,22 376.5,20.5" fill="#D4AF37" opacity="0.82"/>
+                <text x="388" y="74" text-anchor="end" fill="#6E613B" class="svg-corner-label">E·090°</text>
+              </g>
+
+              <!-- Bottom-Left: Engraved Vernier Arc & Constellation Cluster -->
+              <g class="corner-motif-bl">
+                <path d="M 8,338 A 54,54 0 0 0 62,392" fill="none" stroke="#4A4228" stroke-width="0.9" opacity="0.82"/>
+                <path d="M 13,344 A 43,43 0 0 0 56,387" fill="none" stroke="#272A34" stroke-width="0.65" stroke-dasharray="2 3"/>
+                <line x1="16" y1="358" x2="21" y2="356" stroke="#D4AF37" stroke-width="0.8" opacity="0.72"/>
+                <line x1="28" y1="372" x2="32" y2="368" stroke="#D4AF37" stroke-width="0.9" opacity="0.82"/>
+                <line x1="42" y1="384" x2="44" y2="379" stroke="#D4AF37" stroke-width="0.8" opacity="0.72"/>
+                <!-- 3-Star Constellation & Alchemical Diamond -->
+                <polyline points="14,380 23,372 32,383" fill="none" stroke="#4A4228" stroke-width="0.75" opacity="0.85"/>
+                <circle cx="14" cy="380" r="1.4" fill="#F3F4F6" opacity="0.78"/>
+                <polygon points="23,368 25,372 23,376 21,372" fill="#D4AF37" opacity="0.88"/>
+                <circle cx="32" cy="383" r="1.4" fill="#D4AF37" opacity="0.78"/>
+                <text x="12" y="331" text-anchor="start" fill="#6E613B" class="svg-corner-label">W·270°</text>
+              </g>
+
+              <!-- Bottom-Right: Matching Vernier Arc & Planetary Orbit Marker -->
+              <g class="corner-motif-br">
+                <path d="M 338,392 A 54,54 0 0 0 392,338" fill="none" stroke="#4A4228" stroke-width="0.9" opacity="0.82"/>
+                <path d="M 344,387 A 43,43 0 0 0 387,344" fill="none" stroke="#272A34" stroke-width="0.65" stroke-dasharray="2 3"/>
+                <line x1="358" y1="384" x2="356" y2="379" stroke="#D4AF37" stroke-width="0.8" opacity="0.72"/>
+                <line x1="372" y1="372" x2="368" y2="368" stroke="#D4AF37" stroke-width="0.9" opacity="0.82"/>
+                <line x1="384" y1="358" x2="379" y2="356" stroke="#D4AF37" stroke-width="0.8" opacity="0.72"/>
+                <!-- Planetary Orbit & Starlight Diamond -->
+                <ellipse cx="378" cy="378" rx="9" ry="4.2" transform="rotate(-32 378 378)" fill="none" stroke="#4A4228" stroke-width="0.85"/>
+                <circle cx="378" cy="378" r="2.6" fill="#D4AF37" opacity="0.85"/>
+                <circle cx="385" cy="373" r="1.1" fill="#F2CA50" opacity="0.85"/>
+                <text x="388" y="331" text-anchor="end" fill="#6E613B" class="svg-corner-label">S·180°</text>
+              </g>
+            </g>
+
+            <!-- Recessed Obsidian Dial Plate & Outer Bezel -->
+            <circle cx="200" cy="200" r="181" fill="url(#dial-plate-bg)" stroke="#272A34" stroke-width="1"/>
+            <circle cx="200" cy="200" r="177" fill="none" stroke="url(#brass-aged)" stroke-width="0.75" opacity="0.75"/>
+            <!-- Subtle Concentric Micro-Engraving Plate Rings -->
+            <circle cx="200" cy="200" r="173" fill="none" stroke="#1E222E" stroke-width="0.55" stroke-dasharray="1 4"/>
+            <circle cx="200" cy="200" r="148" fill="none" stroke="#1E222E" stroke-width="0.6" stroke-dasharray="3 6" opacity="0.85"/>
+            <circle cx="200" cy="200" r="110" fill="none" stroke="#1B1E28" stroke-width="0.6" stroke-dasharray="2 5" opacity="0.85"/>
+
+            <!-- 360-Degree Astronomical Tick Ring (populated once in overview.js) -->
+            <g id="svg-degree-ticks" aria-hidden="true"></g>
+
+            <!-- Slow Clockwise Outer Celestial Filigree Ring -->
+            <g id="ring-outer-filigree" class="astrolabe-filigree-outer" aria-hidden="true">
+              <circle cx="200" cy="200" r="168" fill="none" stroke="#4A4228" stroke-width="0.75" stroke-dasharray="2 6 10 6" opacity="0.75"/>
+              <circle cx="200" cy="200" r="164" fill="none" stroke="#272A34" stroke-width="0.5" stroke-dasharray="1 5"/>
+            </g>
+
+            <!-- Sacred Geometry Crosshairs (Cardinal + Diagonal) -->
+            <g class="astrolabe-crosshairs" aria-hidden="true">
+              <line x1="200" y1="36" x2="200" y2="364" stroke="#272A34" stroke-width="0.7" stroke-dasharray="2 5"/>
+              <line x1="36" y1="200" x2="364" y2="200" stroke="#272A34" stroke-width="0.7" stroke-dasharray="2 5"/>
+              <line x1="87" y1="87" x2="313" y2="313" stroke="#272A34" stroke-width="0.5" stroke-dasharray="1 6" opacity="0.7"/>
+              <line x1="313" y1="87" x2="87" y2="313" stroke="#272A34" stroke-width="0.5" stroke-dasharray="1 6" opacity="0.7"/>
+            </g>
+
+            <!-- Outer Ring: 8020 Public OAuth Gateway -->
+            <circle id="ring-outer-base" cx="200" cy="200" r="160" fill="none" stroke="url(#brass-aged)" stroke-width="1.25"/>
+            <circle id="ring-outer-arc" cx="200" cy="200" r="160" fill="none" stroke="#D4AF37" stroke-width="2.25"
+                    stroke-linecap="round" stroke-dasharray="1005.31 1005.31" stroke-dashoffset="502.65" transform="rotate(-90 200 200)"/>
+
+            <!-- Machined Worker Orbit Track (r=126) -->
+            <circle id="ring-orbit-track" cx="200" cy="200" r="126" fill="none" stroke="#272A34" stroke-width="0.9" stroke-dasharray="3 4"/>
+            <circle cx="200" cy="200" r="122" fill="none" stroke="#1B1E28" stroke-width="0.6"/>
+
+            <!-- Outer Ring Labels -->
+            <text id="svg-outer-label" x="200" y="10" text-anchor="middle" fill="#F3F4F6" class="svg-mono-label">8020 · OAUTH GATEWAY</text>
+            <text id="svg-outer-sublabel" x="200" y="397" text-anchor="middle" fill="#D4AF37" class="svg-mono-sub">PROXY STANDBY · 0 PENDING</text>
+
+            <!-- 8 Handshake Nodes on Outer Ring -->
+            <g id="svg-handshake-nodes" fill="#12141A" stroke="#4A4228" stroke-width="1.25">
+              <circle cx="200" cy="40" r="4"/>
+              <circle cx="313.1" cy="86.9" r="3.5"/>
+              <circle cx="360" cy="200" r="3.5"/>
+              <circle cx="313.1" cy="313.1" r="3.5"/>
+              <circle cx="200" cy="360" r="3.5"/>
+              <circle cx="86.9" cy="313.1" r="3.5"/>
+              <circle cx="40" cy="200" r="3.5"/>
+              <circle cx="86.9" cy="86.9" r="3.5"/>
+            </g>
+
+            <!-- Inner Ring: 8010 Protected Loopback Bridge -->
+            <circle id="ring-inner-base" cx="200" cy="200" r="96" fill="none" stroke="#4A4228" stroke-width="1.5"/>
+            <circle id="ring-inner-guide" cx="200" cy="200" r="88" fill="none" stroke="#4A4228" stroke-width="0.85" stroke-dasharray="4 4" opacity="0.8"/>
+
+            <!-- Sacred-Geometry Inner Reticle (Counter-Rotating Octagon & Diamond) -->
+            <g id="ring-sacred-reticle" class="astrolabe-sacred-reticle" aria-hidden="true">
+              <polygon points="200,124 253.7,146.3 276,200 253.7,253.7 200,276 146.3,253.7 124,200 146.3,146.3"
+                       fill="none" stroke="#272A34" stroke-width="0.75"/>
+              <polygon points="200,130 270,200 200,270 130,200"
+                       fill="none" stroke="#4A4228" stroke-width="0.65" opacity="0.65"/>
+              <circle cx="200" cy="200" r="76" fill="none" stroke="#272A34" stroke-width="0.6" stroke-dasharray="1 5"/>
+            </g>
+
+            <!-- Central Status Medallion -->
+            <g id="core-medallion">
+              <circle id="ring-core-pulse" cx="200" cy="200" r="68" fill="none" stroke="#4A4228" stroke-width="0.85" stroke-dasharray="8 6" opacity="0.75"/>
+              <circle cx="200" cy="200" r="63" fill="url(#core-medallion-bg)" stroke="url(#brass-aged)" stroke-width="1.15" filter="url(#core-shadow)"/>
+              <circle cx="200" cy="200" r="58" fill="none" stroke="#272A34" stroke-width="0.65"/>
+              <polygon points="200,145 203,149 200,153 197,149" fill="#D4AF37" opacity="0.85"/>
+              <polygon points="200,247 203,251 200,255 197,251" fill="#4A4228" opacity="0.85"/>
+              <text id="svg-core-title" x="200" y="186" text-anchor="middle" fill="#F3F4F6" class="svg-serif-core">BRIDGE</text>
+              <text id="svg-core-addr" x="200" y="205" text-anchor="middle" fill="#9CA3AF" class="svg-mono-core">127.0.0.1:8010</text>
+              <text id="svg-core-state" x="200" y="222" text-anchor="middle" fill="#D4AF37" class="svg-mono-tiny">LOOPBACK SEALED</text>
+            </g>
+
+            <!-- Dynamic 0..N-1 Worker Satellite Runes (populated via polar coordinates in overview.js) -->
+            <g id="svg-worker-runes"></g>
+          </svg>
+        </div>
+
+        <!-- Bottom Telemetry Counters -->
+        <div class="kpi-strip">
+          <div class="kpi-cell">
+            <div class="kpi-label mono">Active Sessions</div>
+            <div id="kpi-sessions" class="kpi-value mono">00</div>
+          </div>
+          <div class="kpi-cell">
+            <div class="kpi-label mono">Pool Capacity</div>
+            <div id="kpi-capacity" class="kpi-value mono text-brass">0 / 0</div>
+          </div>
+          <div class="kpi-cell">
+            <div class="kpi-label mono">Polling Status</div>
+            <div id="kpi-polling" class="kpi-value mono text-brass">LIVE</div>
+          </div>
+        </div>
+
+        <!-- Ornate Engraved Brass Hairline + Diamond Ornament Divider -->
+        <div class="almanac-divider" aria-hidden="true">
+          <span class="almanac-divider-line"></span>
+          <svg class="almanac-divider-ornament" viewBox="0 0 48 12" width="48" height="12" aria-hidden="true">
+            <line x1="0" y1="6" x2="16" y2="6" stroke="#4A4228" stroke-width="0.9"/>
+            <polygon points="24,1 29,6 24,11 19,6" fill="none" stroke="#D4AF37" stroke-width="1"/>
+            <polygon points="24,3.5 26.5,6 24,8.5 21.5,6" fill="#D4AF37"/>
+            <circle cx="14" cy="6" r="1.1" fill="#4A4228"/>
+            <circle cx="34" cy="6" r="1.1" fill="#4A4228"/>
+            <line x1="32" y1="6" x2="48" y2="6" stroke="#4A4228" stroke-width="0.9"/>
+          </svg>
+          <span class="almanac-divider-line"></span>
+        </div>
+
+        <!-- Celestial Almanac & Conduit Sigil Module (hidden in Widget View) -->
+        <div id="almanac-panel" class="almanac-panel" role="region" aria-label="Celestial Almanac and Conduit Telemetry">
+          <!-- 1. Almanac Header & Live Lunar Phase Medallion -->
+          <div class="almanac-header">
+            <div class="almanac-lunar-wrap">
+              <svg id="almanac-lunar-svg" class="almanac-lunar-svg" viewBox="0 0 36 36" width="34" height="34" role="img" aria-label="Current lunar phase">
+                <circle cx="18" cy="18" r="16.5" fill="none" stroke="#4A4228" stroke-width="0.8" stroke-dasharray="2 3"/>
+                <circle cx="18" cy="18" r="13.5" fill="#0B0C10" stroke="#D4AF37" stroke-width="1"/>
+                <path id="almanac-lunar-lit" d="M 18 6 A 12 12 0 0 1 18 30 A 6 12 0 0 0 18 6 Z" fill="#D4AF37"/>
+                <circle cx="18" cy="18" r="12" fill="none" stroke="#272A34" stroke-width="0.6"/>
+              </svg>
+              <div class="almanac-title-block">
+                <h3 class="ceremonial-label almanac-title">CELESTIAL ALMANAC</h3>
+                <div id="almanac-phase-label" class="almanac-phase-sub mono text-muted">LUNAR PHASE · —</div>
+              </div>
+            </div>
+            <span id="almanac-sidereal-badge" class="almanac-badge mono text-brass">UTC —</span>
+          </div>
+
+          <!-- 2. Engraved Conduit & Covenant Telemetry Plate -->
+          <div class="almanac-telemetry-plate">
+            <!-- Row 1: Active Route & Isolation Sigil -->
+            <div class="almanac-row">
+              <div class="almanac-row-lead">
+                <svg id="almanac-route-sigil" class="almanac-sigil is-brass" viewBox="0 0 16 16" width="15" height="15" aria-hidden="true">
+                  <polygon points="8,1 15,8 8,15 1,8" fill="none" stroke="currentColor" stroke-width="1.2"/>
+                  <circle cx="8" cy="8" r="2.2" fill="currentColor"/>
+                </svg>
+                <span class="almanac-row-key mono">ROUTE</span>
+              </div>
+              <div class="almanac-row-val mono">
+                <span id="almanac-route-value" class="almanac-route-path">/mcp/default</span>
+                <span id="almanac-isolation-badge" class="almanac-pill">SHARED</span>
+              </div>
+            </div>
+
+            <!-- Row 2: OAuth Covenant Posture & Engraved Hairline Brass Meter -->
+            <div class="almanac-row almanac-row-meter">
+              <div class="almanac-row-top">
+                <div class="almanac-row-lead">
+                  <svg id="almanac-covenant-sigil" class="almanac-sigil is-brass" viewBox="0 0 16 16" width="15" height="15" aria-hidden="true">
+                    <circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" stroke-width="1.2"/>
+                    <polygon points="8,4 11,8 8,12 5,8" fill="currentColor"/>
+                  </svg>
+                  <span class="almanac-row-key mono">COVENANT</span>
+                </div>
+                <span id="almanac-oauth-summary" class="almanac-row-val mono text-muted">0 CLIENTS · 0 TOKENS · 0 PENDING</span>
+              </div>
+              <svg id="almanac-covenant-meter" class="almanac-meter-svg" viewBox="0 0 220 8" preserveAspectRatio="none" role="img" aria-label="OAuth covenant activity meter">
+                <rect x="0" y="2.5" width="220" height="3" fill="#0B0C10" stroke="#272A34" stroke-width="0.7"/>
+                <rect id="almanac-meter-fill" x="0.5" y="3" width="18" height="2" fill="#D4AF37"/>
+                <line x1="55" y1="0.5" x2="55" y2="7.5" stroke="#4A4228" stroke-width="0.75"/>
+                <line x1="110" y1="0.5" x2="110" y2="7.5" stroke="#4A4228" stroke-width="0.75"/>
+                <line x1="165" y1="0.5" x2="165" y2="7.5" stroke="#4A4228" stroke-width="0.75"/>
+              </svg>
+            </div>
+
+            <!-- Row 3: Loopback Seal & Gateway Conduit -->
+            <div class="almanac-row">
+              <div class="almanac-row-lead">
+                <svg id="almanac-conduit-sigil" class="almanac-sigil is-brass" viewBox="0 0 16 16" width="15" height="15" aria-hidden="true">
+                  <rect x="2" y="2" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.2"/>
+                  <line x1="2" y1="8" x2="14" y2="8" stroke="currentColor" stroke-width="1"/>
+                  <circle cx="8" cy="8" r="2" fill="currentColor"/>
+                </svg>
+                <span class="almanac-row-key mono">CONDUIT</span>
+              </div>
+              <div class="almanac-row-val mono">
+                <span id="almanac-conduit-ports">8020 → 8010</span>
+                <span id="almanac-conduit-state" class="almanac-pill is-brass">SEALED</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- 3. Miniature Celestial Horizon / Ecliptic Transit Strip -->
+          <div class="almanac-horizon">
+            <svg id="almanac-horizon-svg" class="almanac-horizon-svg" viewBox="0 0 360 54" aria-hidden="true">
+              <!-- Recessed Horizon Frame -->
+              <rect x="0.5" y="0.5" width="359" height="53" fill="#0B0C11" stroke="#272A34" stroke-width="0.9"/>
+              <!-- Horizon Baseline & Meridian Scale Ticks -->
+              <line x1="10" y1="40" x2="350" y2="40" stroke="#272A34" stroke-width="0.8"/>
+              <line x1="10" y1="36" x2="10" y2="43" stroke="#4A4228" stroke-width="0.9"/>
+              <line x1="95" y1="36" x2="95" y2="43" stroke="#4A4228" stroke-width="0.9"/>
+              <line x1="180" y1="34" x2="180" y2="44" stroke="#D4AF37" stroke-width="1"/>
+              <line x1="265" y1="36" x2="265" y2="43" stroke="#4A4228" stroke-width="0.9"/>
+              <line x1="350" y1="36" x2="350" y2="43" stroke="#4A4228" stroke-width="0.9"/>
+              <line x1="52" y1="38" x2="52" y2="41" stroke="#272A34" stroke-width="0.7"/>
+              <line x1="137" y1="38" x2="137" y2="41" stroke="#272A34" stroke-width="0.7"/>
+              <line x1="222" y1="38" x2="222" y2="41" stroke="#272A34" stroke-width="0.7"/>
+              <line x1="307" y1="38" x2="307" y2="41" stroke="#272A34" stroke-width="0.7"/>
+
+              <!-- Meridian Labels -->
+              <text x="12" y="50" text-anchor="start" fill="#4A4228" class="svg-horizon-label">00h</text>
+              <text x="95" y="50" text-anchor="middle" fill="#4A4228" class="svg-horizon-label">06h</text>
+              <text x="180" y="50" text-anchor="middle" fill="#D4AF37" class="svg-horizon-label">12h · ZENITH</text>
+              <text x="265" y="50" text-anchor="middle" fill="#4A4228" class="svg-horizon-label">18h</text>
+              <text x="348" y="50" text-anchor="end" fill="#4A4228" class="svg-horizon-label">24h</text>
+
+              <!-- Ecliptic Sine Arc & Secondary Equator Hairline -->
+              <path d="M 10,33 Q 95,5 180,22 T 350,15" fill="none" stroke="#D4AF37" stroke-width="1" opacity="0.72"/>
+              <path d="M 10,25 Q 95,38 180,25 T 350,25" fill="none" stroke="#4A4228" stroke-width="0.65" stroke-dasharray="2 4" opacity="0.6"/>
+
+              <!-- Mini Constellation Filaments & Stars -->
+              <polyline points="26,18 56,11 86,21 118,12" fill="none" stroke="#4A4228" stroke-width="0.6" opacity="0.65"/>
+              <polyline points="244,12 276,22 308,10 338,19" fill="none" stroke="#4A4228" stroke-width="0.6" opacity="0.65"/>
+              <circle class="horizon-star" cx="26" cy="18" r="1.2" fill="#F3F4F6" opacity="0.7"/>
+              <circle class="horizon-star-alt" cx="56" cy="11" r="1.4" fill="#D4AF37" opacity="0.8"/>
+              <circle class="horizon-star" cx="86" cy="21" r="1.1" fill="#9CA3AF" opacity="0.65"/>
+              <circle class="horizon-star-alt" cx="118" cy="12" r="1.3" fill="#F3F4F6" opacity="0.72"/>
+              <circle class="horizon-star" cx="244" cy="12" r="1.3" fill="#D4AF37" opacity="0.75"/>
+              <circle class="horizon-star-alt" cx="276" cy="22" r="1.1" fill="#F3F4F6" opacity="0.65"/>
+              <circle class="horizon-star" cx="308" cy="10" r="1.5" fill="#F2CA50" opacity="0.82"/>
+              <circle class="horizon-star-alt" cx="338" cy="19" r="1.2" fill="#9CA3AF" opacity="0.68"/>
+
+              <!-- Slowly Gliding Planetary / Transit Pips -->
+              <g class="horizon-transit-pip">
+                <circle cx="132" cy="15" r="4.2" fill="none" stroke="#4A4228" stroke-width="0.75"/>
+                <circle cx="132" cy="15" r="2" fill="#D4AF37"/>
+              </g>
+              <g class="horizon-transit-pip-alt">
+                <polygon points="228,17 231,20 228,23 225,20" fill="#F2CA50" opacity="0.85"/>
+              </g>
+            </svg>
+          </div>
+        </div>
+      </section>
+
+      <!-- Right Pane: 5 Administration Tabs -->
+      <section class="pane pane-right" aria-label="Administration Console">
+        <div class="tab-bar-wrap" id="tab-bar-wrap">
+          <nav class="tab-bar" id="admin-tab-bar" role="tablist" aria-label="Administration Tabs">
+            <button id="tab-workers" class="tab-btn active ceremonial" role="tab" aria-selected="true" aria-controls="panel-workers" tabindex="0" data-tab="workers" type="button">Workers &amp; Wire Log</button>
+            <button id="tab-servers" class="tab-btn ceremonial" role="tab" aria-selected="false" aria-controls="panel-servers" tabindex="-1" data-tab="servers" type="button">MCP Servers</button>
+            <button id="tab-oauth" class="tab-btn ceremonial" role="tab" aria-selected="false" aria-controls="panel-oauth" tabindex="-1" data-tab="oauth" type="button">OAuth &amp; Clients <span id="tab-oauth-badge" class="pill-count hidden">0</span></button>
+            <button id="tab-tester" class="tab-btn ceremonial" role="tab" aria-selected="false" aria-controls="panel-tester" tabindex="-1" data-tab="tester" type="button">Endpoint Tester</button>
+            <button id="tab-diagnostics" class="tab-btn ceremonial" role="tab" aria-selected="false" aria-controls="panel-diagnostics" tabindex="-1" data-tab="diagnostics" type="button">Readiness &amp; Doctor <span id="tab-diagnostics-badge" class="pill-count hidden">0</span></button>
+          </nav>
+        </div>
+
+        <!-- TAB 1: Workers & Wire Log -->
+        <div id="panel-workers" class="tab-panel" role="tabpanel" aria-labelledby="tab-workers">
+          <div class="section-block">
+            <div class="section-head">
+              <h3 class="ceremonial-label">DYNAMIC WORKER SLOTS</h3>
+              <span id="workers-meta" class="mono text-muted">/mcp/default · 0 slots</span>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table mono">
+                <thead>
+                  <tr>
+                    <th>Slot</th>
+                    <th>PID</th>
+                    <th>State</th>
+                    <th>In-Flight</th>
+                    <th>Streams</th>
+                    <th>Last RPC Age</th>
+                    <th>Requests</th>
+                    <th>Restarts</th>
+                    <th>Protocol</th>
+                  </tr>
+                </thead>
+                <tbody id="workers-tbody">
+                  <tr><td colspan="9" class="empty-cell">Waiting for bridge telemetry...</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="section-block">
+            <div class="section-head">
+              <h3 class="ceremonial-label">ACTIVE SESSIONS</h3>
+              <span id="sessions-meta" class="mono text-muted">0 active</span>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table mono">
+                <thead>
+                  <tr>
+                    <th>Session (Masked)</th>
+                    <th>Worker</th>
+                    <th>Age</th>
+                    <th>Idle</th>
+                    <th>SSE Queues</th>
+                  </tr>
+                </thead>
+                <tbody id="sessions-tbody">
+                  <tr><td colspan="5" class="empty-cell">No active sessions</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="section-block log-section">
+            <div class="section-head log-controls-head">
+              <h3 class="ceremonial-label">RAW WIRE LOG</h3>
+              <div class="log-toolbar">
+                <div class="segmented" role="group" aria-label="Log source filter">
+                  <button class="seg-btn active mono" data-log-service="all" aria-pressed="true" type="button">All</button>
+                  <button class="seg-btn mono" data-log-service="bridge" aria-pressed="false" type="button">Bridge</button>
+                  <button class="seg-btn mono" data-log-service="proxy" aria-pressed="false" type="button">Proxy</button>
+                </div>
+                <select id="log-level-filter" class="select-sm mono" aria-label="Log level filter">
+                  <option value="">All Levels</option>
+                  <option value="INFO">INFO</option>
+                  <option value="WARN">WARN</option>
+                  <option value="ERROR">ERROR</option>
+                </select>
+                <input id="log-search-input" type="search" class="input-sm mono" placeholder="Search logs..." aria-label="Search logs">
+                <button id="pause-polling-btn" type="button" class="btn btn-outline-sm mono" aria-pressed="false">Pause Polling</button>
+                <button id="btn-copy-logs" type="button" class="btn btn-outline-sm mono">Copy Logs</button>
+                <button id="btn-export-diagnostics" type="button" class="btn btn-brass-outline-sm mono">Export Diagnostics</button>
+                <button id="clear-logs-btn" type="button" class="btn btn-outline-sm mono">Clear</button>
+              </div>
+            </div>
+            <div id="wire-log-stream" class="wire-log mono" aria-live="off">
+              <div class="empty-cell">Awaiting live bridge &amp; proxy log entries...</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- TAB 2: MCP Servers -->
+        <div id="panel-servers" class="tab-panel hidden" role="tabpanel" aria-labelledby="tab-servers">
+          <div class="section-head">
+            <h3 class="ceremonial-label">REGISTERED MCP SERVERS</h3>
+            <div class="action-row">
+              <button id="btn-new-server" type="button" class="btn btn-outline-sm mono">+ New Server</button>
+              <button id="btn-toggle-import" type="button" class="btn btn-outline-sm mono">Import mcpServers JSON</button>
+              <button id="btn-reload-bridge" type="button" class="btn btn-brass-outline-sm mono">Reload Bridge</button>
+            </div>
+          </div>
+
+          <div id="servers-reload-banner" class="banner hidden mono"></div>
+          <div id="setup-readiness-banner" class="readiness-notice hidden mono" role="status"></div>
+
+          <!-- Inline Eclipse-Red Gemini Web Hostname Deduplication Conflict Warning -->
+          <div id="gemini-conflict-warning" class="conflict-banner hidden mono" role="alert">
+            <div class="conflict-banner-body">
+              <strong class="conflict-banner-title">GEMINI WEB HOSTNAME DEDUPLICATION WARNING</strong>
+              <p id="gemini-conflict-msg" class="conflict-banner-msg">
+                Multiple MCP servers are enabled on the same host. Gemini Web deduplicates connectors that share a hostname — use the Aggregated <code>/mcp</code> URL, a Virtual Bundle, or dedicated Subdomains instead.
+              </p>
+            </div>
+            <div class="action-row">
+              <button id="btn-conflict-copy-aggregated" type="button" class="btn btn-brass-sm mono">Copy Aggregated /mcp URL</button>
+              <button id="btn-dismiss-conflict" type="button" class="btn btn-outline-sm mono">Dismiss</button>
+            </div>
+          </div>
+
+          <!-- Gemini Web Connect & Copy Panel (3-Mode Switcher + Reverse Proxy Snippets) -->
+          <section id="gemini-connect-card" class="card-panel connect-card" aria-label="Gemini Web Connect and Copy">
+            <div class="section-head">
+              <div>
+                <h4 class="ceremonial-label">GEMINI WEB CONNECT &amp; COPY</h4>
+                <p class="help-text mono">Conflict-free multi-MCP endpoints for Gemini Web, ChatGPT &amp; desktop clients</p>
+              </div>
+              <div class="segmented" role="tablist" aria-label="Gemini Web connection mode">
+                <button id="connect-mode-aggregated" class="seg-btn active mono" role="tab" aria-selected="true" data-connect-mode="aggregated" type="button">Aggregated /mcp</button>
+                <button id="connect-mode-bundles" class="seg-btn mono" role="tab" aria-selected="false" data-connect-mode="bundles" type="button">Virtual Bundles</button>
+                <button id="connect-mode-subdomains" class="seg-btn mono" role="tab" aria-selected="false" data-connect-mode="subdomains" type="button">Subdomains</button>
+              </div>
+            </div>
+
+            <!-- Mode 1: Aggregated /mcp -->
+            <div id="connect-pane-aggregated" class="connect-pane">
+              <p class="help-text mono">Exposes all enabled MCP servers behind a single origin with namespaced tool routing. Recommended for Gemini Web when running 2+ servers.</p>
+              <div class="connect-url-row">
+                <code id="connect-aggregated-url" class="connect-url-code mono">http://127.0.0.1:8020/mcp</code>
+                <button id="btn-copy-aggregated" type="button" class="btn btn-brass-sm mono">Copy Aggregated URL</button>
+              </div>
+              <div id="connect-aggregated-meta" class="help-text mono"></div>
+            </div>
+
+            <!-- Mode 2: Virtual Bundles -->
+            <div id="connect-pane-bundles" class="connect-pane hidden">
+              <p class="help-text mono">Curated subsets of MCP servers under <code>/mcp/&lt;bundle&gt;</code> to stay within Gemini Web tool budgets.</p>
+              <div id="connect-bundles-urls" class="connect-urls-list"></div>
+            </div>
+
+            <!-- Mode 3: Subdomains + Reverse Proxy Snippets -->
+            <div id="connect-pane-subdomains" class="connect-pane hidden">
+              <div class="form-row-inline">
+                <label class="field-label mono" for="connect-base-domain">Base Domain (MCP_PUBLIC_BASE_DOMAIN)</label>
+                <input id="connect-base-domain" type="text" class="input-sm mono connect-domain-input" placeholder="mcp.example.com">
+              </div>
+              <div id="connect-subdomains-urls" class="connect-urls-list"></div>
+              <div class="proxy-snippets-block">
+                <div class="section-head">
+                  <span class="field-label mono">REVERSE-PROXY SNIPPET GENERATOR (READ-ONLY)</span>
+                  <div class="action-row">
+                    <div class="segmented" role="tablist" aria-label="Reverse proxy provider">
+                      <button class="seg-btn active mono" role="tab" aria-selected="true" data-proxy-tab="cloudflare" type="button">Cloudflare Tunnel</button>
+                      <button class="seg-btn mono" role="tab" aria-selected="false" data-proxy-tab="caddy" type="button">Caddy</button>
+                      <button class="seg-btn mono" role="tab" aria-selected="false" data-proxy-tab="nginx" type="button">Nginx</button>
+                    </div>
+                    <button id="btn-copy-proxy-snippet" type="button" class="btn btn-outline-sm mono">Copy Snippet</button>
+                  </div>
+                </div>
+                <pre id="proxy-snippet-code" class="proxy-snippet-pre mono"></pre>
+              </div>
+            </div>
+          </section>
+
+          <!-- Import mcpServers JSON Panel (Astrolabe Split-Pane Diff & Warnings) -->
+          <div id="import-panel" class="card-panel hidden">
+            <div class="section-head">
+              <h4 class="ceremonial-label">IMPORT MCPSERVERS JSON</h4>
+              <div class="action-row">
+                <span id="import-dryrun-badge" class="badge-tag mono">DRY-RUN READY</span>
+                <button id="btn-close-import" type="button" class="btn btn-outline-sm mono">Close</button>
+              </div>
+            </div>
+            <div class="import-split-grid">
+              <!-- Left Column: JSON Editor & Controls -->
+              <div class="import-col-editor">
+                <p class="help-text mono">Paste a Claude Desktop or Cursor <code>{"mcpServers": {...}}</code> JSON object.</p>
+                <textarea id="import-json-input" class="textarea-field mono" rows="10" placeholder='{"mcpServers": {"my-server": {"command": "npx", "args": ["-y", "example-mcp"]}}}'></textarea>
+                <div class="import-status-row mono">
+                  <span id="import-json-status" class="import-json-status text-muted">Paste JSON to validate</span>
+                  <span id="import-server-count" class="text-muted">0 servers detected</span>
+                </div>
+                <div class="form-row-inline import-controls-row">
+                  <label class="field-label mono" for="import-mode">Mode</label>
+                  <select id="import-mode" class="select-sm mono">
+                    <option value="merge">Merge with existing</option>
+                    <option value="replace">Replace entire registry</option>
+                  </select>
+                  <button id="btn-import-preview" type="button" class="btn btn-outline-sm mono">Preview (Dry-Run)</button>
+                  <button id="btn-import-apply" type="button" class="btn btn-brass-sm ceremonial" disabled>Import &amp; Hot-Reload</button>
+                </div>
+              </div>
+
+              <!-- Right Column: Structured Preflight Diff & Warnings -->
+              <div class="import-col-diff">
+                <div class="section-head import-diff-head">
+                  <h5 class="ceremonial-label">PREFLIGHT DIFF &amp; WARNINGS</h5>
+                  <span id="import-diff-summary" class="mono text-muted">+0 / ~0 / -0</span>
+                </div>
+
+                <div id="import-error-list" class="form-error-summary hidden mono" role="alert"></div>
+
+                <div id="import-renamed-section" class="import-subblock hidden">
+                  <div class="field-label mono">RENAMED IDS</div>
+                  <div id="import-renamed-list" class="import-renamed-list mono"></div>
+                </div>
+
+                <div id="import-diff-rows" class="import-diff-list mono">
+                  <div class="empty-cell">Enter valid mcpServers JSON or click Preview (Dry-Run) to inspect changes.</div>
+                </div>
+
+                <div id="import-warnings-section" class="import-subblock hidden">
+                  <div class="field-label mono">PREFLIGHT WARNINGS</div>
+                  <ul id="import-warnings-list" class="import-warnings-list mono"></ul>
+                </div>
+
+                <!-- Inline Eclipse-Red Replace Confirmation Guard -->
+                <div id="import-replace-guard" class="replace-guard-strip hidden mono" role="alert">
+                  <label class="check-label replace-guard-label">
+                    <input id="import-confirm-replace" type="checkbox">
+                    <span id="import-replace-guard-text">Confirm replacing entire registry and removing existing servers</span>
+                  </label>
+                  <button id="btn-import-confirm-apply" type="button" class="btn btn-brass-sm ceremonial" disabled>Import &amp; Hot-Reload</button>
+                </div>
+
+                <div id="import-result" class="mono help-text hidden"></div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Server List -->
+          <div id="servers-list" class="servers-list"></div>
+
+          <!-- Inline Virtual Bundles Editor -->
+          <section id="bundles-panel" class="card-panel" aria-label="Virtual Bundles">
+            <div class="section-head">
+              <h4 class="ceremonial-label">VIRTUAL BUNDLES (/MCP/&lt;BUNDLE&gt;)</h4>
+              <button id="btn-new-bundle" type="button" class="btn btn-outline-sm mono">+ New Bundle</button>
+            </div>
+            <div id="bundles-list" class="bundles-list"></div>
+            <form id="bundle-form" class="bundle-form" autocomplete="off">
+              <div class="section-head">
+                <span id="bundle-form-title" class="field-label mono">CREATE VIRTUAL BUNDLE</span>
+                <span id="bundle-form-mode-badge" class="badge-tag mono">CREATE</span>
+              </div>
+              <div id="bundle-form-error" class="form-error-summary hidden mono" role="alert"></div>
+              <div class="form-grid">
+                <div class="form-group">
+                  <label class="field-label mono" for="bundle-id">Bundle ID (/mcp/&lt;bundle&gt;)</label>
+                  <input id="bundle-id" type="text" class="input-field mono" placeholder="e.g. dev-kit">
+                </div>
+                <div class="form-group">
+                  <label class="field-label mono" for="bundle-description">Description (optional)</label>
+                  <input id="bundle-description" type="text" class="input-field mono" placeholder="Focused tools for coding">
+                </div>
+                <div class="form-group form-span-2">
+                  <span class="field-label mono">Member Servers</span>
+                  <div id="bundle-members-list" class="bundle-members-grid mono"></div>
+                </div>
+              </div>
+              <div class="form-actions">
+                <button type="submit" class="btn btn-brass-sm ceremonial">Save Bundle &amp; Hot-Reload</button>
+                <button id="btn-reset-bundle-form" type="button" class="btn btn-outline-sm mono">Reset</button>
+              </div>
+            </form>
+          </section>
+
+          <!-- Add / Edit Server Form -->
+          <form id="server-form" class="card-panel" autocomplete="off" novalidate>
+            <div class="section-head">
+              <h4 id="server-form-title" class="ceremonial-label">ADD / EDIT MCP SERVER</h4>
+              <span id="server-form-mode-badge" class="badge-tag mono">CREATE</span>
+            </div>
+
+            <div id="server-form-error-summary" class="form-error-summary hidden mono" role="alert"></div>
+
+            <div class="form-grid">
+              <div class="form-group">
+                <label class="field-label mono" for="srv-id">Server ID (/mcp/&lt;id&gt;)</label>
+                <input id="srv-id" type="text" class="input-field mono" placeholder="e.g. desktop-commander" aria-describedby="err-srv-id" required>
+                <div id="err-srv-id" class="field-error hidden mono" role="alert"></div>
+              </div>
+              <div class="form-group">
+                <label class="field-label mono" for="srv-command">Command</label>
+                <input id="srv-command" type="text" class="input-field mono" placeholder="e.g. npx or /usr/bin/node" aria-describedby="err-srv-command warn-srv-command" required>
+                <div id="err-srv-command" class="field-error hidden mono" role="alert"></div>
+                <div id="warn-srv-command" class="field-warning hidden mono"></div>
+              </div>
+              <div class="form-group form-span-2">
+                <label class="field-label mono" for="srv-args">Arguments (one per line)</label>
+                <textarea id="srv-args" class="textarea-field mono" rows="3" placeholder="-y&#10;@wonderwhy-er/desktop-commander"></textarea>
+                <div id="err-srv-args" class="field-error hidden mono" role="alert"></div>
+              </div>
+              <div class="form-group">
+                <label class="field-label mono" for="srv-cwd">Working Directory (cwd, optional)</label>
+                <input id="srv-cwd" type="text" class="input-field mono" placeholder="/path/to/workspace" aria-describedby="err-srv-cwd warn-srv-cwd">
+                <div id="err-srv-cwd" class="field-error hidden mono" role="alert"></div>
+                <div id="warn-srv-cwd" class="field-warning hidden mono"></div>
+              </div>
+              <div class="form-group">
+                <label class="field-label mono" for="srv-description">Description (optional)</label>
+                <input id="srv-description" type="text" class="input-field mono" placeholder="Short description">
+                <div id="err-srv-description" class="field-error hidden mono" role="alert"></div>
+              </div>
+              <div class="form-group">
+                <label class="field-label mono" for="srv-pool-size">Pool Size</label>
+                <input id="srv-pool-size" type="number" min="1" max="64" value="8" class="input-field mono" aria-describedby="err-srv-pool-size">
+                <div id="err-srv-pool-size" class="field-error hidden mono" role="alert"></div>
+              </div>
+              <div class="form-group">
+                <label class="field-label mono" for="srv-idle-ttl">Idle TTL (seconds)</label>
+                <input id="srv-idle-ttl" type="number" min="0" step="1" value="300" class="input-field mono" aria-describedby="err-srv-idle-ttl">
+                <div id="err-srv-idle-ttl" class="field-error hidden mono" role="alert"></div>
+              </div>
+              <div class="form-group">
+                <label class="field-label mono" for="srv-host-alias">Host Alias (subdomain label, optional)</label>
+                <input id="srv-host-alias" type="text" class="input-field mono" placeholder="e.g. github (RFC 1123 label)" aria-describedby="err-srv-host-alias">
+                <div id="err-srv-host-alias" class="field-error hidden mono" role="alert"></div>
+              </div>
+              <div class="form-group">
+                <label class="field-label mono" for="srv-session-isolation">Session Isolation</label>
+                <select id="srv-session-isolation" class="select-field mono">
+                  <option value="shared">shared (pooled workers)</option>
+                  <option value="exclusive">exclusive (1 worker per session)</option>
+                </select>
+                <div id="err-srv-session-isolation" class="field-error hidden mono" role="alert"></div>
+              </div>
+              <div class="form-group">
+                <label class="field-label mono" for="srv-tool-prefix">Tool Prefix (optional)</label>
+                <input id="srv-tool-prefix" type="text" class="input-field mono" placeholder="e.g. gh_" aria-describedby="err-srv-tool-prefix">
+                <div id="err-srv-tool-prefix" class="field-error hidden mono" role="alert"></div>
+              </div>
+              <div class="form-group">
+                <label class="field-label mono" for="srv-include-tools">Include Tools / Allowlist (globs, one per line)</label>
+                <textarea id="srv-include-tools" class="textarea-field mono" rows="2" placeholder="read_*&#10;list_*"></textarea>
+                <div id="err-srv-include-tools" class="field-error hidden mono" role="alert"></div>
+              </div>
+              <div class="form-group form-span-2">
+                <label class="field-label mono" for="srv-exclude-tools">Exclude Tools / Blocklist (globs, one per line)</label>
+                <textarea id="srv-exclude-tools" class="textarea-field mono" rows="2" placeholder="delete_*&#10;drop_*"></textarea>
+                <div id="err-srv-exclude-tools" class="field-error hidden mono" role="alert"></div>
+              </div>
+            </div>
+
+            <div class="checkbox-row mono">
+              <label class="check-label"><input id="srv-enabled" type="checkbox" checked> Enabled</label>
+              <label class="check-label"><input id="srv-default" type="checkbox"> Set as Default Server</label>
+              <label class="check-label"><input id="srv-recycle-on-close" type="checkbox"> Recycle Worker on Session Close</label>
+            </div>
+
+            <div class="env-editor">
+              <div class="section-head">
+                <span class="field-label mono">ENVIRONMENT VARIABLES (MASKED AT REST · 0600)</span>
+                <button id="btn-add-env" type="button" class="btn btn-outline-sm mono">+ Add Env Var</button>
+              </div>
+              <div id="warn-srv-env" class="field-warning hidden mono"></div>
+              <div id="env-rows" class="env-rows"></div>
+            </div>
+
+            <div class="form-actions">
+              <button type="submit" class="btn btn-brass ceremonial">Save &amp; Hot-Reload</button>
+              <button id="btn-reset-server-form" type="button" class="btn btn-outline mono">Reset</button>
+            </div>
+          </form>
+        </div>
+
+        <!-- TAB 3: OAuth & Clients -->
+        <div id="panel-oauth" class="tab-panel hidden" role="tabpanel" aria-labelledby="tab-oauth">
+          <div class="section-head">
+            <h3 class="ceremonial-label">OAUTH COVENANTS &amp; CLIENTS</h3>
+            <div class="action-row">
+              <span id="oauth-source-badge" class="badge-tag mono">SOURCE: PROXY</span>
+              <button id="btn-refresh-oauth" type="button" class="btn btn-outline-sm mono">Refresh</button>
+              <button id="btn-revoke-all-tokens" type="button" class="btn btn-eclipse-sm mono">Revoke All Tokens</button>
+            </div>
+          </div>
+
+          <div id="oauth-redirect-banner" class="banner hidden mono"></div>
+
+          <!-- Pending OAuth Covenant Tarot Cards -->
+          <div class="section-block">
+            <div class="section-head">
+              <h4 class="ceremonial-label">PENDING OAUTH COVENANTS</h4>
+              <span id="oauth-pending-count" class="mono text-brass">0 pending</span>
+            </div>
+            <div id="oauth-pending-grid" class="covenant-grid">
+              <div class="empty-cell mono">No pending OAuth authorization requests.</div>
+            </div>
+          </div>
+
+          <!-- Registered OAuth Clients -->
+          <div class="section-block">
+            <div class="section-head">
+              <h4 class="ceremonial-label">REGISTERED OAUTH CLIENTS</h4>
+              <span id="oauth-clients-count" class="mono text-muted">0 clients</span>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table mono">
+                <thead>
+                  <tr>
+                    <th>Client</th>
+                    <th>Auth Method</th>
+                    <th>Secret</th>
+                    <th>Redirect URIs</th>
+                    <th>Action</th>
+                  </tr>
+                </thead>
+                <tbody id="oauth-clients-tbody">
+                  <tr><td colspan="5" class="empty-cell">No registered clients</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- Active Access & Refresh Tokens -->
+          <div class="section-block">
+            <div class="section-head">
+              <h4 class="ceremonial-label">ACTIVE ACCESS &amp; REFRESH TOKENS</h4>
+              <span id="oauth-tokens-count" class="mono text-muted">0 tokens</span>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table mono">
+                <thead>
+                  <tr>
+                    <th>Token Preview</th>
+                    <th>Type</th>
+                    <th>Client</th>
+                    <th>Resource</th>
+                    <th>Scope</th>
+                    <th>Expiry</th>
+                    <th>Action</th>
+                  </tr>
+                </thead>
+                <tbody id="oauth-tokens-tbody">
+                  <tr><td colspan="7" class="empty-cell">No active tokens</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <!-- TAB 4: Endpoint Tester -->
+        <div id="panel-tester" class="tab-panel hidden" role="tabpanel" aria-labelledby="tab-tester">
+          <div class="section-head">
+            <h3 class="ceremonial-label">MCP ENDPOINT TESTER</h3>
+            <span id="tester-endpoint-preview" class="mono text-brass">127.0.0.1:8010/mcp/default</span>
+          </div>
+
+          <div class="card-panel tester-controls">
+            <div class="form-grid">
+              <div class="form-group">
+                <span id="tester-target-label" class="field-label mono">Target Service</span>
+                <div class="segmented" role="group" aria-labelledby="tester-target-label">
+                  <button class="seg-btn active mono" data-test-target="bridge" aria-pressed="true" type="button">Local Bridge :8010</button>
+                  <button class="seg-btn mono" data-test-target="proxy" aria-pressed="false" type="button">Local Proxy :8020</button>
+                </div>
+              </div>
+              <div class="form-group">
+                <label class="field-label mono" for="tester-protocol">Protocol Version</label>
+                <input id="tester-protocol" type="text" class="input-field mono" value="2025-03-26">
+              </div>
+              <div class="form-group">
+                <label class="field-label mono" for="tester-accept">Accept Header</label>
+                <select id="tester-accept" class="select-field mono">
+                  <option value="application/json, text/event-stream">application/json, text/event-stream</option>
+                  <option value="application/json">application/json</option>
+                  <option value="text/event-stream">text/event-stream</option>
+                </select>
+              </div>
+              <div class="form-group tester-run-wrap">
+                <button id="btn-run-smoke" type="button" class="btn btn-brass ceremonial">Run Smoke Test (initialize + tools/list)</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Guarded tools/call Section -->
+          <div class="card-panel">
+            <div class="section-head">
+              <h4 class="ceremonial-label">DISCOVERED TOOLS &amp; GUARDED CALL</h4>
+              <span id="tester-tools-count" class="mono text-muted">0 tools discovered</span>
+            </div>
+            <div class="form-grid">
+              <div class="form-group">
+                <label class="field-label mono" for="tester-tool-select">Tool Name</label>
+                <select id="tester-tool-select" class="select-field mono">
+                  <option value="">-- Run Smoke Test to discover tools --</option>
+                </select>
+              </div>
+              <div class="form-group">
+                <div class="field-label-row">
+                  <label class="field-label mono" for="tester-tool-args">Arguments (JSON object)</label>
+                  <button id="btn-reset-tool-args" type="button" class="btn btn-outline-sm mono hidden">Reset Template</button>
+                </div>
+                <textarea id="tester-tool-args" class="textarea-field mono" rows="4">{}</textarea>
+              </div>
+            </div>
+            <div id="tester-tool-schema" class="tester-schema-box hidden mono" aria-live="polite"></div>
+            <div class="form-row-inline">
+              <label class="check-label mono">
+                <input id="tester-confirm-call" type="checkbox">
+                I confirm executing <code>tools/call</code> on this MCP server (may have host side effects)
+              </label>
+              <button id="btn-run-tool-call" type="button" class="btn btn-brass-outline-sm ceremonial">Call Selected Tool</button>
+            </div>
+          </div>
+
+          <!-- Protocol Lifecycle Timeline + Redacted Inspector -->
+          <div class="tester-results-grid">
+            <div class="section-block">
+              <div class="section-head">
+                <h4 class="ceremonial-label">PROTOCOL LIFECYCLE TIMELINE</h4>
+                <span id="tester-cleanup-badge" class="badge-tag mono hidden">SESSION CLEANED</span>
+              </div>
+              <div id="tester-steps-list" class="steps-list mono">
+                <div class="empty-cell">Click "Run Smoke Test" to execute MCP handshake &amp; cleanup.</div>
+              </div>
+            </div>
+
+            <div class="section-block">
+              <div class="section-head">
+                <h4 class="ceremonial-label">REDACTED JSON-RPC INSPECTOR</h4>
+                <div class="action-row">
+                  <div class="segmented" role="group" aria-label="Inspector view">
+                    <button class="seg-btn active mono" data-inspector-tab="response" aria-pressed="true" type="button">Response</button>
+                    <button class="seg-btn mono" data-inspector-tab="request" aria-pressed="false" type="button">Request</button>
+                    <button class="seg-btn mono" data-inspector-tab="headers" aria-pressed="false" type="button">Headers</button>
+                  </div>
+                  <button id="btn-copy-curl" type="button" class="btn btn-outline-sm mono" disabled>Copy as curl</button>
+                  <button id="btn-copy-trace" type="button" class="btn btn-outline-sm mono" disabled>Copy Redacted Trace</button>
+                </div>
+              </div>
+              <div id="tester-hint-banner" class="tester-hint-banner hidden mono" role="alert"></div>
+              <pre id="tester-inspector-body" class="inspector-pre mono">Select a lifecycle step to inspect redacted payloads and headers.</pre>
+            </div>
+          </div>
+        </div>
+
+        <!-- TAB 5: Readiness & Doctor -->
+        <div id="panel-diagnostics" class="tab-panel hidden" role="tabpanel" aria-labelledby="tab-diagnostics">
+          <div class="diag-summary-bar">
+            <div class="diag-summary-left">
+              <div class="diag-overall-wrap">
+                <span id="diag-status-dot" class="badge-dot dot-muted"></span>
+                <span id="diag-overall-label" class="diag-overall-label ceremonial">PENDING</span>
+              </div>
+              <div class="diag-divider" aria-hidden="true"></div>
+              <div id="diag-counts" class="diag-counts mono">
+                <span id="diag-count-pass" class="diag-count-pass">0 PASS</span>
+                <span id="diag-count-warn" class="diag-count-warn">0 WARN</span>
+                <span id="diag-count-fail" class="diag-count-fail">0 FAIL</span>
+                <span id="diag-count-skip" class="diag-count-skip">0 SKIP</span>
+              </div>
+            </div>
+            <div class="diag-summary-right">
+              <label class="check-label mono">
+                <input id="diag-local-only" type="checkbox">
+                Local Only
+              </label>
+              <button id="btn-run-diagnostics" type="button" class="btn btn-brass-sm ceremonial">Run Diagnostics</button>
+            </div>
+          </div>
+
+          <div id="diag-context-warnings" class="diag-context-warnings hidden mono" role="status"></div>
+
+          <div id="diag-groups-container" class="diag-groups-grid">
+            <div class="empty-cell mono">Click "Run Diagnostics" to run all 15 setup readiness checks.</div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Connect Client Slide-Over Drawer -->
+  <div id="connect-drawer-backdrop" class="drawer-backdrop hidden" aria-hidden="true"></div>
+  <aside id="connect-drawer" class="connect-drawer hidden" role="dialog" aria-modal="true" aria-labelledby="connect-drawer-title" tabindex="-1">
+    <div class="connect-drawer-head">
+      <div>
+        <h3 id="connect-drawer-title" class="ceremonial-label text-brass">CONNECT CLIENT</h3>
+        <div id="connect-drawer-server" class="mono text-muted">/mcp/default</div>
+      </div>
+      <button id="btn-close-connect-drawer" type="button" class="btn btn-outline-sm mono" aria-label="Close Connect drawer">Close (Esc)</button>
+    </div>
+
+    <div id="connect-drawer-host-banner" class="banner hidden mono" role="status">
+      MCP_PUBLIC_HOST is unset — showing local loopback URLs. Configure a public HTTPS host (e.g. Tailscale Funnel or Cloudflare Tunnel) for Gemini Web &amp; ChatGPT.
+    </div>
+
+    <div id="connect-drawer-tabs" class="drawer-tabs" role="tablist" aria-label="MCP Client Format"></div>
+
+    <div class="connect-drawer-body">
+      <div class="section-head">
+        <span id="connect-drawer-client-label" class="field-label mono">GEMINI WEB &amp; CHATGPT</span>
+        <div class="action-row">
+          <button id="btn-copy-drawer-url" type="button" class="btn btn-outline-sm mono">Copy URL</button>
+          <button id="btn-copy-drawer-snippet" type="button" class="btn btn-brass-sm mono">Copy Snippet</button>
+        </div>
+      </div>
+      <pre id="connect-drawer-code" class="drawer-code mono"></pre>
+    </div>
+
+    <div class="drawer-cli-strip mono">
+      <span class="text-muted">CLI EQUIVALENT:</span>
+      <code id="connect-drawer-cli">python3 src/registry.py snippets default</code>
+    </div>
+  </aside>
+
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>

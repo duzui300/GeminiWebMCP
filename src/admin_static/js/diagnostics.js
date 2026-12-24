@@ -1,0 +1,283 @@
+import { state, $ } from "./state.js";
+import { apiFetch, showToast } from "./api.js";
+
+const DEFAULT_CATEGORIES = [
+  { id: "runtime_registry", label: "Runtime & Registry" },
+  { id: "config_secrets", label: "Config & Secrets" },
+  { id: "service_health", label: "Service Health" },
+  { id: "public_exposure", label: "Public Exposure" },
+];
+
+function copyCommandText(text, btn) {
+  const onCopied = () => {
+    if (btn) {
+      const orig = btn.textContent;
+      btn.textContent = "Copied";
+      setTimeout(() => {
+        if (btn.isConnected) btn.textContent = orig;
+      }, 1400);
+    }
+    showToast("Copied remediation command");
+  };
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(onCopied, () => showToast(text));
+  } else {
+    showToast(text);
+  }
+}
+
+function extractCopyableCommand(remediation) {
+  const text = String(remediation || "").trim();
+  const match = text.match(/`([^`]+)`/);
+  return match ? match[1] : text;
+}
+
+export async function loadDiagnostics({ refresh = false } = {}) {
+  if (state.diagnosticsLoading) return state.diagnosticsData;
+  state.diagnosticsLoading = true;
+  const runBtn = $("btn-run-diagnostics");
+  const origLabel = runBtn ? runBtn.textContent : "Run Diagnostics";
+  if (runBtn) {
+    runBtn.disabled = true;
+    runBtn.textContent = "Running...";
+  }
+  try {
+    const params = new URLSearchParams();
+    if (state.diagnosticsLocalOnly) params.set("local_only", "1");
+    if (refresh) params.set("refresh", "1");
+    const qs = params.toString();
+    const res = await apiFetch(`/api/diagnostics${qs ? `?${qs}` : ""}`);
+    if (!res.ok || !res.data) {
+      showToast(
+        (res.data && (res.data.detail || res.data.error)) || `Diagnostics failed (HTTP ${res.status})`,
+        true
+      );
+      return null;
+    }
+    state.diagnosticsData = res.data;
+    renderDiagnostics(res.data);
+    if (refresh) {
+      showToast(
+        res.data.ok
+          ? "Readiness diagnostics completed (no failures)"
+          : "Readiness diagnostics completed with issues",
+        !res.data.ok
+      );
+    }
+    return res.data;
+  } finally {
+    state.diagnosticsLoading = false;
+    if (runBtn) {
+      runBtn.disabled = false;
+      runBtn.textContent = origLabel;
+    }
+  }
+}
+
+export function renderDiagnostics(report) {
+  if (!report) return;
+  const summary = report.summary || {};
+  const passCount = Number(summary.pass || 0);
+  const warnCount = Number(summary.warn || 0);
+  const failCount = Number(summary.fail || 0);
+  const skipCount = Number(summary.skip || 0);
+  const overall = String(
+    report.overall_status || (failCount > 0 ? "ECLIPSE" : warnCount > 0 ? "DEGRADED" : "SEALED")
+  ).toUpperCase();
+
+  // Summary bar
+  const dot = $("diag-status-dot");
+  const label = $("diag-overall-label");
+  if (dot) {
+    dot.className = "badge-dot " + (overall === "ECLIPSE" ? "dot-eclipse" : "dot-brass");
+  }
+  if (label) {
+    label.textContent = overall;
+    label.className =
+      "diag-overall-label ceremonial " +
+      (overall === "ECLIPSE" ? "text-eclipse" : "text-brass");
+  }
+  const setTxt = (id, val) => {
+    const el = $(id);
+    if (el) el.textContent = val;
+  };
+  setTxt("diag-count-pass", `${passCount} PASS`);
+  setTxt("diag-count-warn", `${warnCount} WARN`);
+  setTxt("diag-count-fail", `${failCount} FAIL`);
+  setTxt("diag-count-skip", `${skipCount} SKIP`);
+
+  // Tab badge pill showing failing + warning count
+  const issueCount = failCount + warnCount;
+  const badge = $("tab-diagnostics-badge");
+  if (badge) {
+    badge.textContent = String(issueCount);
+    badge.classList.toggle("hidden", issueCount === 0);
+    badge.classList.toggle("is-eclipse", failCount > 0);
+  }
+
+  // Context warnings (missing MCP_PUBLIC_HOST, synthetic fallback, registry_error)
+  const ctx = report.context || {};
+  const ctxWarnings = [];
+  if (ctx.registry_error) {
+    ctxWarnings.push(`Registry parse/load error: ${ctx.registry_error}`);
+  }
+  if (ctx.registry_synthetic) {
+    ctxWarnings.push(
+      "Registry is running in synthetic fallback mode (no mcp_servers.json saved yet). Save a server in MCP Servers to persist."
+    );
+  }
+  if (ctx.public_host_configured === false) {
+    ctxWarnings.push(
+      "MCP_PUBLIC_HOST is unset — remote clients (Gemini Web / ChatGPT) require a public HTTPS hostname."
+    );
+  }
+  const warnBox = $("diag-context-warnings");
+  if (warnBox) {
+    warnBox.textContent = "";
+    if (ctxWarnings.length === 0) {
+      warnBox.classList.add("hidden");
+    } else {
+      ctxWarnings.forEach((msg) => {
+        const line = document.createElement("div");
+        line.className = "diag-context-warning-line";
+        line.textContent = msg;
+        warnBox.appendChild(line);
+      });
+      warnBox.classList.remove("hidden");
+    }
+  }
+
+  // Grouped checklist cards
+  const container = $("diag-groups-container");
+  if (!container) return;
+  container.textContent = "";
+
+  const checks = Array.isArray(report.checks) ? report.checks : [];
+  const categories =
+    Array.isArray(report.categories) && report.categories.length > 0
+      ? report.categories
+      : DEFAULT_CATEGORIES;
+
+  const grouped = new Map();
+  categories.forEach((cat) => grouped.set(cat.id, { label: cat.label, items: [] }));
+  checks.forEach((chk) => {
+    const catId = chk.category || "runtime_registry";
+    if (!grouped.has(catId)) {
+      grouped.set(catId, { label: catId.replace(/_/g, " "), items: [] });
+    }
+    grouped.get(catId).items.push(chk);
+  });
+
+  grouped.forEach((group) => {
+    if (group.items.length === 0) return;
+    const card = document.createElement("div");
+    card.className = "diag-group-card";
+
+    const head = document.createElement("div");
+    head.className = "diag-group-head";
+
+    const title = document.createElement("h3");
+    title.className = "ceremonial-label";
+    title.textContent = group.label;
+
+    const gPass = group.items.filter((i) => i.status === "pass").length;
+    const gWarn = group.items.filter((i) => i.status === "warn").length;
+    const gFail = group.items.filter((i) => i.status === "fail").length;
+    const gSkip = group.items.filter((i) => i.status === "skip").length;
+
+    const statParts = [];
+    if (gFail > 0) statParts.push(`${gFail} FAIL`);
+    if (gWarn > 0) statParts.push(`${gWarn} WARN`);
+    if (gFail === 0 && gWarn === 0 && gSkip === 0) {
+      statParts.push(`${gPass} / ${group.items.length} PASS`);
+    } else {
+      if (gPass > 0) statParts.push(`${gPass} PASS`);
+      if (gSkip > 0) statParts.push(`${gSkip} SKIP`);
+    }
+    const statEl = document.createElement("span");
+    statEl.className =
+      "diag-group-stat mono" + (gFail > 0 ? " text-eclipse" : gWarn > 0 ? " text-brass" : " text-muted");
+    statEl.textContent = statParts.join(" · ");
+
+    head.appendChild(title);
+    head.appendChild(statEl);
+    card.appendChild(head);
+
+    const list = document.createElement("div");
+    list.className = "diag-check-list";
+
+    group.items.forEach((chk) => {
+      const status = String(chk.status || "fail").toLowerCase();
+      const row = document.createElement("div");
+      row.className = `diag-check-row is-${status}`;
+      row.dataset.checkId = chk.id || "";
+
+      const top = document.createElement("div");
+      top.className = "diag-check-top";
+
+      const left = document.createElement("div");
+      left.className = "diag-check-left";
+
+      const pill = document.createElement("span");
+      pill.className = `diag-pill diag-pill-${status} mono`;
+      pill.textContent = status.toUpperCase();
+
+      const name = document.createElement("span");
+      name.className = "diag-check-name";
+      name.textContent = chk.label || chk.id || "Check";
+
+      left.appendChild(pill);
+      left.appendChild(name);
+
+      const msg = document.createElement("span");
+      msg.className =
+        "diag-check-msg mono" +
+        (status === "fail" ? " text-eclipse" : status === "warn" ? " text-brass" : " text-muted");
+      msg.textContent = chk.message || "";
+
+      top.appendChild(left);
+      top.appendChild(msg);
+      row.appendChild(top);
+
+      if (chk.remediation) {
+        const remBox = document.createElement("div");
+        remBox.className = "diag-remediation-box mono";
+
+        const codeEl = document.createElement("code");
+        codeEl.className = "diag-remediation-text";
+        codeEl.textContent = chk.remediation;
+
+        const copyBtn = document.createElement("button");
+        copyBtn.type = "button";
+        copyBtn.className = "btn btn-outline-sm mono diag-copy-btn";
+        copyBtn.textContent = "Copy";
+        const copyVal = extractCopyableCommand(chk.remediation);
+        copyBtn.addEventListener("click", () => copyCommandText(copyVal, copyBtn));
+
+        remBox.appendChild(codeEl);
+        remBox.appendChild(copyBtn);
+        row.appendChild(remBox);
+      }
+
+      list.appendChild(row);
+    });
+
+    card.appendChild(list);
+    container.appendChild(card);
+  });
+}
+
+export function initDiagnosticsListeners() {
+  const localToggle = $("diag-local-only");
+  if (localToggle) {
+    localToggle.checked = Boolean(state.diagnosticsLocalOnly);
+    localToggle.addEventListener("change", () => {
+      state.diagnosticsLocalOnly = Boolean(localToggle.checked);
+      loadDiagnostics({ refresh: false });
+    });
+  }
+  const runBtn = $("btn-run-diagnostics");
+  if (runBtn) {
+    runBtn.addEventListener("click", () => loadDiagnostics({ refresh: true }));
+  }
+}

@@ -1,0 +1,216 @@
+"""Shared Desktop Commander discovery, command splitting, and fallback argv resolution.
+
+Python 3.9+ standard library only.
+"""
+from __future__ import annotations
+
+from typing import Callable, List, Mapping, Optional
+import glob
+import json
+import os
+import shlex
+import shutil
+
+from .env import env_lookup
+
+DEFAULT_DC_VERSION = "0.3.6"
+
+
+def dc_package_version(entrypoint_path: str) -> str:
+    """Read ``package.json`` next to ``dist/index.js``; return version string or ``""``."""
+    pkg_path = os.path.join(
+        os.path.dirname(os.path.dirname(entrypoint_path)), "package.json"
+    )
+    try:
+        with open(pkg_path, "r", encoding="utf-8") as f:
+            ver = json.load(f).get("version")
+            return str(ver).strip() if ver else ""
+    except (OSError, ValueError):
+        return ""
+
+
+def find_cached_dc_entrypoint(
+    dc_version: str = DEFAULT_DC_VERSION,
+    env: Optional[Mapping[str, str]] = None,
+) -> Optional[str]:
+    """Locate cached ``@wonderwhy-er/desktop-commander`` ``dist/index.js`` matching *dc_version*."""
+    env_map = env_lookup(env)
+    candidates: List[str] = []
+    if os.name == "nt":
+        local_app = env_map.get("LOCALAPPDATA", "")
+        app_data = env_map.get("APPDATA", "")
+        if app_data:
+            candidates.append(
+                os.path.join(
+                    app_data,
+                    "npm",
+                    "node_modules",
+                    "@wonderwhy-er",
+                    "desktop-commander",
+                    "dist",
+                    "index.js",
+                )
+            )
+        if local_app:
+            candidates.extend(
+                glob.glob(
+                    os.path.join(
+                        local_app,
+                        "npm-cache",
+                        "_npx",
+                        "*",
+                        "node_modules",
+                        "@wonderwhy-er",
+                        "desktop-commander",
+                        "dist",
+                        "index.js",
+                    )
+                )
+            )
+    else:
+        home = os.path.expanduser("~")
+        candidates.extend(
+            glob.glob(
+                os.path.join(
+                    home,
+                    ".npm",
+                    "_npx",
+                    "*",
+                    "node_modules",
+                    "@wonderwhy-er",
+                    "desktop-commander",
+                    "dist",
+                    "index.js",
+                )
+            )
+        )
+        for prefix in (
+            "/usr/local/lib",
+            "/opt/homebrew/lib",
+            os.path.join(home, ".local/lib"),
+        ):
+            candidates.append(
+                os.path.join(
+                    prefix,
+                    "node_modules",
+                    "@wonderwhy-er",
+                    "desktop-commander",
+                    "dist",
+                    "index.js",
+                )
+            )
+    existing = [
+        p
+        for p in candidates
+        if os.path.isfile(p) and dc_package_version(p) == dc_version
+    ]
+    if not existing:
+        return None
+    existing.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+    return existing[0]
+
+
+def split_child_cmd(cmd_str: str) -> List[str]:
+    """Split ``MCP_CHILD_CMD`` into argv safely on both Windows and POSIX."""
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            shell32 = ctypes.windll.shell32
+            kernel32 = ctypes.windll.kernel32
+            shell32.CommandLineToArgvW.argtypes = [
+                wintypes.LPCWSTR,
+                ctypes.POINTER(ctypes.c_int),
+            ]
+            shell32.CommandLineToArgvW.restype = ctypes.POINTER(wintypes.LPWSTR)
+            kernel32.LocalFree.argtypes = [wintypes.HLOCAL]
+            argc = ctypes.c_int(0)
+            argv_p = shell32.CommandLineToArgvW(cmd_str, ctypes.byref(argc))
+            if argv_p:
+                try:
+                    return [argv_p[i] for i in range(argc.value)]
+                finally:
+                    kernel32.LocalFree(argv_p)
+        except Exception:
+            pass
+        parts = shlex.split(cmd_str, posix=False)
+        return [
+            p[1:-1] if len(p) >= 2 and p[0] == '"' and p[-1] == '"' else p
+            for p in parts
+        ]
+    return shlex.split(cmd_str, posix=True)
+
+
+def which_executable(name: str) -> Optional[str]:
+    """Locate a launchable executable/shim, preferring .cmd/.exe and skipping .ps1 on Windows."""
+    if os.name == "nt":
+        for candidate in (f"{name}.cmd", f"{name}.exe", name):
+            found = shutil.which(candidate)
+            if found and not found.lower().endswith(".ps1"):
+                return found
+        return None
+    return shutil.which(name)
+
+
+def resolve_child_argv(
+    *,
+    dc_version: Optional[str] = None,
+    env: Optional[Mapping[str, str]] = None,
+    allow_unverified_npx_fallback: bool = False,
+    find_cached_fn: Optional[Callable[..., Optional[str]]] = None,
+    which_fn: Optional[Callable[[str], Optional[str]]] = None,
+) -> List[str]:
+    """Resolve stdio MCP child command from ``MCP_CHILD_CMD`` or Desktop Commander."""
+    env_map = env_lookup(env)
+    override = env_map.get("MCP_CHILD_CMD", "").strip()
+    if override:
+        parts = split_child_cmd(override)
+        if not parts:
+            raise ValueError("MCP_CHILD_CMD parsed to an empty command")
+        return parts
+
+    ver = (
+        dc_version
+        if dc_version is not None
+        else (env_map.get("MCP_DC_VERSION", DEFAULT_DC_VERSION).strip() or DEFAULT_DC_VERSION)
+    )
+    finder = find_cached_dc_entrypoint if find_cached_fn is None else find_cached_fn
+    which = which_executable if which_fn is None else which_fn
+
+    node_bin = shutil.which("node")
+    dc_js = finder(ver, env=env_map)
+    if node_bin and dc_js:
+        return [node_bin, dc_js]
+
+    npx_bin = which("npx")
+    if npx_bin:
+        return [npx_bin, "-y", f"@wonderwhy-er/desktop-commander@{ver}"]
+
+    dc_bin = which("desktop-commander")
+    if dc_bin:
+        return [dc_bin]
+
+    if allow_unverified_npx_fallback:
+        return ["npx", "-y", f"@wonderwhy-er/desktop-commander@{ver}"]
+
+    raise RuntimeError("Neither node/desktop-commander nor npx was found in PATH")
+
+
+_dc_package_version = dc_package_version
+_find_cached_dc_entrypoint = find_cached_dc_entrypoint
+_split_child_cmd = split_child_cmd
+_which_executable = which_executable
+
+__all__ = [
+    "DEFAULT_DC_VERSION",
+    "dc_package_version",
+    "find_cached_dc_entrypoint",
+    "split_child_cmd",
+    "which_executable",
+    "resolve_child_argv",
+    "_dc_package_version",
+    "_find_cached_dc_entrypoint",
+    "_split_child_cmd",
+    "_which_executable",
+]
