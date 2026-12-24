@@ -5,10 +5,11 @@ Python 3.9+ standard library only.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import hashlib
 import os
 import re
 import time
-from typing import Any, Callable, FrozenSet, Mapping, Optional
+from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Sequence
 
 try:
     import registry as mcp_registry
@@ -135,6 +136,9 @@ class BridgeConfig:
     max_body_bytes: int = 4 * 1024 * 1024
     max_stdio_line_bytes: int = 4 * 1024 * 1024
     max_batch_size: int = 64
+    aggregate_mode: Optional[str] = None
+    tool_separator: str = "__"
+    discovery_timeout: float = 15.0
 
     @classmethod
     def from_env(cls, env: Optional[Mapping[str, str]] = None) -> BridgeConfig:
@@ -151,6 +155,10 @@ class BridgeConfig:
         max_sse_streams = _env_int(
             "MCP_MAX_SSE_STREAMS", 16, minimum=1, maximum=max(1, max_connections - 1), env=src
         )
+        raw_agg = src.get("MCP_AGGREGATE_MODE", "").strip().lower()
+        agg_mode = raw_agg if raw_agg in ("auto", "default", "aggregated") else None
+        raw_sep = src.get("MCP_TOOL_SEPARATOR", "").strip()
+        tool_sep = raw_sep if raw_sep else "__"
         return cls(
             listen_host=src.get("MCP_BRIDGE_HOST", "127.0.0.1").strip() or "127.0.0.1",
             listen_port=_env_int("MCP_BRIDGE_PORT", 8010, minimum=1, maximum=65535, env=src),
@@ -177,6 +185,9 @@ class BridgeConfig:
             max_body_bytes=_env_int("MCP_MAX_BODY_BYTES", 4 * 1024 * 1024, minimum=1024, env=src),
             max_stdio_line_bytes=_env_int("MCP_MAX_STDIO_LINE_BYTES", 4 * 1024 * 1024, minimum=1024, env=src),
             max_batch_size=_env_int("MCP_MAX_BATCH_SIZE", 64, minimum=1, env=src),
+            aggregate_mode=agg_mode,
+            tool_separator=tool_sep,
+            discovery_timeout=_env_float("MCP_DISCOVERY_TIMEOUT", 15.0, minimum=0.5, env=src),
         )
 
 
@@ -269,6 +280,87 @@ def _sanitize_log_message(msg: Any, max_chars: int = LOG_RING_MAX_CHARS) -> str:
     return _common_sanitize_log_message(msg, max_chars=max_chars)
 
 
+def hash_session_id(sid: Optional[str]) -> str:
+    """Return an 8-hex SHA-256 digest of *sid* for safe cross-log correlation."""
+    if not isinstance(sid, str) or not sid:
+        return "-"
+    return hashlib.sha256(sid.encode("utf-8")).hexdigest()[:8]
+
+
+def _truncate_log_token(value: Any, max_len: int = 96) -> str:
+    """Return a whitespace-safe string truncated to *max_len* characters."""
+    text = str(value).strip()
+    if len(text) > max_len:
+        return text[:max_len]
+    return text
+
+
+def summarize_jsonrpc_messages(
+    messages: Sequence[Mapping[str, Any]],
+    is_batch: bool = False,
+) -> Dict[str, Any]:
+    """Read-only JSON-RPC summary extracting method, tools/call name, and batch count.
+
+    Never reads ``params.arguments`` to avoid leaking sensitive tool inputs.
+    """
+    method = "unknown"
+    tool: Optional[str] = None
+    if messages:
+        first = messages[0]
+        if isinstance(first, Mapping):
+            raw_method = first.get("method")
+            if isinstance(raw_method, str) and raw_method.strip():
+                method = _truncate_log_token(raw_method, 96)
+            elif "result" in first or "error" in first:
+                method = "response"
+            if method == "tools/call":
+                params = first.get("params")
+                if isinstance(params, Mapping):
+                    raw_name = params.get("name")
+                    if isinstance(raw_name, str) and raw_name.strip():
+                        tool = _truncate_log_token(raw_name, 96)
+    return {
+        "method": method,
+        "tool": tool,
+        "batch": len(messages) if is_batch else None,
+    }
+
+
+def format_mcp_log_summary(
+    target_id: str,
+    *,
+    event: Optional[str] = None,
+    worker: Optional[Any] = None,
+    sid: Optional[str] = None,
+    method: Optional[str] = None,
+    tool: Optional[str] = None,
+    batch: Optional[int] = None,
+    status: Optional[int] = None,
+    rpc_err: Optional[Any] = None,
+    ms: Optional[float] = None,
+) -> str:
+    """Format a concise redacted key=value MCP log summary line."""
+    parts: List[str] = [f"mcp[{target_id}]"]
+    if event:
+        parts.append(f"event={event}")
+    if worker is not None:
+        parts.append(f"worker={worker}")
+    parts.append(f"sid={hash_session_id(sid)}")
+    if batch is not None:
+        parts.append(f"batch={batch}")
+    if method:
+        parts.append(f"method={_truncate_log_token(method, 96)}")
+    if tool:
+        parts.append(f"tool={_truncate_log_token(tool, 96)}")
+    if rpc_err is not None:
+        parts.append(f"rpc_err={rpc_err}")
+    elif status is not None:
+        parts.append(f"status={status}")
+    if ms is not None:
+        parts.append(f"ms={ms:.1f}")
+    return " ".join(parts)
+
+
 def _log(msg: Any, level: str = "INFO", *, log_buffer: Optional[LogRingBuffer] = None) -> None:
     buf = log_buffer if log_buffer is not None else get_facade_attr("_LOG_BUFFER", DEFAULT_LOG_BUFFER)
     entry = buf.append(msg, level=level, service="bridge")
@@ -298,9 +390,12 @@ __all__ = [
     "_sanitize_log_message",
     "_validate_bind_host",
     "_write_secret_file",
+    "format_mcp_log_summary",
     "get_default_config",
     "get_facade_attr",
+    "hash_session_id",
     "mcp_registry",
     "register_facade",
     "resolve_cfg_value",
+    "summarize_jsonrpc_messages",
 ]

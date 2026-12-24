@@ -26,15 +26,29 @@ from .config import (
     _sanitize_log_message,
     _validate_bind_host,
     _write_secret_file,
+    format_mcp_log_summary,
     get_default_config,
     get_facade_attr,
+    hash_session_id,
     mcp_registry,
     register_facade,
     resolve_cfg_value,
+    summarize_jsonrpc_messages,
 )
 from .http_handler import BridgeHandler, BridgeServer
+from .multiplex import (
+    AggregatedRouter,
+    BundlePoolConfig,
+    MultiplexSessionManager,
+    RouteTarget,
+    ToolFilter,
+    filter_tools_list_response,
+    is_tool_allowed,
+    rewrite_and_check_tool_call,
+)
 from .pool import (
     MCPChildPool,
+    PoolCapacityError,
     PoolRegistry,
     ServerPoolConfig,
     _extract_configs_and_default,
@@ -55,12 +69,14 @@ from .stdio_transport import (
     _which_executable,
     resolve_child_cmd,
 )
-from .worker import MCPChildWorker
+from .worker import MCPChildWorker, RequestContext, extract_progress_token
 
 __all__ = [
+    "AggregatedRouter",
     "BridgeConfig",
     "BridgeHandler",
     "BridgeServer",
+    "BundlePoolConfig",
     "DEFAULT_LOG_BUFFER",
     "LOG_QUERY_MAX_LIMIT",
     "LOG_RING_MAX_CHARS",
@@ -68,9 +84,14 @@ __all__ = [
     "LogRingBuffer",
     "MCPChildPool",
     "MCPChildWorker",
+    "MultiplexSessionManager",
+    "PoolCapacityError",
     "PoolRegistry",
+    "RequestContext",
+    "RouteTarget",
     "ServerPoolConfig",
     "SessionManager",
+    "ToolFilter",
     "_CHILD_ENV_STRIP_EXACT",
     "_CHILD_ENV_STRIP_PREFIXES",
     "_RotatingLogStream",
@@ -100,10 +121,17 @@ __all__ = [
     "_validate_bind_host",
     "_which_executable",
     "_write_secret_file",
+    "extract_progress_token",
+    "filter_tools_list_response",
+    "format_mcp_log_summary",
     "get_default_config",
     "get_facade_attr",
+    "hash_session_id",
+    "is_tool_allowed",
     "mcp_registry",
     "register_facade",
     "resolve_cfg_value",
     "resolve_child_cmd",
+    "rewrite_and_check_tool_call",
+    "summarize_jsonrpc_messages",
 ]

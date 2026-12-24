@@ -9,7 +9,8 @@ import json
 import queue
 import re
 import threading
-from typing import Any, Dict, List, Optional, Tuple, Type
+import time
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Type
 import urllib.parse
 
 from .config import (
@@ -21,14 +22,22 @@ from .config import (
     _is_loopback_host_header,
     _is_valid_server_id,
     _log,
+    format_mcp_log_summary,
     get_default_config,
     get_facade_attr,
     mcp_registry,
     resolve_cfg_value,
+    summarize_jsonrpc_messages,
 )
-from .pool import MCPChildPool, PoolRegistry
+from .multiplex import (
+    RouteTarget,
+    ToolFilter,
+    filter_tools_list_response,
+    rewrite_and_check_tool_call,
+)
+from .pool import MCPChildPool, PoolCapacityError, PoolRegistry
 from .sessions import SessionManager, _SSEStream
-from .worker import MCPChildWorker
+from .worker import MCPChildWorker, RequestContext, extract_progress_token
 
 try:
     from common.http_server import BoundedThreadingHTTPServer
@@ -357,7 +366,102 @@ class BridgeHandler(BaseHTTPRequestHandler):
             self.wfile.write(payload.encode("utf-8"))
             self.wfile.flush()
 
-    def _handle_mcp_sse(self, target_id: str) -> None:
+    def _client_id_header(self) -> Optional[str]:
+        val = (self.headers.get("X-Client-Id") or self.headers.get("X-Mcp-Client-Id") or "").strip()
+        return val if val else None
+
+    @staticmethod
+    def _first_rpc_error_code(responses: Sequence[Dict[str, Any]]) -> Optional[Any]:
+        for resp in responses:
+            err = resp.get("error") if isinstance(resp, dict) else None
+            if isinstance(err, dict) and "code" in err:
+                return err["code"]
+        return None
+
+    def _log_post_summary(
+        self,
+        target_id: str,
+        *,
+        worker: Optional[Any],
+        sid: Optional[str],
+        messages: Sequence[Dict[str, Any]],
+        is_batch: bool,
+        status: int,
+        responses: Sequence[Dict[str, Any]] = (),
+        rpc_err: Optional[Any] = None,
+        t0: float,
+    ) -> None:
+        info = summarize_jsonrpc_messages(messages, is_batch=is_batch)
+        err_code = rpc_err if rpc_err is not None else self._first_rpc_error_code(responses)
+        ms = (time.monotonic() - t0) * 1000.0
+        _log(
+            format_mcp_log_summary(
+                target_id,
+                worker=worker,
+                sid=sid,
+                method=info["method"],
+                tool=info["tool"],
+                batch=info["batch"],
+                status=status,
+                rpc_err=err_code,
+                ms=ms,
+            )
+        )
+
+    def _handle_multiplex_sse(self, route: RouteTarget) -> None:
+        sid = (self.headers.get("Mcp-Session-Id") or "").strip()
+        if not sid:
+            self._send_json(400, {
+                "jsonrpc": "2.0", "id": None,
+                "error": {"code": -32000, "message": "Missing Mcp-Session-Id header"},
+            })
+            return
+        mux = self.server.registry.multiplex_sessions
+        if not mux.touch(sid, route.target_id):
+            self._send_json(404, {
+                "jsonrpc": "2.0", "id": None,
+                "error": {"code": -32001, "message": "Session not found"},
+            })
+            return
+        if not self.server._sse_sem.acquire(blocking=False):
+            self._send_json(
+                503,
+                {"jsonrpc": "2.0", "id": None, "error": {"code": -32004, "message": "Too many concurrent SSE streams"}},
+                extra_headers={"Retry-After": "5"},
+            )
+            return
+        q = _SSEStream(maxsize=64)
+        t0 = time.monotonic()
+        try:
+            if not mux.add_sse_queue(sid, route.target_id, q):
+                self._send_json(404, {
+                    "jsonrpc": "2.0", "id": None,
+                    "error": {"code": -32001, "message": "Session not found"},
+                })
+                return
+            _log(format_mcp_log_summary(route.target_id, event="sse_open", worker="mux", sid=sid))
+            self._stream_sse_events(sid, q)
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+            pass
+        finally:
+            q.close()
+            mux.remove_sse_queue(sid, q)
+            self.server._sse_sem.release()
+            _log(format_mcp_log_summary(
+                route.target_id, event="sse_close", worker="mux", sid=sid, ms=(time.monotonic() - t0) * 1000.0
+            ))
+
+    def _handle_mcp_sse(self, route: RouteTarget) -> None:
+        if route.kind == "bundle_empty":
+            self._send_json(503, {
+                "jsonrpc": "2.0", "id": None,
+                "error": {"code": -32002, "message": f"Bundle {route.target_id!r} has no enabled member servers"},
+            })
+            return
+        if route.kind in ("aggregate", "bundle"):
+            self._handle_multiplex_sse(route)
+            return
+        target_id = route.target_id
         sid = (self.headers.get("Mcp-Session-Id") or "").strip()
         if not sid:
             self._send_json(400, {
@@ -383,16 +487,22 @@ class BridgeHandler(BaseHTTPRequestHandler):
         if not self.server._sse_sem.acquire(blocking=False):
             self._send_json(
                 503,
-                {
-                    "jsonrpc": "2.0", "id": None,
-                    "error": {"code": -32004, "message": "Too many concurrent SSE streams"},
-                },
+                {"jsonrpc": "2.0", "id": None, "error": {"code": -32004, "message": "Too many concurrent SSE streams"}},
                 extra_headers={"Retry-After": "5"},
             )
             return
-        worker = pool.worker(worker_id)
+        self._run_direct_sse_stream(target_id, sid, pool.worker(worker_id), sessions)
+
+    def _run_direct_sse_stream(
+        self,
+        target_id: str,
+        sid: str,
+        worker: MCPChildWorker,
+        sessions: SessionManager,
+    ) -> None:
         q = _SSEStream(maxsize=64)
         stream_started = False
+        t0 = time.monotonic()
         try:
             worker.begin_stream()
             stream_started = True
@@ -402,6 +512,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
                     "error": {"code": -32001, "message": "Session not found"},
                 })
                 return
+            _log(format_mcp_log_summary(target_id, event="sse_open", worker=worker.slot_id, sid=sid))
             self._stream_sse_events(sid, q)
         except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
             pass
@@ -411,6 +522,9 @@ class BridgeHandler(BaseHTTPRequestHandler):
             q.close()
             sessions.remove_sse_queue(sid, q)
             self.server._sse_sem.release()
+            _log(format_mcp_log_summary(
+                target_id, event="sse_close", worker=worker.slot_id, sid=sid, ms=(time.monotonic() - t0) * 1000.0
+            ))
 
     def do_GET(self) -> None:
         try:
@@ -437,15 +551,16 @@ class BridgeHandler(BaseHTTPRequestHandler):
         if not matched:
             self._send_json(404, {"error": "not_found"})
             return
-        target_id = self.server.registry.resolve_id(route_server_id)
-        if target_id is None:
+        route = self.server.registry.resolve_route(route_server_id)
+        if route is None:
             self._send_json(404, {"error": "not_found"})
             return
-        self._handle_mcp_sse(target_id)
+        self._handle_mcp_sse(route)
 
     def do_DELETE(self) -> None:
         if not self._check_request_security(require_token=True):
             return
+        t0 = time.monotonic()
         try:
             path = urllib.parse.urlparse(self.path).path
         except ValueError:
@@ -455,9 +570,15 @@ class BridgeHandler(BaseHTTPRequestHandler):
         if not matched:
             self._send_json(404, {"error": "not_found"})
             return
-        target_id = self.server.registry.resolve_id(route_server_id)
-        if target_id is None:
+        route = self.server.registry.resolve_route(route_server_id)
+        if route is None:
             self._send_json(404, {"error": "not_found"})
+            return
+        if route.kind == "bundle_empty":
+            self._send_json(503, {
+                "jsonrpc": "2.0", "id": None,
+                "error": {"code": -32002, "message": f"Bundle {route.target_id!r} has no enabled member servers"},
+            })
             return
         sid = (self.headers.get("Mcp-Session-Id") or "").strip()
         if not sid:
@@ -466,20 +587,23 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 "error": {"code": -32000, "message": "Missing Mcp-Session-Id header"},
             })
             return
-        entry = self.server.registry.get_existing(target_id)
-        if entry is None:
-            self._send_json(404, {
-                "jsonrpc": "2.0", "id": None,
-                "error": {"code": -32001, "message": "Session not found"},
-            })
+        if route.kind in ("aggregate", "bundle"):
+            deleted = self.server.registry.multiplex_sessions.delete(sid, route.target_id, self.server.registry)
+            if not deleted:
+                self._send_json(404, {"jsonrpc": "2.0", "id": None, "error": {"code": -32001, "message": "Session not found"}})
+                return
+            _log(format_mcp_log_summary(
+                route.target_id, event="session_close", worker="mux", sid=sid, status=200, ms=(time.monotonic() - t0) * 1000.0
+            ))
+            self._send_json(200, {"ok": True})
             return
-        _, sessions = entry
-        if not sessions.delete(sid):
-            self._send_json(404, {
-                "jsonrpc": "2.0", "id": None,
-                "error": {"code": -32001, "message": "Session not found"},
-            })
+        entry = self.server.registry.get_existing(route.target_id)
+        if entry is None or not entry[1].delete(sid):
+            self._send_json(404, {"jsonrpc": "2.0", "id": None, "error": {"code": -32001, "message": "Session not found"}})
             return
+        _log(format_mcp_log_summary(
+            route.target_id, event="session_close", sid=sid, status=200, ms=(time.monotonic() - t0) * 1000.0
+        ))
         self._send_json(200, {"ok": True})
 
     def _handle_internal_reload(self) -> None:
@@ -566,124 +690,211 @@ class BridgeHandler(BaseHTTPRequestHandler):
         })
         return None
 
-    def _handle_mcp_initialize(self, target_id: str, msg: Dict[str, Any]) -> None:
+    def _handle_mcp_initialize(self, target_id: str, msg: Dict[str, Any], t0: float) -> None:
         init_params = msg.get("params")
         if init_params is not None and not isinstance(init_params, dict):
             self._send_json(400, {
                 "jsonrpc": "2.0", "id": msg.get("id"),
                 "error": {"code": -32602, "message": "Invalid params: expected object"},
             })
+            self._log_post_summary(target_id, worker=None, sid=None, messages=[msg], is_batch=False, status=400, rpc_err=-32602, t0=t0)
             return
         entry = self.server.registry.get_or_create(target_id)
         if entry is None:
             self._send_json(404, {"error": "not_found"})
             return
-        pool, _ = entry
+        pool, sessions = entry
         try:
             sid, init_result = pool.initialize_session(init_params)
+        except PoolCapacityError as e:
+            self._send_json(
+                503,
+                {
+                    "jsonrpc": "2.0",
+                    "id": msg.get("id"),
+                    "error": {"code": -32004, "message": str(e), "data": e.to_error_data()},
+                },
+                extra_headers={"Retry-After": "5"},
+            )
+            self._log_post_summary(target_id, worker=None, sid=None, messages=[msg], is_batch=False, status=503, rpc_err=-32004, t0=t0)
+            return
         except Exception as e:
             _log(f"mcp[{target_id}] initialize error: {e}")
             self._send_json(502, {
                 "jsonrpc": "2.0", "id": msg.get("id"),
                 "error": {"code": -32002, "message": str(e)},
             })
+            self._log_post_summary(target_id, worker=None, sid=None, messages=[msg], is_batch=False, status=502, rpc_err=-32002, t0=t0)
             return
+        worker_id = sessions.touch_worker(sid)
+        self._log_post_summary(target_id, worker=worker_id, sid=sid, messages=[msg], is_batch=False, status=200, t0=t0)
         self._send_mcp_payload(
             {"jsonrpc": "2.0", "id": msg["id"], "result": init_result},
             extra_headers={"Mcp-Session-Id": sid},
         )
+
+    def _dispatch_one_direct(
+        self,
+        target_id: str,
+        sid: str,
+        worker: MCPChildWorker,
+        msg: Dict[str, Any],
+        tool_filter: Optional[ToolFilter],
+        client_id: Optional[str],
+    ) -> Optional[Dict[str, Any]]:
+        method = msg.get("method")
+        if "id" not in msg:
+            if isinstance(method, str) and method and method != "notifications/initialized":
+                ctx = RequestContext(server_id=target_id, session_id=sid, client_id=client_id)
+                worker.notify(msg, context=ctx)
+            return None
+        if method is None and ("result" in msg or "error" in msg):
+            return None
+        if not isinstance(method, str) or not method:
+            return {"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32600, "message": "Invalid Request"}}
+        if method == "ping":
+            return {"jsonrpc": "2.0", "id": msg["id"], "result": {}}
+        if method == "initialize":
+            init_params = msg.get("params")
+            if init_params is not None and not isinstance(init_params, dict):
+                return {"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32602, "message": "Invalid params: expected object"}}
+            try:
+                _, init_result = worker.ensure_ready(init_params)
+                return {"jsonrpc": "2.0", "id": msg["id"], "result": init_result}
+            except Exception as e:
+                return {"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32002, "message": str(e)}}
+        call_msg = msg
+        if method == "tools/call" and tool_filter is not None:
+            rewritten, err_resp = rewrite_and_check_tool_call(msg, tool_filter)
+            if err_resp is not None:
+                return err_resp
+            assert rewritten is not None
+            call_msg = rewritten
+        ctx = RequestContext(
+            server_id=target_id,
+            session_id=sid,
+            client_id=client_id,
+            orig_req_id=msg["id"],
+            orig_progress_token=extract_progress_token(call_msg),
+        )
+        try:
+            resp = worker.request(call_msg, context=ctx)
+        except Exception as e:
+            _log(f"mcp[{target_id}] request error ({method}): {e}")
+            return {"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32002, "message": str(e)}}
+        if method == "tools/list" and tool_filter is not None:
+            return filter_tools_list_response(resp, tool_filter)
+        return resp
 
     def _dispatch_mcp_messages(
         self,
         target_id: str,
         worker: MCPChildWorker,
         messages: List[Dict[str, Any]],
+        *,
+        sid: str = "",
+        tool_filter: Optional[ToolFilter] = None,
+        client_id: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         responses: List[Dict[str, Any]] = []
         for msg in messages:
-            method = msg.get("method")
-            if "id" not in msg:
-                if isinstance(method, str) and method and method != "notifications/initialized":
-                    worker.notify(msg)
-                continue
-            if method is None and ("result" in msg or "error" in msg):
-                continue
-            if not isinstance(method, str) or not method:
-                responses.append({
-                    "jsonrpc": "2.0",
-                    "id": msg["id"],
-                    "error": {"code": -32600, "message": "Invalid Request"},
-                })
-                continue
-            if method == "ping":
-                responses.append({"jsonrpc": "2.0", "id": msg["id"], "result": {}})
-                continue
-            if method == "initialize":
-                init_params = msg.get("params")
-                if init_params is not None and not isinstance(init_params, dict):
-                    responses.append({
-                        "jsonrpc": "2.0", "id": msg["id"],
-                        "error": {"code": -32602, "message": "Invalid params: expected object"},
-                    })
-                    continue
-                try:
-                    _, init_result = worker.ensure_ready(init_params)
-                    responses.append({"jsonrpc": "2.0", "id": msg["id"], "result": init_result})
-                except Exception as e:
-                    responses.append({
-                        "jsonrpc": "2.0", "id": msg["id"],
-                        "error": {"code": -32002, "message": str(e)},
-                    })
-                continue
-            try:
-                responses.append(worker.request(msg))
-            except Exception as e:
-                _log(f"mcp[{target_id}] request error ({method}): {e}")
-                responses.append({
-                    "jsonrpc": "2.0", "id": msg["id"],
-                    "error": {"code": -32002, "message": str(e)},
-                })
+            resp = self._dispatch_one_direct(target_id, sid, worker, msg, tool_filter, client_id)
+            if resp is not None:
+                responses.append(resp)
         return responses
 
-    def _handle_mcp_post(self, target_id: str) -> None:
-        parsed_body = self._parse_jsonrpc_body()
-        if parsed_body is None:
-            return
-        messages, is_batch = parsed_body
-
+    def _handle_multiplex_post(
+        self,
+        route: RouteTarget,
+        messages: List[Dict[str, Any]],
+        is_batch: bool,
+        t0: float,
+    ) -> None:
+        router = self.server.registry.aggregated_router
+        mux = self.server.registry.multiplex_sessions
         if (not is_batch) and messages[0].get("method") == "initialize" and ("id" in messages[0]):
-            self._handle_mcp_initialize(target_id, messages[0])
+            init_params = messages[0].get("params")
+            if init_params is not None and not isinstance(init_params, dict):
+                self._send_json(400, {"jsonrpc": "2.0", "id": messages[0].get("id"), "error": {"code": -32602, "message": "Invalid params: expected object"}})
+                self._log_post_summary(route.target_id, worker="mux", sid=None, messages=messages, is_batch=False, status=400, rpc_err=-32602, t0=t0)
+                return
+            sid, init_result = router.initialize(route, init_params)
+            self._log_post_summary(route.target_id, worker="mux", sid=sid, messages=messages, is_batch=False, status=200, t0=t0)
+            self._send_mcp_payload({"jsonrpc": "2.0", "id": messages[0]["id"], "result": init_result}, extra_headers={"Mcp-Session-Id": sid})
             return
-
         sid = (self.headers.get("Mcp-Session-Id") or "").strip()
         if not sid:
-            self._send_json(400, {
-                "jsonrpc": "2.0", "id": None,
-                "error": {"code": -32000, "message": "Missing Mcp-Session-Id header"},
-            })
+            self._send_json(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32000, "message": "Missing Mcp-Session-Id header"}})
             return
-        entry = self.server.registry.get_existing(target_id)
-        if entry is None:
-            self._send_json(404, {
-                "jsonrpc": "2.0", "id": None,
-                "error": {"code": -32001, "message": "Session not found"},
-            })
+        if not mux.touch(sid, route.target_id):
+            self._send_json(404, {"jsonrpc": "2.0", "id": None, "error": {"code": -32001, "message": "Session not found"}})
             return
-        pool, sessions = entry
-        worker_id = sessions.touch_worker(sid)
-        if worker_id is None:
-            self._send_json(404, {
-                "jsonrpc": "2.0", "id": None,
-                "error": {"code": -32001, "message": "Session not found"},
-            })
-            return
-        responses = self._dispatch_mcp_messages(target_id, pool.worker(worker_id), messages)
+        client_id = self._client_id_header()
+        responses: List[Dict[str, Any]] = []
+        for msg in messages:
+            resp = router.dispatch_one(route, sid, msg, client_id=client_id)
+            if resp is not None:
+                responses.append(resp)
         if not responses:
+            self._log_post_summary(route.target_id, worker="mux", sid=sid, messages=messages, is_batch=is_batch, status=202, t0=t0)
             self.send_response(202)
             self.send_header("Mcp-Session-Id", sid)
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
+        self._log_post_summary(route.target_id, worker="mux", sid=sid, messages=messages, is_batch=is_batch, status=200, responses=responses, t0=t0)
+        out = responses if is_batch else responses[0]
+        self._send_mcp_payload(out, extra_headers={"Mcp-Session-Id": sid})
+
+    def _handle_mcp_post(self, route: RouteTarget) -> None:
+        t0 = time.monotonic()
+        if route.kind == "bundle_empty":
+            self._send_json(503, {
+                "jsonrpc": "2.0", "id": None,
+                "error": {"code": -32002, "message": f"Bundle {route.target_id!r} has no enabled member servers"},
+            })
+            return
+        parsed_body = self._parse_jsonrpc_body()
+        if parsed_body is None:
+            return
+        messages, is_batch = parsed_body
+        if route.kind in ("aggregate", "bundle"):
+            self._handle_multiplex_post(route, messages, is_batch, t0)
+            return
+        target_id = route.target_id
+        if (not is_batch) and messages[0].get("method") == "initialize" and ("id" in messages[0]):
+            self._handle_mcp_initialize(target_id, messages[0], t0)
+            return
+        sid = (self.headers.get("Mcp-Session-Id") or "").strip()
+        if not sid:
+            self._send_json(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32000, "message": "Missing Mcp-Session-Id header"}})
+            return
+        entry = self.server.registry.get_existing(target_id)
+        if entry is None:
+            self._send_json(404, {"jsonrpc": "2.0", "id": None, "error": {"code": -32001, "message": "Session not found"}})
+            return
+        pool, sessions = entry
+        worker_id = sessions.touch_worker(sid)
+        if worker_id is None:
+            self._send_json(404, {"jsonrpc": "2.0", "id": None, "error": {"code": -32001, "message": "Session not found"}})
+            return
+        tool_filter = self.server.registry.server_tool_filter(target_id)
+        responses = self._dispatch_mcp_messages(
+            target_id,
+            pool.worker(worker_id),
+            messages,
+            sid=sid,
+            tool_filter=tool_filter,
+            client_id=self._client_id_header(),
+        )
+        if not responses:
+            self._log_post_summary(target_id, worker=worker_id, sid=sid, messages=messages, is_batch=is_batch, status=202, t0=t0)
+            self.send_response(202)
+            self.send_header("Mcp-Session-Id", sid)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        self._log_post_summary(target_id, worker=worker_id, sid=sid, messages=messages, is_batch=is_batch, status=200, responses=responses, t0=t0)
         out = responses if is_batch else responses[0]
         self._send_mcp_payload(out, extra_headers={"Mcp-Session-Id": sid})
 
@@ -705,11 +916,11 @@ class BridgeHandler(BaseHTTPRequestHandler):
         if not matched:
             self._send_json(404, {"error": "not_found"})
             return
-        target_id = self.server.registry.resolve_id(route_server_id)
-        if target_id is None:
+        route = self.server.registry.resolve_route(route_server_id)
+        if route is None:
             self._send_json(404, {"error": "not_found"})
             return
-        self._handle_mcp_post(target_id)
+        self._handle_mcp_post(route)
 
 
 __all__ = ["BridgeHandler", "BridgeServer"]
