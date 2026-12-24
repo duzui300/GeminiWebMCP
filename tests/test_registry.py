@@ -606,5 +606,138 @@ class RegistryImporterAndCLITests(unittest.TestCase):
         self.assertIn("not found", err_buf.getvalue())
 
 
+class Wave7ARegistrySchemaTests(unittest.TestCase):
+    def setUp(self):
+        registry.clear_cache()
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmpdir.cleanup)
+        self.addCleanup(registry.clear_cache)
+
+    def test_valid_tools_host_alias_pool_isolation_aggregate_mode_and_bundles_roundtrip(self):
+        data = {
+            "version": 1,
+            "default_server": "alpha",
+            "aggregate_mode": "aggregated",
+            "servers": {
+                "alpha": {
+                    "command": "python3",
+                    "args": ["-m", "alpha"],
+                    "host_alias": "alpha-host",
+                    "pool": {"pool_size": 2, "isolation": "exclusive"},
+                    "auth": {"scopes": ["mcp:read"]},
+                    "tools": {"allow": ["read_*"], "deny": ["read_secret"], "prefix": "a_"},
+                },
+                "beta": {
+                    "command": "python3",
+                    "args": ["-m", "beta"],
+                    "host_alias": "beta1",
+                    "pool": {"pool_size": 4, "isolation": "shared", "recycle_on_close": False},
+                    "auth": {"scopes": ["mcp:write"]},
+                },
+            },
+            "bundles": {
+                "dev": {
+                    "servers": ["alpha", "beta"],
+                    "description": "Developer bundle",
+                    "tools": {"beta": {"deny": ["drop_*"], "prefix": "b_"}},
+                },
+                "readonly": {
+                    "servers": ["alpha"],
+                    "auth": {"scopes": ["custom:ro"]},
+                },
+            },
+        }
+        path = os.path.join(self.tmpdir.name, "mcp_servers.json")
+        snap = registry.save_registry(data, path=path)
+        reloaded = registry.load_registry(path=path)
+
+        self.assertEqual(reloaded.aggregate_mode, "aggregated")
+        alpha = reloaded.get_server("alpha")
+        self.assertIsNotNone(alpha)
+        self.assertEqual(alpha.host_alias, "alpha-host")
+        self.assertEqual(alpha.pool.isolation, "exclusive")
+        self.assertTrue(alpha.pool.recycle_on_close)  # default True for exclusive
+        self.assertEqual(alpha.tools.allow, ("read_*",))
+        self.assertEqual(alpha.tools.deny, ("read_secret",))
+        self.assertEqual(alpha.tools.prefix, "a_")
+
+        self.assertIs(reloaded.get_server_by_host_alias("alpha-host", enabled_only=True), alpha)
+        self.assertIsNone(reloaded.get_server_by_host_alias("missing"))
+
+        dev = reloaded.get_bundle("dev")
+        self.assertIsNotNone(dev)
+        self.assertEqual(dev.servers, ("alpha", "beta"))
+        self.assertEqual(dev.tools["beta"].deny, ("drop_*",))
+        self.assertEqual(reloaded.get_bundle_scopes("dev"), ("mcp:read", "mcp:write"))
+        self.assertEqual(reloaded.get_bundle_scopes("readonly"), ("custom:ro",))
+        self.assertEqual(len(snap.list_bundles()), 2)
+
+    def test_rejects_invalid_isolation_host_alias_tools_aggregate_mode_and_bundles(self):
+        # Reject per_client isolation and non-bool recycle_on_close
+        d = _sample_registry_dict()
+        d["servers"]["alpha"]["pool"]["isolation"] = "per_client"
+        with self.assertRaises(registry.RegistryValidationError):
+            registry.validate_registry_data(d)
+
+        d = _sample_registry_dict()
+        d["servers"]["alpha"]["pool"]["recycle_on_close"] = "yes"
+        with self.assertRaises(registry.RegistryValidationError):
+            registry.validate_registry_data(d)
+
+        # Reject invalid/reserved/duplicate host_alias
+        for bad_alias in ("UPPER", "-bad", "bad-", "has_underscore", "healthz", "a" * 64):
+            d = _sample_registry_dict()
+            d["servers"]["alpha"]["host_alias"] = bad_alias
+            with self.subTest(host_alias=bad_alias):
+                with self.assertRaises(registry.RegistryValidationError):
+                    registry.validate_registry_data(d)
+
+        d = _sample_registry_dict()
+        d["servers"]["beta_2"]["enabled"] = True
+        d["servers"]["alpha"]["host_alias"] = "same-host"
+        d["servers"]["beta_2"]["host_alias"] = "same-host"
+        with self.assertRaises(registry.RegistryValidationError) as ctx:
+            registry.validate_registry_data(d)
+        self.assertIn("duplicates", str(ctx.exception))
+
+        # Reject unknown tools key
+        d = _sample_registry_dict()
+        d["servers"]["alpha"]["tools"] = {"allow": ["*"], "extra": 1}
+        with self.assertRaises(registry.RegistryValidationError):
+            registry.validate_registry_data(d)
+
+        # Reject invalid aggregate_mode
+        d = _sample_registry_dict()
+        d["aggregate_mode"] = "invalid_mode"
+        with self.assertRaises(registry.RegistryValidationError):
+            registry.validate_registry_data(d)
+
+        # Reject bundle colliding with server ID, reserved ID, unknown member, unknown key, unknown tool override
+        d = _sample_registry_dict()
+        d["bundles"] = {"alpha": {"servers": ["alpha"]}}
+        with self.assertRaises(registry.RegistryValidationError):
+            registry.validate_registry_data(d)
+
+        d = _sample_registry_dict()
+        d["bundles"] = {"healthz": {"servers": ["alpha"]}}
+        with self.assertRaises(registry.RegistryValidationError):
+            registry.validate_registry_data(d)
+
+        d = _sample_registry_dict()
+        d["bundles"] = {"dev": {"servers": ["nonexistent"]}}
+        with self.assertRaises(registry.RegistryValidationError):
+            registry.validate_registry_data(d)
+
+        d = _sample_registry_dict()
+        d["bundles"] = {"dev": {"servers": ["alpha"], "bogus": True}}
+        with self.assertRaises(registry.RegistryValidationError):
+            registry.validate_registry_data(d)
+
+        d = _sample_registry_dict()
+        d["bundles"] = {"dev": {"servers": ["alpha"], "tools": {"beta_2": {"allow": ["*"]}}}}
+        with self.assertRaises(registry.RegistryValidationError):
+            registry.validate_registry_data(d)
+
+
 if __name__ == "__main__":
     unittest.main()

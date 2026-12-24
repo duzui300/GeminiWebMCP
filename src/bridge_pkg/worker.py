@@ -4,8 +4,10 @@ Python 3.9+ standard library only.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 import json
 import os
+import secrets
 import subprocess
 import threading
 import time
@@ -21,7 +23,31 @@ from .stdio_transport import (
     resolve_child_cmd,
 )
 
-PendingEntry = Tuple[threading.Event, Dict[str, Any], Any]
+PendingEntry = Tuple[threading.Event, Dict[str, Any], Any, Optional[str]]
+
+
+@dataclass(frozen=True)
+class RequestContext:
+    """Immutable per-request routing and correlation context across the bridge."""
+
+    server_id: str
+    session_id: Optional[str] = None
+    client_id: Optional[str] = None
+    orig_req_id: Any = None
+    remapped_req_id: Optional[int] = None
+    orig_progress_token: Any = None
+    remapped_progress_token: Optional[str] = None
+
+
+def extract_progress_token(msg: Mapping[str, Any]) -> Any:
+    """Extract ``params._meta.progressToken`` from a JSON-RPC message if present."""
+    params = msg.get("params")
+    if not isinstance(params, Mapping):
+        return None
+    meta = params.get("_meta")
+    if not isinstance(meta, Mapping):
+        return None
+    return meta.get("progressToken")
 
 
 class MCPChildWorker:
@@ -38,6 +64,7 @@ class MCPChildWorker:
         cwd: Optional[str] = None,
         rpc_timeout: Optional[float] = None,
         init_timeout: Optional[float] = None,
+        isolation: str = "shared",
         config: Optional[BridgeConfig] = None,
     ) -> None:
         self.mcp_id = mcp_id
@@ -45,6 +72,8 @@ class MCPChildWorker:
         self._sessions = sessions
         self._cmd_resolver = cmd_resolver
         self._config = config
+        self._isolation = isolation
+        self._leased_session_id: Optional[str] = None
         self._env: Optional[Dict[str, str]] = dict(env) if env else None
         self._cwd = cwd
         self._rpc_timeout: Optional[float] = float(rpc_timeout) if rpc_timeout is not None else None
@@ -64,6 +93,16 @@ class MCPChildWorker:
         self._active_streams = 0
         self._last_rpc_at = 0.0
         self._stopping = False
+
+    def set_leased_session(self, session_id: Optional[str]) -> None:
+        """Record or clear the single active leased session ID (used for exclusive isolation)."""
+        with self._pending_lock:
+            self._leased_session_id = session_id
+
+    def leased_session_id(self) -> Optional[str]:
+        """Return the currently leased session ID for this worker slot, if any."""
+        with self._pending_lock:
+            return self._leased_session_id
 
     @property
     def _log_prefix(self) -> str:
@@ -156,7 +195,12 @@ class MCPChildWorker:
     def _pop_pending(self, proc: subprocess.Popen[bytes], iid: int) -> Optional[PendingEntry]:
         with self._pending_lock:
             state = self._proc_states.get(proc)
-            return state["pending"].pop(iid, None) if state else None
+            if state is None:
+                return None
+            entry = state["pending"].pop(iid, None)
+            if entry is not None and entry[3] is not None:
+                state["progress_tokens"].pop(entry[3], None)
+            return entry
 
     def _fail_proc_pending(self, proc: subprocess.Popen[bytes], reason: str) -> None:
         with self._pending_lock:
@@ -166,7 +210,8 @@ class MCPChildWorker:
             state["closed"] = True
             items = list(state["pending"].values())
             state["pending"].clear()
-        for ev, box, orig_id in items:
+            state["progress_tokens"].clear()
+        for ev, box, orig_id, _ in items:
             box["resp"] = {
                 "jsonrpc": "2.0",
                 "id": orig_id,
@@ -183,7 +228,8 @@ class MCPChildWorker:
                 state["closed"] = True
                 items.extend(state["pending"].values())
                 state["pending"].clear()
-        for ev, box, orig_id in items:
+                state["progress_tokens"].clear()
+        for ev, box, orig_id, _ in items:
             box["resp"] = {
                 "jsonrpc": "2.0",
                 "id": orig_id,
@@ -246,11 +292,40 @@ class MCPChildWorker:
         finally:
             self._stdin_lock.release()
 
+    def _route_child_notification(self, proc: subprocess.Popen[bytes], msg: Dict[str, Any]) -> None:
+        method = msg.get("method")
+        if method == "notifications/progress":
+            params = msg.get("params")
+            token = params.get("progressToken") if isinstance(params, dict) else None
+            if token is None:
+                return
+            with self._pending_lock:
+                state = self._proc_states.get(proc)
+                mapping = state["progress_tokens"].get(token) if state is not None else None
+            if mapping is None:
+                # Drop unmatched or expired progress tokens rather than broadcasting.
+                return
+            session_id, orig_token = mapping
+            if not session_id:
+                return
+            restored_params = dict(params)
+            restored_params["progressToken"] = orig_token
+            restored_msg = dict(msg)
+            restored_msg["params"] = restored_params
+            self._sessions.send_to_session(session_id, restored_msg)
+            return
+        if method == "notifications/message" and self._isolation == "exclusive":
+            leased_sid = self.leased_session_id()
+            if leased_sid:
+                self._sessions.send_to_session(leased_sid, msg)
+            return
+        self._sessions.broadcast(msg, worker_id=self.slot_id)
+
     def _handle_stdout_message(self, proc: subprocess.Popen[bytes], msg: Dict[str, Any]) -> None:
         if "id" in msg and ("result" in msg or "error" in msg):
             entry = self._pop_pending(proc, msg["id"])
             if entry is not None:
-                ev, box, orig_id = entry
+                ev, box, orig_id, _ = entry
                 msg["id"] = orig_id
                 box["resp"] = msg
                 ev.set()
@@ -272,8 +347,7 @@ class MCPChildWorker:
             except (OSError, ValueError):
                 pass
             return
-        # Notification from child (e.g. notifications/message)
-        self._sessions.broadcast(msg, worker_id=self.slot_id)
+        self._route_child_notification(proc, msg)
 
     def _cleanup_exited_proc(
         self,
@@ -336,16 +410,39 @@ class MCPChildWorker:
         except Exception:
             pass
 
+    def _prepare_outgoing_rpc(
+        self,
+        msg: Dict[str, Any],
+        iid: int,
+        context: Optional[RequestContext],
+    ) -> Tuple[Dict[str, Any], Optional[str], Any]:
+        out_msg = dict(msg)
+        out_msg["id"] = iid
+        orig_pt = extract_progress_token(msg)
+        if orig_pt is None and context is not None:
+            orig_pt = context.orig_progress_token
+        if orig_pt is None:
+            return out_msg, None, None
+        remapped_pt = f"pt-{self.slot_id}-{iid}-{secrets.token_hex(6)}"
+        params = dict(msg.get("params") or {})
+        meta = dict(params.get("_meta") or {})
+        meta["progressToken"] = remapped_pt
+        params["_meta"] = meta
+        out_msg["params"] = params
+        return out_msg, remapped_pt, orig_pt
+
     def _send_rpc_to(
         self,
         proc: subprocess.Popen[bytes],
         msg: Dict[str, Any],
         timeout: float,
         track_in_flight: bool = True,
+        context: Optional[RequestContext] = None,
     ) -> Dict[str, Any]:
         orig_id = msg.get("id")
         ev = threading.Event()
         box: Dict[str, Any] = {}
+        session_id = context.session_id if context is not None else None
         with self._pending_lock:
             state = self._proc_states.get(proc)
             if state is None or state["closed"]:
@@ -356,13 +453,14 @@ class MCPChildWorker:
                 }
             iid = self._next_id
             self._next_id += 1
-            state["pending"][iid] = (ev, box, orig_id)
+            out_msg, remapped_pt, orig_pt = self._prepare_outgoing_rpc(msg, iid, context)
+            state["pending"][iid] = (ev, box, orig_id, remapped_pt)
+            if remapped_pt is not None:
+                state["progress_tokens"][remapped_pt] = (session_id, orig_pt)
             self._total_requests += 1
             if track_in_flight:
                 self._in_flight += 1
             self._last_rpc_at = time.monotonic()
-        out_msg = dict(msg)
-        out_msg["id"] = iid
         try:
             try:
                 self._write_line(proc, out_msg, timeout=timeout)
@@ -446,7 +544,7 @@ class MCPChildWorker:
             if self._stopping:
                 stopping = True
             else:
-                self._proc_states[proc] = {"closed": False, "pending": {}}
+                self._proc_states[proc] = {"closed": False, "pending": {}, "progress_tokens": {}}
                 self._proc = proc
                 self._init_result = None
                 self._last_rpc_at = time.monotonic()
@@ -525,20 +623,38 @@ class MCPChildWorker:
             init_res = self._initialize_child_proc(proc, client_params)
             return proc, init_res
 
-    def request(self, msg: Dict[str, Any], timeout: Optional[float] = None) -> Dict[str, Any]:
+    def request(
+        self,
+        msg: Dict[str, Any],
+        timeout: Optional[float] = None,
+        *,
+        context: Optional[RequestContext] = None,
+    ) -> Dict[str, Any]:
         effective_timeout = self._effective_rpc_timeout() if timeout is None else timeout
         with self._pending_lock:
             self._in_flight += 1
             self._last_rpc_at = time.monotonic()
         try:
             proc, _ = self.ensure_ready()
-            return self._send_rpc_to(proc, msg, timeout=effective_timeout, track_in_flight=False)
+            return self._send_rpc_to(
+                proc,
+                msg,
+                timeout=effective_timeout,
+                track_in_flight=False,
+                context=context,
+            )
         finally:
             with self._pending_lock:
                 self._in_flight = max(0, self._in_flight - 1)
                 self._last_rpc_at = time.monotonic()
 
-    def notify(self, msg: Dict[str, Any]) -> None:
+    def notify(
+        self,
+        msg: Dict[str, Any],
+        *,
+        context: Optional[RequestContext] = None,
+    ) -> None:
+        _ = context
         with self._pending_lock:
             proc = self._proc
         if proc is None or proc.poll() is not None:
@@ -547,6 +663,22 @@ class MCPChildWorker:
             self._write_line(proc, msg)
         except (OSError, TimeoutError, ValueError):
             pass
+
+    def recycle(self, reason: str = "MCP worker recycled on session close") -> bool:
+        """Terminate and clear the child process so the next session gets a fresh PID."""
+        proc_to_kill: Optional[subprocess.Popen[bytes]] = None
+        with self._lifecycle_lock:
+            with self._pending_lock:
+                if self._proc is None:
+                    return False
+                proc_to_kill = self._proc
+                self._proc = None
+                self._init_result = None
+                self._reaps += 1
+        self._fail_proc_pending(proc_to_kill, reason)
+        _kill_proc_tree(proc_to_kill)
+        _log(f"{self._log_prefix} recycled child (pid={proc_to_kill.pid})")
+        return True
 
     def reap_if_idle(self, idle_ttl: float) -> bool:
         """Stop this worker if idle beyond idle_ttl with zero in-flight requests."""
@@ -589,4 +721,4 @@ class MCPChildWorker:
                 _kill_proc_tree(stray)
 
 
-__all__ = ["MCPChildWorker"]
+__all__ = ["MCPChildWorker", "RequestContext", "extract_progress_token"]
