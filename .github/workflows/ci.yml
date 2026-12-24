@@ -87,12 +87,33 @@ jobs:
               for base in ("src", "deploy")
               if pathlib.Path(base).exists()
               for p in pathlib.Path(base).rglob("*")
-              if p.is_file() and p.suffix in (".py", ".pyw")
+              if p.is_file()
+              and p.suffix in (".py", ".pyw")
+              and not any(part.startswith(".") or part == "__pycache__" for part in p.parts)
           )
           if not targets:
               raise SystemExit("No Python files found under src/ or deploy/")
 
-          local_modules = {p.stem for p in targets if p.suffix == ".py"}
+          src_root = pathlib.Path("src")
+          local_modules = set()
+          if src_root.is_dir():
+              for entry in src_root.iterdir():
+                  if entry.name.startswith(".") or entry.name == "__pycache__":
+                      continue
+                  if entry.is_file() and entry.suffix == ".py":
+                      local_modules.add(entry.stem)
+                  elif entry.is_dir() and (
+                      (entry / "__init__.py").is_file()
+                      or any(
+                          f.is_file()
+                          and not any(
+                              part.startswith(".") or part == "__pycache__"
+                              for part in f.relative_to(entry).parts
+                          )
+                          for f in entry.rglob("*.py")
+                      )
+                  ):
+                      local_modules.add(entry.name)
           violations = []
           for path in targets:
               tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
@@ -163,21 +184,74 @@ jobs:
         run: |
           python - <<'PY'
           import ast
+          import importlib.util
           import pathlib
           import sys
+          import sysconfig
 
-          allowed = set(sys.stdlib_module_names)
+          if hasattr(sys, "stdlib_module_names"):
+              allowed = set(sys.stdlib_module_names)
+          else:
+              stdlib_dirs = {
+                  pathlib.Path(sysconfig.get_paths()[k]).resolve()
+                  for k in ("stdlib", "platstdlib")
+                  if k in sysconfig.get_paths()
+              }
+              allowed = set(sys.builtin_module_names) | {
+                  "fcntl", "grp", "msvcrt", "nt", "posix", "pwd",
+                  "resource", "syslog", "termios", "winreg", "winsound",
+              }
+
+          def is_stdlib(mod_name):
+              if mod_name in allowed:
+                  return True
+              if hasattr(sys, "stdlib_module_names"):
+                  return False
+              spec = importlib.util.find_spec(mod_name)
+              if spec is None:
+                  return False
+              if spec.origin in ("built-in", "frozen"):
+                  return True
+              if not spec.origin:
+                  return False
+              origin_path = pathlib.Path(spec.origin).resolve()
+              parts_lower = {p.lower() for p in origin_path.parts}
+              if "site-packages" in parts_lower or "dist-packages" in parts_lower:
+                  return False
+              return any(origin_path == d or d in origin_path.parents for d in stdlib_dirs)
+
           targets = sorted(
               p
               for base in ("src", "deploy")
               if pathlib.Path(base).exists()
               for p in pathlib.Path(base).rglob("*")
-              if p.is_file() and p.suffix in (".py", ".pyw")
+              if p.is_file()
+              and p.suffix in (".py", ".pyw")
+              and not any(part.startswith(".") or part == "__pycache__" for part in p.parts)
           )
           if not targets:
               raise SystemExit("No Python files found under src/ or deploy/")
 
-          local_modules = {p.stem for p in targets if p.suffix == ".py"}
+          src_root = pathlib.Path("src")
+          local_modules = set()
+          if src_root.is_dir():
+              for entry in src_root.iterdir():
+                  if entry.name.startswith(".") or entry.name == "__pycache__":
+                      continue
+                  if entry.is_file() and entry.suffix == ".py":
+                      local_modules.add(entry.stem)
+                  elif entry.is_dir() and (
+                      (entry / "__init__.py").is_file()
+                      or any(
+                          f.is_file()
+                          and not any(
+                              part.startswith(".") or part == "__pycache__"
+                              for part in f.relative_to(entry).parts
+                          )
+                          for f in entry.rglob("*.py")
+                      )
+                  ):
+                      local_modules.add(entry.name)
           violations = []
           for path in targets:
               tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
@@ -185,12 +259,12 @@ jobs:
                   if isinstance(node, ast.Import):
                       for alias in node.names:
                           top = alias.name.split(".")[0]
-                          if top not in local_modules and top not in allowed:
+                          if top not in local_modules and not is_stdlib(top):
                               violations.append(f"{path}:{node.lineno}: third-party import '{alias.name}'")
                   elif isinstance(node, ast.ImportFrom):
                       if node.level == 0 and node.module:
                           top = node.module.split(".")[0]
-                          if top not in local_modules and top not in allowed:
+                          if top not in local_modules and not is_stdlib(top):
                               violations.append(f"{path}:{node.lineno}: third-party import '{node.module}'")
 
           if violations:
@@ -210,7 +284,7 @@ jobs:
       - name: Shell script syntax check (Linux / macOS)
         if: runner.os != 'Windows'
         shell: bash
-        run: bash -n deploy/launchd/install.sh deploy/launchd/uninstall.sh
+        run: bash -n deploy/launchd/install.sh deploy/launchd/uninstall.sh deploy/systemd/install.sh deploy/systemd/uninstall.sh
 
       - name: PowerShell syntax check (Windows)
         if: runner.os == 'Windows'
@@ -267,8 +341,19 @@ jobs:
           $ServiceDir = Join-Path $HOME "services\mcp-auth-proxy"
           $ConfDir = Join-Path $HOME ".config\mcp-auth-proxy"
           New-Item -ItemType Directory -Force -Path $ServiceDir, $ConfDir | Out-Null
-          Copy-Item -Force src\bridge.py (Join-Path $ServiceDir "bridge.py")
-          Copy-Item -Force src\server.py (Join-Path $ServiceDir "server.py")
+          $SrcRoot = (Resolve-Path "src").Path.TrimEnd('\', '/')
+          foreach ($item in Get-ChildItem -LiteralPath $SrcRoot -Recurse -Force) {
+            $rel = $item.FullName.Substring($SrcRoot.Length).TrimStart('\', '/')
+            $parts = $rel -split '[\\/]'
+            if ($parts -contains '__pycache__') { continue }
+            $dest = Join-Path $ServiceDir $rel
+            if ($item.PSIsContainer) {
+              New-Item -ItemType Directory -Force -Path $dest | Out-Null
+            } elseif ($item.Extension -notin @('.pyc', '.pyo')) {
+              New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dest) | Out-Null
+              Copy-Item -LiteralPath $item.FullName -Destination $dest -Force
+            }
+          }
           Copy-Item -Force deploy\windows\run-service.pyw (Join-Path $ServiceDir "run-service.pyw")
           Copy-Item -Force deploy\windows\start-bridge.ps1 (Join-Path $ServiceDir "start-bridge.ps1")
           Copy-Item -Force deploy\windows\start-proxy.ps1 (Join-Path $ServiceDir "start-proxy.ps1")
