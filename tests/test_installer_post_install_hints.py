@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
 """Tests for cross-OS installer post-install connection hints (stdlib-only, Python 3.9+)."""
 
+import json
 import os
 import pathlib
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
+REGISTRY_SCRIPT = ROOT / "src" / "registry.py"
+COMMON_PKG_DIR = ROOT / "src" / "common"
 SYSTEMD_INSTALLER = ROOT / "deploy" / "systemd" / "install.sh"
 LAUNCHD_INSTALLER = ROOT / "deploy" / "launchd" / "install.sh"
 WINDOWS_INSTALLER = ROOT / "deploy" / "windows" / "install-tasks.ps1"
@@ -113,8 +117,83 @@ class InstallerHintsStaticTests(unittest.TestCase):
                     )
 
 
+class HintedSnippetsCliExecutionTests(unittest.TestCase):
+    def test_registry_snippets_cli_executes_successfully_and_never_leaks_secrets(self):
+        """Executing the hinted `registry.py snippets` command succeeds cross-platform without leaking secrets."""
+        with tempfile.TemporaryDirectory() as td:
+            conf_dir = pathlib.Path(td) / "conf"
+            conf_dir.mkdir()
+            sentinel_secrets = {
+                "owner_code": "SENTINEL_OWNER_CODE_CLI_SECRET_XYZ",
+                "bridge_token": "SENTINEL_BRIDGE_TOKEN_CLI_SECRET_ABC",
+                "master_bearer": "SENTINEL_MASTER_BEARER_CLI_SECRET_123",
+            }
+            for fname, val in sentinel_secrets.items():
+                _write_file(conf_dir / fname, val + "\n")
+            _write_file(
+                conf_dir / "env",
+                "MCP_PUBLIC_HOST=my-host.tailnet.ts.net\n"
+                "MCP_PROXY_PORT=8120\n"
+                "BRIDGE_TOKEN=SENTINEL_ENV_BRIDGE_SECRET_999\n",
+            )
+
+            env = os.environ.copy()
+            env["MCP_PROXY_CONF"] = str(conf_dir)
+            for key in ("MCP_REGISTRY_FILE", "MCP_PUBLIC_HOST", "MCP_PUBLIC_BASE_DOMAIN", "MCP_PROXY_PORT"):
+                env.pop(key, None)
+
+            res = subprocess.run(
+                [sys.executable, str(REGISTRY_SCRIPT), "snippets"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(
+                res.returncode,
+                0,
+                f"registry.py snippets failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}",
+            )
+            self.assertIn("https://my-host.tailnet.ts.net/mcp/default", res.stdout)
+            self.assertIn("https://my-host.tailnet.ts.net/mcp", res.stdout)
+            self.assertIn("Gemini Web & ChatGPT", res.stdout)
+            self.assertIn("Claude Desktop", res.stdout)
+            self.assertIn("Cursor", res.stdout)
+            combined = res.stdout + "\n" + res.stderr
+            for name, val in sentinel_secrets.items():
+                self.assertNotIn(val, combined, f"Secret {name} leaked into registry.py snippets output")
+            self.assertNotIn("SENTINEL_ENV_BRIDGE_SECRET_999", combined)
+
+            res_json = subprocess.run(
+                [sys.executable, str(REGISTRY_SCRIPT), "snippets", "--json"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(
+                res_json.returncode,
+                0,
+                f"registry.py snippets --json failed:\nSTDOUT:\n{res_json.stdout}\nSTDERR:\n{res_json.stderr}",
+            )
+            payload = json.loads(res_json.stdout)
+            self.assertEqual(payload["server_id"], "default")
+            self.assertEqual(payload["public_url"], "https://my-host.tailnet.ts.net/mcp/default")
+            self.assertEqual(payload["local_url"], "http://127.0.0.1:8120/mcp/default")
+            self.assertEqual(payload["cli_command"], "python3 src/registry.py snippets default")
+
+
 class PosixInstallerRuntimeHintsTests(unittest.TestCase):
-    def _run_posix_installer(self, installer_src, rel_deploy_path, extra_args=None, env_file_content=None):
+    def _run_posix_installer_and_verify_snippets_cmd(
+        self,
+        installer_src,
+        rel_deploy_path,
+        *,
+        expected_proxy_port,
+        expected_admin_port,
+        extra_args=None,
+        env_file_content=None,
+    ):
         with tempfile.TemporaryDirectory() as td:
             tmp = pathlib.Path(td)
             fake_repo = tmp / "repo"
@@ -131,9 +210,15 @@ class PosixInstallerRuntimeHintsTests(unittest.TestCase):
             _write_file(src_dir / "bridge.py", "print('bridge')\n")
             _write_file(src_dir / "server.py", "print('server')\n")
             _write_file(src_dir / "admin.py", "print('admin')\n")
-            _write_file(src_dir / "registry.py", "print('registry')\n")
+            # Copy the real registry.py and common/ package so we can execute the hinted command
+            shutil.copy2(REGISTRY_SCRIPT, src_dir / "registry.py")
+            shutil.copytree(
+                COMMON_PKG_DIR,
+                src_dir / "common",
+                ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
+            )
 
-            # Pre-populate synthetic secrets that must NEVER appear in installer output
+            # Pre-populate synthetic secrets that must NEVER appear in installer or snippets output
             sentinel_secrets = {
                 "owner_code": "SENTINEL_OWNER_CODE_9B_SECRET_XYZ",
                 "bridge_token": "SENTINEL_BRIDGE_TOKEN_9B_SECRET_ABC",
@@ -165,43 +250,65 @@ class PosixInstallerRuntimeHintsTests(unittest.TestCase):
                 0,
                 f"Installer {rel_deploy_path} failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}",
             )
-            return res.stdout, res.stderr, conf_dir, fake_home / "services" / "mcp-auth-proxy", sentinel_secrets
+
+            service_dir = fake_home / "services" / "mcp-auth-proxy"
+            installed_registry = service_dir / "registry.py"
+            self.assertIn("Next Steps:", res.stdout)
+            self.assertIn(f"tailscale funnel --bg {expected_proxy_port}", res.stdout)
+            self.assertIn("https://my-host.tailnet.ts.net/mcp", res.stdout)
+            self.assertIn(f"http://127.0.0.1:{expected_admin_port}", res.stdout)
+            self.assertIn(str(conf_dir / "owner_code"), res.stdout)
+            self.assertIn(f'"{installed_registry}" snippets', res.stdout)
+
+            combined = res.stdout + "\n" + res.stderr
+            for name, val in sentinel_secrets.items():
+                self.assertNotIn(val, combined, f"Secret {name} leaked into installer output")
+
+            # Actually execute the hinted `registry.py snippets` command from the installed service dir
+            snippets_env = os.environ.copy()
+            snippets_env["HOME"] = str(fake_home)
+            snippets_env["MCP_PROXY_CONF"] = str(conf_dir)
+            for key in ("MCP_REGISTRY_FILE", "MCP_PUBLIC_HOST", "MCP_PUBLIC_BASE_DOMAIN", "MCP_PROXY_PORT"):
+                snippets_env.pop(key, None)
+
+            snip_res = subprocess.run(
+                [sys.executable, str(installed_registry), "snippets"],
+                env=snippets_env,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(
+                snip_res.returncode,
+                0,
+                f"Installed registry.py snippets failed:\nSTDOUT:\n{snip_res.stdout}\nSTDERR:\n{snip_res.stderr}",
+            )
+            self.assertIn("https://my-host.tailnet.ts.net/mcp/default", snip_res.stdout)
+            self.assertIn("https://my-host.tailnet.ts.net/mcp", snip_res.stdout)
+            self.assertIn("Gemini Web & ChatGPT", snip_res.stdout)
+            snip_combined = snip_res.stdout + "\n" + snip_res.stderr
+            for name, val in sentinel_secrets.items():
+                self.assertNotIn(val, snip_combined, f"Secret {name} leaked into snippets output")
 
     @unittest.skipIf(os.name == "nt" or shutil.which("bash") is None, "Requires POSIX bash")
     def test_systemd_installer_prints_next_steps_with_custom_ports_and_no_secret_leak(self):
-        stdout, stderr, conf_dir, service_dir, secrets = self._run_posix_installer(
+        self._run_posix_installer_and_verify_snippets_cmd(
             SYSTEMD_INSTALLER,
             pathlib.Path("deploy/systemd/install.sh"),
+            expected_proxy_port=9020,
+            expected_admin_port=9030,
             extra_args=["--proxy-port", "9020", "--admin-port", "9030"],
         )
-        self.assertIn("Next Steps:", stdout)
-        self.assertIn("tailscale funnel --bg 9020", stdout)
-        self.assertIn("https://my-host.tailnet.ts.net/mcp", stdout)
-        self.assertIn("http://127.0.0.1:9030", stdout)
-        self.assertIn(str(conf_dir / "owner_code"), stdout)
-        self.assertIn(f'"{service_dir / "registry.py"}" snippets', stdout)
-
-        combined = stdout + "\n" + stderr
-        for name, val in secrets.items():
-            self.assertNotIn(val, combined, f"Secret {name} leaked into systemd installer output")
 
     @unittest.skipIf(os.name == "nt" or shutil.which("bash") is None, "Requires POSIX bash")
     def test_launchd_installer_prints_next_steps_with_env_ports_and_no_secret_leak(self):
-        stdout, stderr, conf_dir, service_dir, secrets = self._run_posix_installer(
+        self._run_posix_installer_and_verify_snippets_cmd(
             LAUNCHD_INSTALLER,
             pathlib.Path("deploy/launchd/install.sh"),
+            expected_proxy_port=8120,
+            expected_admin_port=8130,
             env_file_content="MCP_PROXY_PORT=8120\nMCP_ADMIN_PORT=8130\n",
         )
-        self.assertIn("Next Steps:", stdout)
-        self.assertIn("tailscale funnel --bg 8120", stdout)
-        self.assertIn("https://my-host.tailnet.ts.net/mcp", stdout)
-        self.assertIn("http://127.0.0.1:8130", stdout)
-        self.assertIn(str(conf_dir / "owner_code"), stdout)
-        self.assertIn(f'"{service_dir / "registry.py"}" snippets', stdout)
-
-        combined = stdout + "\n" + stderr
-        for name, val in secrets.items():
-            self.assertNotIn(val, combined, f"Secret {name} leaked into launchd installer output")
 
 
 if __name__ == "__main__":
