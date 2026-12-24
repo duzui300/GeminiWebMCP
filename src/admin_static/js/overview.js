@@ -71,15 +71,28 @@ export function renderTopBar(ov) {
     summaryText.textContent = faultCount === 0 ? "ALL OK" : `${faultCount} FAULT${faultCount > 1 ? "S" : ""}`;
   }
 
-  // Populate server selector
+  // Populate server selector (aggregated /mcp, individual servers, and virtual bundles)
   const switcher = $("mcp-switcher");
   const servers = ov.servers || [];
-  const existingIds = servers.map((s) => s.id);
-  if (!existingIds.includes(state.selectedServerId)) {
-    state.selectedServerId = ov.default_server || (existingIds[0] || "default");
+  const bundles = ov.bundles || [];
+  const enabledCount = servers.filter((s) => s.enabled !== false).length;
+  const showAggregated = enabledCount >= 2 || ov.aggregate_mode === "aggregated";
+
+  const validValues = new Set(servers.map((s) => s.id));
+  if (showAggregated) validValues.add("__aggregate__");
+  bundles.forEach((b) => validValues.add(b.id));
+
+  if (!validValues.has(state.selectedServerId)) {
+    state.selectedServerId = ov.default_server || (servers[0] ? servers[0].id : "default");
   }
   const prevVal = state.selectedServerId;
   switcher.textContent = "";
+  if (showAggregated) {
+    const opt = document.createElement("option");
+    opt.value = "__aggregate__";
+    opt.textContent = "/mcp (aggregated)";
+    switcher.appendChild(opt);
+  }
   if (servers.length === 0) {
     const opt = document.createElement("option");
     opt.value = "default";
@@ -93,6 +106,12 @@ export function renderTopBar(ov) {
       switcher.appendChild(opt);
     });
   }
+  bundles.forEach((b) => {
+    const opt = document.createElement("option");
+    opt.value = b.id;
+    opt.textContent = `/mcp/${b.id} (bundle)`;
+    switcher.appendChild(opt);
+  });
   switcher.value = prevVal;
 
   // Pending OAuth badge on tab
@@ -442,7 +461,10 @@ export function renderWorkersAndSessions(ov) {
 
   const workers = (srvHealth && Array.isArray(srvHealth.workers)) ? srvHealth.workers : [];
   const poolSize = (srvHealth && srvHealth.pool_size) || workers.length;
-  $("workers-meta").textContent = `/mcp/${state.selectedServerId} · ${poolSize} slots`;
+  const routeLabel = state.selectedServerId === "__aggregate__"
+    ? "/mcp (aggregated)"
+    : `/mcp/${state.selectedServerId}`;
+  $("workers-meta").textContent = `${routeLabel} · ${poolSize} slots`;
 
   workersTbody.textContent = "";
   if (!ov.isolation || !ov.isolation.bridge_reachable) {

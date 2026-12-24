@@ -10,7 +10,9 @@ import {
   saveServerForm,
   runImport,
   reloadBridgeManual,
+  initServersListeners,
 } from "./js/servers.js";
+import { initConnectListeners } from "./js/connect.js";
 import { loadOAuthState, revokeAllTokens } from "./js/oauth.js";
 import {
   updateTesterEndpointPreview,
@@ -156,7 +158,9 @@ function initEventListeners() {
     renderLogs();
   });
 
-  // Servers tab controls
+  // Servers & Connect tab controls
+  initServersListeners();
+  initConnectListeners();
   $("btn-new-server").addEventListener("click", resetServerForm);
   $("btn-reset-server-form").addEventListener("click", resetServerForm);
   $("btn-add-env").addEventListener("click", () => addEnvRow("", "", false));

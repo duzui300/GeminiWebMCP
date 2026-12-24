@@ -554,5 +554,237 @@ class TestAdminMcpTester(unittest.TestCase):
         self.assertNotIn("secret-bridge-tok", json.dumps(res))
 
 
+class TestAdminWave8BFeatures(unittest.TestCase):
+    def setUp(self):
+        registry_mod.clear_cache()
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmpdir.cleanup)
+        self.addCleanup(registry_mod.clear_cache)
+        self.reg_path = os.path.join(self.tmpdir.name, "mcp_servers.json")
+        self.lock = threading.RLock()
+        self.bridge_calls = []
+        registry_mod.save_registry(
+            {
+                "version": 1,
+                "default_server": "alpha",
+                "aggregate_mode": "aggregated",
+                "servers": {
+                    "alpha": {
+                        "command": "python3",
+                        "args": ["-m", "alpha"],
+                        "env": {"ALPHA_SECRET": "ghp_NeverLeakAlphaSecret123456"},
+                        "description": "Alpha server",
+                    },
+                    "beta": {
+                        "command": "python3",
+                        "args": ["-m", "beta"],
+                        "description": "Beta server",
+                    },
+                },
+            },
+            path=self.reg_path,
+        )
+
+    def _bridge_caller(self, method, path, body=None, timeout=5.0):
+        self.bridge_calls.append((method, path))
+        return 200, {"reloaded": True}, None
+
+    def test_validate_server_no_disk_write_and_structured_errors(self):
+        with open(self.reg_path, "r", encoding="utf-8") as f:
+            before = f.read()
+        # Invalid spec -> 200 ok=False with structured errors[]
+        st, res = servers_service.validate_server(
+            {"id": "BAD ID!", "command": ""},
+            registry_path=self.reg_path,
+            registry_lock=self.lock,
+        )
+        self.assertEqual(st, 200)
+        self.assertFalse(res["ok"])
+        self.assertFalse(res["valid"])
+        self.assertTrue(res["errors"])
+        self.assertTrue(any(e.get("field") in ("id", "command", "") for e in res["errors"]))
+
+        # Valid spec with preflight warnings -> 200 ok=True, warnings[], zero secret leak
+        secret = "ghp_ValidateSecretValue000111222"
+        st, res = servers_service.validate_server(
+            {
+                "id": "gamma",
+                "command": "nonexistent-binary-wave8b",
+                "cwd": os.path.join(self.tmpdir.name, "does_not_exist"),
+                "env": {"GH_TOKEN": secret},
+            },
+            registry_path=self.reg_path,
+            registry_lock=self.lock,
+        )
+        self.assertEqual(st, 200)
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["valid"])
+        codes = [w["code"] for w in res["warnings"]]
+        self.assertIn("command_not_found", codes)
+        self.assertIn("cwd_not_found", codes)
+        self.assertIn("plaintext_secret", codes)
+        self.assertNotIn(secret, json.dumps(res))
+        with open(self.reg_path, "r", encoding="utf-8") as f:
+            self.assertEqual(f.read(), before)
+
+    def test_import_enriched_diff_and_replace_confirmation_guard(self):
+        import_payload = {
+            "mcpServers": {
+                "Alpha": {
+                    "command": "python3",
+                    "args": ["-m", "alpha_v2"],
+                },
+                "New Tool": {
+                    "command": "nonexistent-wave8b-tool",
+                    "args": ["--serve"],
+                },
+            }
+        }
+        # Dry run in replace mode shows added, overwritten (with changed_fields), removed, renamed_ids, warnings
+        st, dry = servers_service.import_servers(
+            {"config": import_payload, "mode": "replace", "dry_run": True},
+            registry_path=self.reg_path,
+            registry_lock=self.lock,
+            bridge_caller=self._bridge_caller,
+        )
+        self.assertEqual(st, 200)
+        self.assertTrue(dry["ok"])
+        self.assertTrue(dry["dry_run"])
+        self.assertEqual(dry["added"], ["new-tool"])
+        self.assertEqual(dry["removed"], ["beta"])
+        self.assertEqual(len(dry["overwritten"]), 1)
+        self.assertEqual(dry["overwritten"][0]["id"], "alpha")
+        self.assertIn("args", dry["overwritten"][0]["changed_fields"])
+        self.assertIn("New Tool", dry["renamed_ids"])
+        self.assertTrue(dry["warnings"])
+
+        # Applying replace mode without confirm_replace=True -> HTTP 409 confirmation_required
+        st, guard = servers_service.import_servers(
+            {"config": import_payload, "mode": "replace", "dry_run": False},
+            registry_path=self.reg_path,
+            registry_lock=self.lock,
+            bridge_caller=self._bridge_caller,
+        )
+        self.assertEqual(st, 409)
+        self.assertEqual(guard.get("error"), "confirmation_required")
+        self.assertEqual(guard["removed"], ["beta"])
+        self.assertIsNotNone(registry_mod.get_server("beta", path=self.reg_path))
+
+        # Applying replace mode WITH confirm_replace=True -> HTTP 200
+        st, applied = servers_service.import_servers(
+            {"config": import_payload, "mode": "replace", "dry_run": False, "confirm_replace": True},
+            registry_path=self.reg_path,
+            registry_lock=self.lock,
+            bridge_caller=self._bridge_caller,
+        )
+        self.assertEqual(st, 200)
+        self.assertTrue(applied["ok"])
+        self.assertFalse(applied["dry_run"])
+        self.assertIsNone(registry_mod.get_server("beta", path=self.reg_path))
+        self.assertIsNotNone(registry_mod.get_server("new-tool", path=self.reg_path))
+
+    def test_multi_mcp_fields_bundles_crud_and_snippets(self):
+        # Create server with multi-MCP fields
+        st, created = servers_service.create_server(
+            {
+                "id": "fs",
+                "command": "python3",
+                "args": ["-m", "fs"],
+                "host_alias": "fs-sub",
+                "include_tools": ["read_*"],
+                "exclude_tools": ["read_secret"],
+                "tool_prefix": "fs_",
+                "session_isolation": "exclusive",
+                "recycle_on_close": True,
+            },
+            registry_path=self.reg_path,
+            registry_lock=self.lock,
+            proxy_port=8020,
+            public_host="mcp.example.com",
+            public_base_domain="mcp.example.com",
+            bridge_caller=self._bridge_caller,
+        )
+        self.assertEqual(st, 201, created)
+        srv = created["server"]
+        self.assertEqual(srv["host_alias"], "fs-sub")
+        self.assertEqual(srv["include_tools"], ["read_*"])
+        self.assertEqual(srv["exclude_tools"], ["read_secret"])
+        self.assertEqual(srv["tool_prefix"], "fs_")
+        self.assertEqual(srv["session_isolation"], "exclusive")
+        self.assertTrue(srv["recycle_on_close"])
+        self.assertEqual(srv["subdomain_url"], "https://fs-sub.mcp.example.com/mcp")
+
+        # Create, list, update, delete virtual bundle
+        st, b_created = servers_service.create_bundle(
+            {"id": "dev-bundle", "servers": ["alpha", "fs"], "description": "Dev tools"},
+            registry_path=self.reg_path,
+            registry_lock=self.lock,
+            proxy_port=8020,
+            public_host="mcp.example.com",
+            bridge_caller=self._bridge_caller,
+        )
+        self.assertEqual(st, 201, b_created)
+        self.assertEqual(b_created["bundle"]["public_url"], "https://mcp.example.com/mcp/dev-bundle")
+
+        st, b_updated = servers_service.update_bundle(
+            "dev-bundle",
+            {"servers": ["alpha", "fs", "beta"], "description": "Updated dev"},
+            registry_path=self.reg_path,
+            registry_lock=self.lock,
+            proxy_port=8020,
+            public_host="mcp.example.com",
+            bridge_caller=self._bridge_caller,
+        )
+        self.assertEqual(st, 200, b_updated)
+        self.assertEqual(b_updated["bundle"]["servers"], ["alpha", "fs", "beta"])
+
+        # Deleting server "fs" cleans up bundle member reference
+        st, _ = servers_service.delete_server(
+            "fs",
+            registry_path=self.reg_path,
+            registry_lock=self.lock,
+            bridge_caller=self._bridge_caller,
+        )
+        self.assertEqual(st, 200)
+        st, b_list = servers_service.list_bundles(
+            self.reg_path, proxy_port=8020, public_host="mcp.example.com"
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(b_list["bundles"][0]["servers"], ["alpha", "beta"])
+
+        # Delete bundle
+        st, b_del = servers_service.delete_bundle(
+            "dev-bundle",
+            registry_path=self.reg_path,
+            registry_lock=self.lock,
+            bridge_caller=self._bridge_caller,
+        )
+        self.assertEqual(st, 200, b_del)
+        _, b_empty = servers_service.list_bundles(self.reg_path, proxy_port=8020, public_host="")
+        self.assertEqual(b_empty["bundles"], [])
+
+        # Client snippets 200 & 404 (zero secret leakage)
+        st, snip = servers_service.get_server_snippets(
+            "alpha",
+            registry_path=self.reg_path,
+            proxy_port=8020,
+            public_host="mcp.example.com",
+            public_base_domain="mcp.example.com",
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(snip["server_id"], "alpha")
+        self.assertIn("gemini_web", snip["snippets"])
+        self.assertNotIn("ghp_NeverLeakAlphaSecret123456", json.dumps(snip))
+
+        st, missing = servers_service.get_server_snippets(
+            "unknown-id",
+            registry_path=self.reg_path,
+            proxy_port=8020,
+            public_host="",
+        )
+        self.assertEqual(st, 404)
+        self.assertIn("error", missing)
+
+
 if __name__ == "__main__":
     unittest.main()

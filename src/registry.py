@@ -1306,6 +1306,10 @@ def parse_mcp_servers_config(
             candidate["pool"] = raw_entry["pool"]
         if "auth" in raw_entry:
             candidate["auth"] = raw_entry["auth"]
+        if "tools" in raw_entry:
+            candidate["tools"] = raw_entry["tools"]
+        if "host_alias" in raw_entry:
+            candidate["host_alias"] = raw_entry["host_alias"]
 
         if "enabled" in raw_entry:
             candidate["enabled"] = raw_entry["enabled"]
@@ -1416,6 +1420,278 @@ def import_mcp_servers(
         total_servers=len(snapshot.servers),
         written=not dry_run,
     )
+
+
+# ---------------------------------------------------------------------------
+# Preflight validation & client connection snippet builders (pure stdlib)
+# ---------------------------------------------------------------------------
+
+_MASKED_SECRET_PLACEHOLDERS = frozenset({"••••••••", "[MASKED]", "***", "<REDACTED>"})
+_SECRET_ENV_KEY_RE = re.compile(
+    r"(?:TOKEN|SECRET|API[_-]?KEY|PASSWORD|PASSWD|CREDENTIAL|AUTH|BEARER|PRIVATE[_-]?KEY|PAT)\Z|"
+    r"(?:^|_)(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|APIKEY|AUTH|PRIVATE_KEY|ACCESS_KEY|SECRET_KEY)(?:_|$)",
+    re.IGNORECASE,
+)
+_SECRET_ENV_VALUE_RE = re.compile(
+    r"\A(?:ghp_|gho_|ghu_|ghs_|github_pat_|sk-|sk_|xox[baprs]-|AIza[0-9A-Za-z_-]{10,}|"
+    r"AKIA[0-9A-Z]{12,}|glpat-|npm_[A-Za-z0-9]{10,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})"
+)
+
+
+def _looks_like_plaintext_secret(key: str, value: str) -> bool:
+    """Return True if an env key/value pair looks like a plaintext secret (never echoes value)."""
+    if not isinstance(value, str):
+        return False
+    stripped = value.strip()
+    if not stripped or stripped in _MASKED_SECRET_PLACEHOLDERS:
+        return False
+    # Ignore obvious env-var interpolation placeholders like ${TOKEN} or $TOKEN or <TOKEN>
+    if (
+        (stripped.startswith("${") and stripped.endswith("}"))
+        or (stripped.startswith("<") and stripped.endswith(">"))
+    ):
+        return False
+    if _SECRET_ENV_VALUE_RE.match(stripped):
+        return True
+    if isinstance(key, str) and _SECRET_ENV_KEY_RE.search(key):
+        return len(stripped) >= 6
+    return False
+
+
+def preflight_server_spec(
+    server_id: str,
+    command: Optional[str],
+    *,
+    cwd: Optional[str] = None,
+    env: Optional[Mapping[str, Any]] = None,
+) -> List[Dict[str, Any]]:
+    """Run non-blocking local preflight checks for a single server spec.
+
+    Checks:
+      1. ``command`` availability on PATH (or executable file if path-qualified).
+      2. ``cwd`` directory existence when specified.
+      3. Plaintext secret-like ``env`` values (never echoes raw secret values).
+    """
+    warnings: List[Dict[str, Any]] = []
+    sid = str(server_id or "server")
+
+    # 1. Command check
+    if isinstance(command, str) and command.strip():
+        cmd = command.strip()
+        has_sep = ("/" in cmd) or ("\\" in cmd) or (os.sep in cmd)
+        if has_sep:
+            expanded_cmd = os.path.expanduser(cmd)
+            if not (os.path.isfile(expanded_cmd) and os.access(expanded_cmd, os.X_OK)):
+                warnings.append({
+                    "field": "command",
+                    "server_id": sid,
+                    "code": "command_not_found",
+                    "severity": "warning",
+                    "message": f"{sid}: command {cmd!r} not found or not executable",
+                })
+        else:
+            if shutil.which(cmd) is None:
+                warnings.append({
+                    "field": "command",
+                    "server_id": sid,
+                    "code": "command_not_found",
+                    "severity": "warning",
+                    "message": f"{sid}: command {cmd!r} not found on PATH",
+                })
+
+    # 2. Working directory check
+    if isinstance(cwd, str) and cwd.strip():
+        cwd_clean = cwd.strip()
+        expanded_cwd = os.path.expanduser(cwd_clean)
+        if not os.path.isdir(expanded_cwd):
+            warnings.append({
+                "field": "cwd",
+                "server_id": sid,
+                "code": "cwd_not_found",
+                "severity": "warning",
+                "message": f"{sid}: cwd {cwd_clean!r} does not exist",
+            })
+
+    # 3. Plaintext secret heuristic on env values (NEVER include raw value)
+    if isinstance(env, Mapping):
+        for key in sorted(env.keys()):
+            val = env.get(key)
+            if isinstance(key, str) and isinstance(val, str) and _looks_like_plaintext_secret(key, val):
+                warnings.append({
+                    "field": f"env.{key}",
+                    "server_id": sid,
+                    "code": "plaintext_secret",
+                    "severity": "warning",
+                    "message": f"{sid}: env.{key} looks like a plaintext secret (masked on save)",
+                })
+
+    return warnings
+
+
+def preflight_servers_map(
+    servers_map: Mapping[str, Mapping[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Run ``preflight_server_spec`` across a mapping of server ID -> spec dict."""
+    all_warnings: List[Dict[str, Any]] = []
+    for sid, spec in servers_map.items():
+        if not isinstance(spec, Mapping):
+            continue
+        all_warnings.extend(
+            preflight_server_spec(
+                str(sid),
+                spec.get("command") if isinstance(spec.get("command"), str) else None,
+                cwd=spec.get("cwd") if isinstance(spec.get("cwd"), str) else None,
+                env=spec.get("env") if isinstance(spec.get("env"), Mapping) else None,
+            )
+        )
+    return all_warnings
+
+
+def build_client_snippets(
+    spec: ServerSpec,
+    *,
+    public_host: str = "",
+    proxy_port: int = 8020,
+    is_default: bool = False,
+    public_base_domain: str = "",
+) -> Dict[str, Any]:
+    """Generate copy-ready MCP client snippets for a ServerSpec without leaking secrets."""
+    clean_host = str(public_host or "").strip().lower().rstrip(".")
+    clean_base_domain = str(public_base_domain or "").strip().lower().rstrip(".")
+    endpoint_path = f"/mcp/{spec.id}"
+    local_url = f"http://127.0.0.1:{int(proxy_port)}{endpoint_path}"
+    public_url = f"https://{clean_host}{endpoint_path}" if clean_host else ""
+    aggregated_public_url = f"https://{clean_host}/mcp" if clean_host else ""
+    aggregated_local_url = f"http://127.0.0.1:{int(proxy_port)}/mcp"
+
+    sub_label = spec.host_alias or spec.id
+    subdomain_url = (
+        f"https://{sub_label}.{clean_base_domain}/mcp"
+        if clean_base_domain and HOST_ALIAS_RE.match(sub_label)
+        else ""
+    )
+
+    primary_url = subdomain_url or public_url or local_url
+    public_host_configured = bool(clean_host or subdomain_url)
+
+    # 1. Gemini Web & ChatGPT
+    gemini_lines = [
+        f"Connector URL: {primary_url}",
+        f"Authentication: OAuth 2.1 (Dynamic Client Registration + PKCE)",
+        f"Scopes: {' '.join(spec.auth.scopes)}",
+    ]
+    if aggregated_public_url:
+        gemini_lines.append(
+            f"Multi-MCP Aggregated URL (recommended for 2+ servers on Gemini Web): {aggregated_public_url}"
+        )
+    elif not public_host_configured:
+        gemini_lines.append(
+            f"Note: MCP_PUBLIC_HOST is not set; showing local URL ({local_url}). "
+            "Expose port 8020 over HTTPS (e.g. Tailscale Funnel) for Gemini Web / ChatGPT."
+        )
+    gemini_snippet = "\n".join(gemini_lines)
+
+    # 2. Claude Desktop (via mcp-remote)
+    claude_cfg = {
+        "mcpServers": {
+            spec.id: {
+                "command": "npx",
+                "args": ["-y", "mcp-remote", primary_url],
+            }
+        }
+    }
+    claude_snippet = json.dumps(claude_cfg, indent=2)
+
+    # 3. Cursor (Streamable HTTP + Bearer placeholder)
+    cursor_cfg = {
+        "mcpServers": {
+            spec.id: {
+                "url": primary_url,
+                "headers": {
+                    "Authorization": "Bearer <ACCESS_TOKEN>",
+                },
+            }
+        }
+    }
+    cursor_snippet = json.dumps(cursor_cfg, indent=2)
+
+    # 4. MCP Inspector CLI
+    inspector_snippet = (
+        f"npx @modelcontextprotocol/inspector --transport http "
+        f"--server-url {shlex.quote(primary_url)}"
+    )
+
+    # 5. curl smoke test (initialize handshake)
+    init_body = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": {"name": "curl-smoke-test", "version": "1.0.0"},
+            },
+        },
+        separators=(",", ":"),
+    )
+    curl_snippet = (
+        f"curl -sS -X POST {shlex.quote(primary_url)} \\\n"
+        f"  -H 'Content-Type: application/json' \\\n"
+        f"  -H 'Accept: application/json, text/event-stream' \\\n"
+        f"  -H 'Authorization: Bearer <ACCESS_TOKEN>' \\\n"
+        f"  -d {shlex.quote(init_body)}"
+    )
+
+    clients = [
+        {
+            "id": "gemini_web",
+            "label": "Gemini Web & ChatGPT",
+            "language": "text",
+            "snippet": gemini_snippet,
+        },
+        {
+            "id": "claude_desktop",
+            "label": "Claude Desktop",
+            "language": "json",
+            "snippet": claude_snippet,
+        },
+        {
+            "id": "cursor",
+            "label": "Cursor",
+            "language": "json",
+            "snippet": cursor_snippet,
+        },
+        {
+            "id": "mcp_inspector",
+            "label": "MCP Inspector",
+            "language": "bash",
+            "snippet": inspector_snippet,
+        },
+        {
+            "id": "curl",
+            "label": "curl Smoke Test",
+            "language": "bash",
+            "snippet": curl_snippet,
+        },
+    ]
+
+    return {
+        "server_id": spec.id,
+        "is_default": bool(is_default),
+        "public_host": clean_host,
+        "public_base_domain": clean_base_domain,
+        "public_host_configured": public_host_configured,
+        "endpoint_path": endpoint_path,
+        "local_url": local_url,
+        "public_url": public_url,
+        "subdomain_url": subdomain_url,
+        "aggregated_url": aggregated_public_url or aggregated_local_url,
+        "primary_url": primary_url,
+        "cli_command": f"python3 src/registry.py snippets {spec.id}",
+        "clients": clients,
+        "snippets": {c["id"]: c["snippet"] for c in clients},
+    }
 
 
 # ---------------------------------------------------------------------------

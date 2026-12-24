@@ -265,69 +265,258 @@
 
           <div id="servers-reload-banner" class="banner hidden mono"></div>
 
-          <!-- Import mcpServers JSON Panel -->
+          <!-- Inline Eclipse-Red Gemini Web Hostname Deduplication Conflict Warning -->
+          <div id="gemini-conflict-warning" class="conflict-banner hidden mono" role="alert">
+            <div class="conflict-banner-body">
+              <strong class="conflict-banner-title">GEMINI WEB HOSTNAME DEDUPLICATION WARNING</strong>
+              <p id="gemini-conflict-msg" class="conflict-banner-msg">
+                Multiple MCP servers are enabled on the same host. Gemini Web deduplicates connectors that share a hostname — use the Aggregated <code>/mcp</code> URL, a Virtual Bundle, or dedicated Subdomains instead.
+              </p>
+            </div>
+            <div class="action-row">
+              <button id="btn-conflict-copy-aggregated" type="button" class="btn btn-brass-sm mono">Copy Aggregated /mcp URL</button>
+              <button id="btn-dismiss-conflict" type="button" class="btn btn-outline-sm mono">Dismiss</button>
+            </div>
+          </div>
+
+          <!-- Gemini Web Connect & Copy Panel (3-Mode Switcher + Reverse Proxy Snippets) -->
+          <section id="gemini-connect-card" class="card-panel connect-card" aria-label="Gemini Web Connect and Copy">
+            <div class="section-head">
+              <div>
+                <h4 class="ceremonial-label">GEMINI WEB CONNECT &amp; COPY</h4>
+                <p class="help-text mono">Conflict-free multi-MCP endpoints for Gemini Web, ChatGPT &amp; desktop clients</p>
+              </div>
+              <div class="segmented" role="tablist" aria-label="Gemini Web connection mode">
+                <button id="connect-mode-aggregated" class="seg-btn active mono" role="tab" aria-selected="true" data-connect-mode="aggregated" type="button">Aggregated /mcp</button>
+                <button id="connect-mode-bundles" class="seg-btn mono" role="tab" aria-selected="false" data-connect-mode="bundles" type="button">Virtual Bundles</button>
+                <button id="connect-mode-subdomains" class="seg-btn mono" role="tab" aria-selected="false" data-connect-mode="subdomains" type="button">Subdomains</button>
+              </div>
+            </div>
+
+            <!-- Mode 1: Aggregated /mcp -->
+            <div id="connect-pane-aggregated" class="connect-pane">
+              <p class="help-text mono">Exposes all enabled MCP servers behind a single origin with namespaced tool routing. Recommended for Gemini Web when running 2+ servers.</p>
+              <div class="connect-url-row">
+                <code id="connect-aggregated-url" class="connect-url-code mono">http://127.0.0.1:8020/mcp</code>
+                <button id="btn-copy-aggregated" type="button" class="btn btn-brass-sm mono">Copy Aggregated URL</button>
+              </div>
+              <div id="connect-aggregated-meta" class="help-text mono"></div>
+            </div>
+
+            <!-- Mode 2: Virtual Bundles -->
+            <div id="connect-pane-bundles" class="connect-pane hidden">
+              <p class="help-text mono">Curated subsets of MCP servers under <code>/mcp/&lt;bundle&gt;</code> to stay within Gemini Web tool budgets.</p>
+              <div id="connect-bundles-urls" class="connect-urls-list"></div>
+            </div>
+
+            <!-- Mode 3: Subdomains + Reverse Proxy Snippets -->
+            <div id="connect-pane-subdomains" class="connect-pane hidden">
+              <div class="form-row-inline">
+                <label class="field-label mono" for="connect-base-domain">Base Domain (MCP_PUBLIC_BASE_DOMAIN)</label>
+                <input id="connect-base-domain" type="text" class="input-sm mono connect-domain-input" placeholder="mcp.example.com">
+              </div>
+              <div id="connect-subdomains-urls" class="connect-urls-list"></div>
+              <div class="proxy-snippets-block">
+                <div class="section-head">
+                  <span class="field-label mono">REVERSE-PROXY SNIPPET GENERATOR (READ-ONLY)</span>
+                  <div class="action-row">
+                    <div class="segmented" role="tablist" aria-label="Reverse proxy provider">
+                      <button class="seg-btn active mono" role="tab" aria-selected="true" data-proxy-tab="cloudflare" type="button">Cloudflare Tunnel</button>
+                      <button class="seg-btn mono" role="tab" aria-selected="false" data-proxy-tab="caddy" type="button">Caddy</button>
+                      <button class="seg-btn mono" role="tab" aria-selected="false" data-proxy-tab="nginx" type="button">Nginx</button>
+                    </div>
+                    <button id="btn-copy-proxy-snippet" type="button" class="btn btn-outline-sm mono">Copy Snippet</button>
+                  </div>
+                </div>
+                <pre id="proxy-snippet-code" class="proxy-snippet-pre mono"></pre>
+              </div>
+            </div>
+          </section>
+
+          <!-- Import mcpServers JSON Panel (Astrolabe Split-Pane Diff & Warnings) -->
           <div id="import-panel" class="card-panel hidden">
             <div class="section-head">
               <h4 class="ceremonial-label">IMPORT MCPSERVERS JSON</h4>
-              <button id="btn-close-import" type="button" class="btn btn-outline-sm mono">Close</button>
+              <div class="action-row">
+                <span id="import-dryrun-badge" class="badge-tag mono">DRY-RUN READY</span>
+                <button id="btn-close-import" type="button" class="btn btn-outline-sm mono">Close</button>
+              </div>
             </div>
-            <p class="help-text mono">Paste a Claude Desktop or Cursor <code>{"mcpServers": {...}}</code> JSON object.</p>
-            <textarea id="import-json-input" class="textarea-field mono" rows="7" placeholder='{"mcpServers": {"my-server": {"command": "npx", "args": ["-y", "example-mcp"]}}}'></textarea>
-            <div class="form-row-inline">
-              <label class="field-label mono" for="import-mode">Mode</label>
-              <select id="import-mode" class="select-sm mono">
-                <option value="merge">Merge with existing</option>
-                <option value="replace">Replace entire registry</option>
-              </select>
-              <button id="btn-import-preview" type="button" class="btn btn-outline-sm mono">Preview (Dry-Run)</button>
-              <button id="btn-import-apply" type="button" class="btn btn-brass-sm ceremonial">Import &amp; Hot-Reload</button>
+            <div class="import-split-grid">
+              <!-- Left Column: JSON Editor & Controls -->
+              <div class="import-col-editor">
+                <p class="help-text mono">Paste a Claude Desktop or Cursor <code>{"mcpServers": {...}}</code> JSON object.</p>
+                <textarea id="import-json-input" class="textarea-field mono" rows="10" placeholder='{"mcpServers": {"my-server": {"command": "npx", "args": ["-y", "example-mcp"]}}}'></textarea>
+                <div class="import-status-row mono">
+                  <span id="import-json-status" class="import-json-status text-muted">Paste JSON to validate</span>
+                  <span id="import-server-count" class="text-muted">0 servers detected</span>
+                </div>
+                <div class="form-row-inline import-controls-row">
+                  <label class="field-label mono" for="import-mode">Mode</label>
+                  <select id="import-mode" class="select-sm mono">
+                    <option value="merge">Merge with existing</option>
+                    <option value="replace">Replace entire registry</option>
+                  </select>
+                  <button id="btn-import-preview" type="button" class="btn btn-outline-sm mono">Preview (Dry-Run)</button>
+                  <button id="btn-import-apply" type="button" class="btn btn-brass-sm ceremonial" disabled>Import &amp; Hot-Reload</button>
+                </div>
+              </div>
+
+              <!-- Right Column: Structured Preflight Diff & Warnings -->
+              <div class="import-col-diff">
+                <div class="section-head import-diff-head">
+                  <h5 class="ceremonial-label">PREFLIGHT DIFF &amp; WARNINGS</h5>
+                  <span id="import-diff-summary" class="mono text-muted">+0 / ~0 / -0</span>
+                </div>
+
+                <div id="import-error-list" class="form-error-summary hidden mono" role="alert"></div>
+
+                <div id="import-renamed-section" class="import-subblock hidden">
+                  <div class="field-label mono">RENAMED IDS</div>
+                  <div id="import-renamed-list" class="import-renamed-list mono"></div>
+                </div>
+
+                <div id="import-diff-rows" class="import-diff-list mono">
+                  <div class="empty-cell">Enter valid mcpServers JSON or click Preview (Dry-Run) to inspect changes.</div>
+                </div>
+
+                <div id="import-warnings-section" class="import-subblock hidden">
+                  <div class="field-label mono">PREFLIGHT WARNINGS</div>
+                  <ul id="import-warnings-list" class="import-warnings-list mono"></ul>
+                </div>
+
+                <!-- Inline Eclipse-Red Replace Confirmation Guard -->
+                <div id="import-replace-guard" class="replace-guard-strip hidden mono" role="alert">
+                  <label class="check-label replace-guard-label">
+                    <input id="import-confirm-replace" type="checkbox">
+                    <span id="import-replace-guard-text">Confirm replacing entire registry and removing existing servers</span>
+                  </label>
+                  <button id="btn-import-confirm-apply" type="button" class="btn btn-brass-sm ceremonial" disabled>Import &amp; Hot-Reload</button>
+                </div>
+
+                <div id="import-result" class="mono help-text hidden"></div>
+              </div>
             </div>
-            <div id="import-result" class="mono help-text hidden"></div>
           </div>
 
           <!-- Server List -->
           <div id="servers-list" class="servers-list"></div>
 
+          <!-- Inline Virtual Bundles Editor -->
+          <section id="bundles-panel" class="card-panel" aria-label="Virtual Bundles">
+            <div class="section-head">
+              <h4 class="ceremonial-label">VIRTUAL BUNDLES (/MCP/&lt;BUNDLE&gt;)</h4>
+              <button id="btn-new-bundle" type="button" class="btn btn-outline-sm mono">+ New Bundle</button>
+            </div>
+            <div id="bundles-list" class="bundles-list"></div>
+            <form id="bundle-form" class="bundle-form" autocomplete="off">
+              <div class="section-head">
+                <span id="bundle-form-title" class="field-label mono">CREATE VIRTUAL BUNDLE</span>
+                <span id="bundle-form-mode-badge" class="badge-tag mono">CREATE</span>
+              </div>
+              <div id="bundle-form-error" class="form-error-summary hidden mono" role="alert"></div>
+              <div class="form-grid">
+                <div class="form-group">
+                  <label class="field-label mono" for="bundle-id">Bundle ID (/mcp/&lt;bundle&gt;)</label>
+                  <input id="bundle-id" type="text" class="input-field mono" placeholder="e.g. dev-kit">
+                </div>
+                <div class="form-group">
+                  <label class="field-label mono" for="bundle-description">Description (optional)</label>
+                  <input id="bundle-description" type="text" class="input-field mono" placeholder="Focused tools for coding">
+                </div>
+                <div class="form-group form-span-2">
+                  <span class="field-label mono">Member Servers</span>
+                  <div id="bundle-members-list" class="bundle-members-grid mono"></div>
+                </div>
+              </div>
+              <div class="form-actions">
+                <button type="submit" class="btn btn-brass-sm ceremonial">Save Bundle &amp; Hot-Reload</button>
+                <button id="btn-reset-bundle-form" type="button" class="btn btn-outline-sm mono">Reset</button>
+              </div>
+            </form>
+          </section>
+
           <!-- Add / Edit Server Form -->
-          <form id="server-form" class="card-panel" autocomplete="off">
+          <form id="server-form" class="card-panel" autocomplete="off" novalidate>
             <div class="section-head">
               <h4 id="server-form-title" class="ceremonial-label">ADD / EDIT MCP SERVER</h4>
               <span id="server-form-mode-badge" class="badge-tag mono">CREATE</span>
             </div>
+
+            <div id="server-form-error-summary" class="form-error-summary hidden mono" role="alert"></div>
+
             <div class="form-grid">
               <div class="form-group">
                 <label class="field-label mono" for="srv-id">Server ID (/mcp/&lt;id&gt;)</label>
-                <input id="srv-id" type="text" class="input-field mono" placeholder="e.g. desktop-commander" required>
+                <input id="srv-id" type="text" class="input-field mono" placeholder="e.g. desktop-commander" aria-describedby="err-srv-id" required>
+                <div id="err-srv-id" class="field-error hidden mono" role="alert"></div>
               </div>
               <div class="form-group">
                 <label class="field-label mono" for="srv-command">Command</label>
-                <input id="srv-command" type="text" class="input-field mono" placeholder="e.g. npx or /usr/bin/node" required>
+                <input id="srv-command" type="text" class="input-field mono" placeholder="e.g. npx or /usr/bin/node" aria-describedby="err-srv-command warn-srv-command" required>
+                <div id="err-srv-command" class="field-error hidden mono" role="alert"></div>
+                <div id="warn-srv-command" class="field-warning hidden mono"></div>
               </div>
               <div class="form-group form-span-2">
                 <label class="field-label mono" for="srv-args">Arguments (one per line)</label>
                 <textarea id="srv-args" class="textarea-field mono" rows="3" placeholder="-y&#10;@wonderwhy-er/desktop-commander"></textarea>
+                <div id="err-srv-args" class="field-error hidden mono" role="alert"></div>
               </div>
               <div class="form-group">
                 <label class="field-label mono" for="srv-cwd">Working Directory (cwd, optional)</label>
-                <input id="srv-cwd" type="text" class="input-field mono" placeholder="/path/to/workspace">
+                <input id="srv-cwd" type="text" class="input-field mono" placeholder="/path/to/workspace" aria-describedby="err-srv-cwd warn-srv-cwd">
+                <div id="err-srv-cwd" class="field-error hidden mono" role="alert"></div>
+                <div id="warn-srv-cwd" class="field-warning hidden mono"></div>
               </div>
               <div class="form-group">
                 <label class="field-label mono" for="srv-description">Description (optional)</label>
                 <input id="srv-description" type="text" class="input-field mono" placeholder="Short description">
+                <div id="err-srv-description" class="field-error hidden mono" role="alert"></div>
               </div>
               <div class="form-group">
                 <label class="field-label mono" for="srv-pool-size">Pool Size</label>
-                <input id="srv-pool-size" type="number" min="1" max="64" value="4" class="input-field mono">
+                <input id="srv-pool-size" type="number" min="1" max="64" value="4" class="input-field mono" aria-describedby="err-srv-pool-size">
+                <div id="err-srv-pool-size" class="field-error hidden mono" role="alert"></div>
               </div>
               <div class="form-group">
                 <label class="field-label mono" for="srv-idle-ttl">Idle TTL (seconds)</label>
-                <input id="srv-idle-ttl" type="number" min="0" step="1" value="300" class="input-field mono">
+                <input id="srv-idle-ttl" type="number" min="0" step="1" value="300" class="input-field mono" aria-describedby="err-srv-idle-ttl">
+                <div id="err-srv-idle-ttl" class="field-error hidden mono" role="alert"></div>
+              </div>
+              <div class="form-group">
+                <label class="field-label mono" for="srv-host-alias">Host Alias (subdomain label, optional)</label>
+                <input id="srv-host-alias" type="text" class="input-field mono" placeholder="e.g. github (RFC 1123 label)" aria-describedby="err-srv-host-alias">
+                <div id="err-srv-host-alias" class="field-error hidden mono" role="alert"></div>
+              </div>
+              <div class="form-group">
+                <label class="field-label mono" for="srv-session-isolation">Session Isolation</label>
+                <select id="srv-session-isolation" class="select-field mono">
+                  <option value="shared">shared (pooled workers)</option>
+                  <option value="exclusive">exclusive (1 worker per session)</option>
+                </select>
+                <div id="err-srv-session-isolation" class="field-error hidden mono" role="alert"></div>
+              </div>
+              <div class="form-group">
+                <label class="field-label mono" for="srv-tool-prefix">Tool Prefix (optional)</label>
+                <input id="srv-tool-prefix" type="text" class="input-field mono" placeholder="e.g. gh_" aria-describedby="err-srv-tool-prefix">
+                <div id="err-srv-tool-prefix" class="field-error hidden mono" role="alert"></div>
+              </div>
+              <div class="form-group">
+                <label class="field-label mono" for="srv-include-tools">Include Tools / Allowlist (globs, one per line)</label>
+                <textarea id="srv-include-tools" class="textarea-field mono" rows="2" placeholder="read_*&#10;list_*"></textarea>
+                <div id="err-srv-include-tools" class="field-error hidden mono" role="alert"></div>
+              </div>
+              <div class="form-group form-span-2">
+                <label class="field-label mono" for="srv-exclude-tools">Exclude Tools / Blocklist (globs, one per line)</label>
+                <textarea id="srv-exclude-tools" class="textarea-field mono" rows="2" placeholder="delete_*&#10;drop_*"></textarea>
+                <div id="err-srv-exclude-tools" class="field-error hidden mono" role="alert"></div>
               </div>
             </div>
 
             <div class="checkbox-row mono">
               <label class="check-label"><input id="srv-enabled" type="checkbox" checked> Enabled</label>
               <label class="check-label"><input id="srv-default" type="checkbox"> Set as Default Server</label>
+              <label class="check-label"><input id="srv-recycle-on-close" type="checkbox"> Recycle Worker on Session Close</label>
             </div>
 
             <div class="env-editor">
@@ -335,6 +524,7 @@
                 <span class="field-label mono">ENVIRONMENT VARIABLES (MASKED AT REST · 0600)</span>
                 <button id="btn-add-env" type="button" class="btn btn-outline-sm mono">+ Add Env Var</button>
               </div>
+              <div id="warn-srv-env" class="field-warning hidden mono"></div>
               <div id="env-rows" class="env-rows"></div>
             </div>
 
@@ -509,6 +699,40 @@
       </section>
     </main>
   </div>
+
+  <!-- Connect Client Slide-Over Drawer -->
+  <div id="connect-drawer-backdrop" class="drawer-backdrop hidden" aria-hidden="true"></div>
+  <aside id="connect-drawer" class="connect-drawer hidden" role="dialog" aria-modal="true" aria-labelledby="connect-drawer-title" tabindex="-1">
+    <div class="connect-drawer-head">
+      <div>
+        <h3 id="connect-drawer-title" class="ceremonial-label text-brass">CONNECT CLIENT</h3>
+        <div id="connect-drawer-server" class="mono text-muted">/mcp/default</div>
+      </div>
+      <button id="btn-close-connect-drawer" type="button" class="btn btn-outline-sm mono" aria-label="Close Connect drawer">Close (Esc)</button>
+    </div>
+
+    <div id="connect-drawer-host-banner" class="banner hidden mono" role="status">
+      MCP_PUBLIC_HOST is unset — showing local loopback URLs. Configure a public HTTPS host (e.g. Tailscale Funnel or Cloudflare Tunnel) for Gemini Web &amp; ChatGPT.
+    </div>
+
+    <div id="connect-drawer-tabs" class="drawer-tabs" role="tablist" aria-label="MCP Client Format"></div>
+
+    <div class="connect-drawer-body">
+      <div class="section-head">
+        <span id="connect-drawer-client-label" class="field-label mono">GEMINI WEB &amp; CHATGPT</span>
+        <div class="action-row">
+          <button id="btn-copy-drawer-url" type="button" class="btn btn-outline-sm mono">Copy URL</button>
+          <button id="btn-copy-drawer-snippet" type="button" class="btn btn-brass-sm mono">Copy Snippet</button>
+        </div>
+      </div>
+      <pre id="connect-drawer-code" class="drawer-code mono"></pre>
+    </div>
+
+    <div class="drawer-cli-strip mono">
+      <span class="text-muted">CLI EQUIVALENT:</span>
+      <code id="connect-drawer-cli">python3 src/registry.py snippets default</code>
+    </div>
+  </aside>
 
   <script type="module" src="/static/app.js"></script>
 </body>

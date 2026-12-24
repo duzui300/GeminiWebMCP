@@ -467,6 +467,7 @@ class TestAdminServer(unittest.TestCase):
             "logs.js",
             "servers.js",
             "oauth.js",
+            "connect.js",
             "tester.js",
         )
         static_js_paths = ("/static/app.js",) + tuple(f"/static/js/{m}" for m in js_modules)
@@ -1025,6 +1026,127 @@ class TestAdminServer(unittest.TestCase):
         self.assertTrue(res["session_cleaned"])
         self.assertIn("mock-session-bridge-1", self.mock_bridge.deleted_sessions)
         self.assertEqual(res["steps"][-1]["step"], "cleanup (DELETE)")
+
+    def test_wave8b_validation_import_guard_bundles_and_snippets(self):
+        cookie, csrf = self._login()
+        auth_hdrs = {
+            "Cookie": cookie,
+            "Origin": f"http://127.0.0.1:{self.admin_port}",
+            "X-CSRF-Token": csrf,
+        }
+
+        # 1. Static connect.js served with strict CSP and zero external assets
+        status, hdrs, raw = self._req("GET", "/static/js/connect.js")
+        self.assertEqual(status, 200)
+        self.assertIn("default-src 'self'", hdrs.get("content-security-policy", ""))
+        js_text = raw.decode("utf-8")
+        self.assertNotIn("fonts.googleapis.com", js_text)
+        self.assertNotIn("cdn.jsdelivr.net", js_text)
+
+        # 2. POST /api/servers/validate (valid with warnings & invalid with errors[])
+        status, _, raw = self._req(
+            "POST",
+            "/api/servers/validate",
+            body={
+                "id": "preview-srv",
+                "command": "missing-cmd-wave8b-test",
+                "env": {"API_TOKEN": "ghp_SecretShouldNotEcho123456789"},
+            },
+            headers=auth_hdrs,
+        )
+        self.assertEqual(status, 200)
+        self.assertNotIn("ghp_SecretShouldNotEcho123456789", raw.decode("utf-8"))
+        val_res = json.loads(raw)
+        self.assertTrue(val_res["ok"])
+        self.assertTrue(val_res["valid"])
+        self.assertTrue(any(w["field"] == "command" for w in val_res["warnings"]))
+
+        status, _, raw = self._req(
+            "POST",
+            "/api/servers/validate",
+            body={"id": "INVALID ID", "command": ""},
+            headers=auth_hdrs,
+        )
+        self.assertEqual(status, 200)
+        val_err = json.loads(raw)
+        self.assertFalse(val_err["ok"])
+        self.assertTrue(val_err["errors"])
+
+        # 3. GET /api/servers/<id>/snippets (200 & 404)
+        status, _, raw = self._req("GET", "/api/servers/alpha/snippets", headers=auth_hdrs)
+        self.assertEqual(status, 200)
+        snips = json.loads(raw)
+        self.assertEqual(snips["server_id"], "alpha")
+        self.assertEqual(
+            {c["id"] for c in snips["clients"]},
+            {"gemini_web", "claude_desktop", "cursor", "mcp_inspector", "curl"},
+        )
+        self.assertIn("<ACCESS_TOKEN>", raw.decode("utf-8"))
+
+        status, _, _ = self._req("GET", "/api/servers/does-not-exist/snippets", headers=auth_hdrs)
+        self.assertEqual(status, 404)
+
+        # 4. /api/bundles CRUD + /api/overview includes bundles & aggregated_url
+        status, _, raw = self._req(
+            "POST",
+            "/api/bundles",
+            body={"id": "work", "servers": ["alpha"], "description": "Work bundle"},
+            headers=auth_hdrs,
+        )
+        self.assertEqual(status, 201, raw.decode("utf-8"))
+        self.assertEqual(json.loads(raw)["bundle"]["id"], "work")
+
+        status, _, raw = self._req("GET", "/api/overview", headers=auth_hdrs)
+        self.assertEqual(status, 200)
+        ov = json.loads(raw)
+        self.assertIn("bundles", ov)
+        self.assertIn("aggregated_url", ov)
+        self.assertEqual(ov["bundles"][0]["id"], "work")
+
+        status, _, raw = self._req(
+            "PUT",
+            "/api/bundles/work",
+            body={"servers": ["alpha"], "description": "Work updated"},
+            headers=auth_hdrs,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(raw)["bundle"]["description"], "Work updated")
+
+        status, _, _ = self._req("DELETE", "/api/bundles/work", headers=auth_hdrs)
+        self.assertEqual(status, 200)
+
+        # 5. POST /api/servers/import replace guard (409 without confirm_replace, 200 with confirm_replace)
+        status, _, raw = self._req(
+            "POST",
+            "/api/servers/import",
+            body={
+                "config": {"mcpServers": {"Fresh Server": {"command": "python3", "args": ["-c", "pass"]}}},
+                "mode": "replace",
+                "dry_run": False,
+            },
+            headers=auth_hdrs,
+        )
+        self.assertEqual(status, 409)
+        guard = json.loads(raw)
+        self.assertEqual(guard.get("error"), "confirmation_required")
+        self.assertIn("alpha", guard["removed"])
+
+        status, _, raw = self._req(
+            "POST",
+            "/api/servers/import",
+            body={
+                "config": {"mcpServers": {"Fresh Server": {"command": "python3", "args": ["-c", "pass"]}}},
+                "mode": "replace",
+                "dry_run": False,
+                "confirm_replace": True,
+            },
+            headers=auth_hdrs,
+        )
+        self.assertEqual(status, 200)
+        applied = json.loads(raw)
+        self.assertTrue(applied["ok"])
+        self.assertFalse(applied["dry_run"])
+        self.assertEqual(applied["added"], ["fresh-server"])
 
 
 if __name__ == "__main__":

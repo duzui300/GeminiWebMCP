@@ -33,6 +33,8 @@ def validate_mcp_test_request(
         )
 
     server_id = str(body.get("server_id") or "").strip()
+    if server_id == "__aggregate__":
+        server_id = ""
     if server_id:
         try:
             server_id = mcp_registry.validate_server_id(server_id, field="server_id")

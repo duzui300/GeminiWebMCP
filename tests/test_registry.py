@@ -739,5 +739,90 @@ class Wave7ARegistrySchemaTests(unittest.TestCase):
             registry.validate_registry_data(d)
 
 
+class Wave8BPreflightAndSnippetsTests(unittest.TestCase):
+    def setUp(self):
+        registry.clear_cache()
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmpdir.cleanup)
+        self.addCleanup(registry.clear_cache)
+
+    def test_preflight_server_spec_warns_without_leaking_secrets(self):
+        secret_tok = "ghp_SuperSecretTokenValue9876543210"
+        missing_cwd = os.path.join(self.tmpdir.name, "missing_dir")
+        env_map = {
+            "GITHUB_TOKEN": secret_tok,
+            "SAFE_REF": "${GITHUB_TOKEN}",
+            "PLACEHOLDER": "<ACCESS_TOKEN>",
+            "NORMAL_FLAG": "true",
+        }
+        warnings = registry.preflight_server_spec(
+            "github",
+            "definitely-not-a-real-binary-xyz-999",
+            cwd=missing_cwd,
+            env=env_map,
+        )
+        codes = [w["code"] for w in warnings]
+        self.assertIn("command_not_found", codes)
+        self.assertIn("cwd_not_found", codes)
+        self.assertIn("plaintext_secret", codes)
+        # Only GITHUB_TOKEN should trigger the plaintext secret warning
+        env_warnings = [w for w in warnings if w["code"] == "plaintext_secret"]
+        self.assertEqual(len(env_warnings), 1)
+        self.assertEqual(env_warnings[0]["field"], "env.GITHUB_TOKEN")
+        # Raw secret must NEVER appear in serialized warnings
+        self.assertNotIn(secret_tok, json.dumps(warnings))
+
+        # preflight_servers_map attaches server_id
+        mapped = registry.preflight_servers_map(
+            {
+                "github": {
+                    "command": "definitely-not-a-real-binary-xyz-999",
+                    "cwd": missing_cwd,
+                    "env": env_map,
+                }
+            }
+        )
+        self.assertTrue(mapped)
+        self.assertTrue(all(w.get("server_id") == "github" for w in mapped))
+        self.assertNotIn(secret_tok, json.dumps(mapped))
+
+    def test_build_client_snippets_with_and_without_public_host(self):
+        secret_tok = "sk-ant-api03-very-secret-key-99999"
+        spec = registry.ServerSpec(
+            id="filesystem",
+            command="npx",
+            args=("-y", "@modelcontextprotocol/server-filesystem"),
+            env={"API_SECRET": secret_tok},
+            host_alias="fs-host",
+            description="Local FS",
+        )
+
+        configured = registry.build_client_snippets(
+            spec,
+            public_host="mcp.example.com",
+            public_base_domain="mcp.example.com",
+        )
+        self.assertTrue(configured["public_host_configured"])
+        self.assertEqual(configured["public_url"], "https://mcp.example.com/mcp/filesystem")
+        self.assertEqual(configured["aggregated_url"], "https://mcp.example.com/mcp")
+        self.assertEqual(configured["subdomain_url"], "https://fs-host.mcp.example.com/mcp")
+        self.assertEqual(
+            {c["id"] for c in configured["clients"]},
+            {"gemini_web", "claude_desktop", "cursor", "mcp_inspector", "curl"},
+        )
+        serialized = json.dumps(configured)
+        self.assertIn("<ACCESS_TOKEN>", serialized)
+        self.assertNotIn(secret_tok, serialized)
+
+        unconfigured = registry.build_client_snippets(
+            spec,
+            public_host="",
+            public_base_domain="",
+        )
+        self.assertFalse(unconfigured["public_host_configured"])
+        self.assertEqual(unconfigured["primary_url"], unconfigured["local_url"])
+        self.assertIn("MCP_PUBLIC_HOST is not set", unconfigured["snippets"]["gemini_web"])
+
+
 if __name__ == "__main__":
     unittest.main()
