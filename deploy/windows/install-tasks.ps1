@@ -166,6 +166,79 @@ function Test-IsNodeCommand {
     return ($base -in @("node", "node.exe", "npx", "npx.cmd", "npm", "npm.cmd"))
 }
 
+function Sync-SrcTree {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$SourceDir,
+        [Parameter(Mandatory = $true)]
+        [string]$DestinationDir,
+        [string[]]$PreserveFiles = @()
+    )
+    $srcRoot = [System.IO.Path]::GetFullPath($SourceDir).TrimEnd('\', '/')
+    $dstRoot = [System.IO.Path]::GetFullPath($DestinationDir).TrimEnd('\', '/')
+    if (-not (Test-Path -LiteralPath $srcRoot -PathType Container)) {
+        throw "Source directory not found: $srcRoot"
+    }
+    New-Item -ItemType Directory -Force -Path $dstRoot | Out-Null
+
+    $preserveSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($pf in $PreserveFiles) {
+        [void]$preserveSet.Add($pf)
+    }
+
+    $desiredDirs = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $desiredFiles = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+
+    $srcItems = @(Get-ChildItem -LiteralPath $srcRoot -Recurse -Force -ErrorAction Stop)
+    foreach ($item in $srcItems) {
+        if (-not $item) { continue }
+        $rel = $item.FullName.Substring($srcRoot.Length).TrimStart('\', '/')
+        $parts = $rel -split '[\\/]'
+        if ($parts -contains '__pycache__') { continue }
+        if ($item.PSIsContainer) {
+            [void]$desiredDirs.Add($rel)
+        } else {
+            if ($item.Extension -in @('.pyc', '.pyo')) { continue }
+            [void]$desiredFiles.Add($rel)
+        }
+    }
+
+    $dstItems = @(Get-ChildItem -LiteralPath $dstRoot -Recurse -Force -ErrorAction SilentlyContinue)
+    foreach ($item in ($dstItems | Where-Object { $_ -and -not $_.PSIsContainer })) {
+        $rel = $item.FullName.Substring($dstRoot.Length).TrimStart('\', '/')
+        if ($preserveSet.Contains($rel)) { continue }
+        $parts = $rel -split '[\\/]'
+        if (($parts -contains '__pycache__') -or ($item.Extension -in @('.pyc', '.pyo')) -or (-not $desiredFiles.Contains($rel))) {
+            Remove-Item -LiteralPath $item.FullName -Force -ErrorAction Stop
+        }
+    }
+    foreach ($item in ($dstItems | Where-Object { $_ -and $_.PSIsContainer } | Sort-Object { $_.FullName.Length } -Descending)) {
+        $rel = $item.FullName.Substring($dstRoot.Length).TrimStart('\', '/')
+        $parts = $rel -split '[\\/]'
+        if (($parts -contains '__pycache__') -or (-not $desiredDirs.Contains($rel))) {
+            if (Test-Path -LiteralPath $item.FullName) {
+                Remove-Item -LiteralPath $item.FullName -Recurse -Force -ErrorAction Stop
+            }
+        }
+    }
+
+    foreach ($relDir in ($desiredDirs | Sort-Object)) {
+        $targetDir = Join-Path $dstRoot $relDir
+        if (-not (Test-Path -LiteralPath $targetDir -PathType Container)) {
+            New-Item -ItemType Directory -Force -Path $targetDir | Out-Null
+        }
+    }
+    foreach ($relFile in ($desiredFiles | Sort-Object)) {
+        $srcFile = Join-Path $srcRoot $relFile
+        $dstFile = Join-Path $dstRoot $relFile
+        $dstParent = Split-Path -Parent $dstFile
+        if (-not (Test-Path -LiteralPath $dstParent -PathType Container)) {
+            New-Item -ItemType Directory -Force -Path $dstParent | Out-Null
+        }
+        Copy-Item -LiteralPath $srcFile -Destination $dstFile -Force
+    }
+}
+
 # 1. Verify Python 3.9+
 $PythonExe = Resolve-PythonExe
 if (-not $PythonExe) {
@@ -306,18 +379,7 @@ if (-not $NoStart) {
 }
 
 # 5. Copy runtime files and launchers
-foreach ($pyFile in @("bridge.py", "server.py", "registry.py", "admin.py", "approve_latest.py", "approve_redirect.py")) {
-    Copy-Item -Force (Join-Path $RepoDir "src\$pyFile") (Join-Path $ServiceDir $pyFile)
-}
-$DoctorSrc = Join-Path $RepoDir "src\doctor.py"
-if (Test-Path $DoctorSrc) {
-    Copy-Item -Force $DoctorSrc (Join-Path $ServiceDir "doctor.py")
-}
-$AdminStaticDest = Join-Path $ServiceDir "admin_static"
-if (Test-Path $AdminStaticDest) {
-    Remove-Item -Recurse -Force $AdminStaticDest
-}
-Copy-Item -Recurse -Force (Join-Path $RepoDir "src\admin_static") $AdminStaticDest
+Sync-SrcTree -SourceDir (Join-Path $RepoDir "src") -DestinationDir $ServiceDir -PreserveFiles @("run-service.pyw", "start-bridge.ps1", "start-proxy.ps1")
 
 Copy-Item -Force (Join-Path $PSScriptRoot "run-service.pyw") (Join-Path $ServiceDir "run-service.pyw")
 Copy-Item -Force (Join-Path $PSScriptRoot "start-bridge.ps1") (Join-Path $ServiceDir "start-bridge.ps1")

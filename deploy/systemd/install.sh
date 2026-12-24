@@ -312,14 +312,69 @@ fi
 mkdir -p "$SERVICE_DIR" "$CONF_DIR" "$UNIT_DIR"
 chmod 700 "$CONF_DIR"
 
-for pyfile in bridge.py server.py registry.py admin.py approve_latest.py approve_redirect.py; do
-  cp "$REPO_DIR/src/$pyfile" "$SERVICE_DIR/$pyfile"
-done
-if [ -f "$REPO_DIR/src/doctor.py" ]; then
-  cp "$REPO_DIR/src/doctor.py" "$SERVICE_DIR/doctor.py"
-fi
-rm -rf "$SERVICE_DIR/admin_static"
-cp -R "$REPO_DIR/src/admin_static" "$SERVICE_DIR/admin_static"
+"$PYTHON_BIN" - "$REPO_DIR/src" "$SERVICE_DIR" <<'PY'
+import os
+import shutil
+import sys
+from pathlib import Path
+
+src_root = Path(sys.argv[1]).resolve()
+dst_root = Path(sys.argv[2]).resolve()
+
+if not src_root.is_dir():
+    raise SystemExit(f"Error: source directory not found: {src_root}")
+if src_root == dst_root:
+    raise SystemExit("Error: source and destination directories must differ.")
+
+dst_root.mkdir(parents=True, exist_ok=True)
+
+def is_ignored_name(name):
+    lower = name.lower()
+    return name == "__pycache__" or lower.endswith((".pyc", ".pyo"))
+
+desired_dirs = set()
+desired_files = set()
+
+for dirpath, dirnames, filenames in os.walk(src_root):
+    dirnames[:] = [d for d in dirnames if d != "__pycache__"]
+    rel_dir = Path(dirpath).relative_to(src_root)
+    if rel_dir != Path("."):
+        desired_dirs.add(rel_dir)
+    for fname in filenames:
+        if is_ignored_name(fname):
+            continue
+        desired_files.add(rel_dir / fname)
+
+for dirpath, dirnames, filenames in os.walk(dst_root, topdown=False):
+    cur_dir = Path(dirpath)
+    rel_dir = cur_dir.relative_to(dst_root)
+    for fname in filenames:
+        rel_file = rel_dir / fname
+        if is_ignored_name(fname) or rel_file not in desired_files:
+            (cur_dir / fname).unlink()
+    for dname in dirnames:
+        rel_sub = rel_dir / dname
+        sub_path = cur_dir / dname
+        if dname == "__pycache__" or rel_sub not in desired_dirs:
+            if sub_path.is_symlink() or sub_path.is_file():
+                sub_path.unlink()
+            elif sub_path.is_dir():
+                shutil.rmtree(sub_path)
+
+for rel_dir in sorted(desired_dirs):
+    target_dir = dst_root / rel_dir
+    if target_dir.exists() and not target_dir.is_dir():
+        target_dir.unlink()
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+for rel_file in sorted(desired_files):
+    src_file = src_root / rel_file
+    dst_file = dst_root / rel_file
+    if dst_file.is_dir() and not dst_file.is_symlink():
+        shutil.rmtree(dst_file)
+    dst_file.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src_file, dst_file)
+PY
 
 if [ -f "$REGISTRY_FILE" ]; then
   echo "Preserving existing multi-MCP registry: ${REGISTRY_FILE}"
