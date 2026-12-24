@@ -469,6 +469,7 @@ class TestAdminServer(unittest.TestCase):
             "oauth.js",
             "connect.js",
             "tester.js",
+            "diagnostics.js",
         )
         static_js_paths = ("/static/app.js",) + tuple(f"/static/js/{m}" for m in js_modules)
 
@@ -1147,6 +1148,130 @@ class TestAdminServer(unittest.TestCase):
         self.assertTrue(applied["ok"])
         self.assertFalse(applied["dry_run"])
         self.assertEqual(applied["added"], ["fresh-server"])
+
+    def test_wave8c_health_diagnostics_doctor_and_static_assets(self):
+        import doctor as doctor_mod
+
+        # 1. GET & HEAD /api/health unauthenticated on loopback -> 200, zero secrets leaked
+        status, hdrs, raw = self._req("GET", "/api/health")
+        self.assertEqual(status, 200)
+        self.assertIn("default-src 'self'", hdrs.get("content-security-policy", ""))
+        raw_text = raw.decode("utf-8")
+        for sec in (self.owner_code, self.cookie_secret, self.bridge_token, self.master_bearer):
+            self.assertNotIn(sec, raw_text)
+        health = json.loads(raw_text)
+        self.assertTrue(health["ok"])
+        self.assertEqual(health["status"], "ok")
+        self.assertEqual(health["service"], "admin")
+        self.assertEqual(health["bridge_port"], self.bridge_port)
+        self.assertEqual(health["proxy_port"], self.proxy_port)
+        self.assertTrue(health["owner_code_configured"])
+
+        head_status, _, head_body = self._req("HEAD", "/api/health")
+        self.assertEqual(head_status, 200)
+        self.assertEqual(head_body, b"")
+
+        # Forwarding header or non-loopback Host rejected with 403 on /api/health
+        st_fwd, _, _ = self._req("GET", "/api/health", headers={"X-Forwarded-For": "10.0.0.1"})
+        self.assertEqual(st_fwd, 403)
+        st_host, _, _ = self._req("GET", "/api/health", headers={"Host": "evil.example.com:8030"})
+        self.assertEqual(st_host, 403)
+
+        # POST /api/health -> 405
+        st_post, _, _ = self._req(
+            "POST",
+            "/api/health",
+            body={},
+            headers={"Origin": f"http://127.0.0.1:{self.admin_port}"},
+        )
+        self.assertEqual(st_post, 405)
+
+        # doctor.check_admin_health passes directly on /api/health without fallback
+        doc_res = doctor_mod.check_admin_health(
+            {"MCP_ADMIN_HOST": "127.0.0.1", "MCP_ADMIN_PORT": str(self.admin_port)},
+            timeout=2.0,
+        )
+        self.assertEqual(doc_res.status, "pass")
+        self.assertIn("/api/health", doc_res.message)
+
+        # 2. GET /api/diagnostics requires authentication
+        st_unauth, _, _ = self._req("GET", "/api/diagnostics")
+        self.assertEqual(st_unauth, 401)
+
+        cookie, csrf = self._login()
+        st_diag, _, raw_diag = self._req(
+            "GET",
+            "/api/diagnostics?local_only=1",
+            headers={"Cookie": cookie},
+        )
+        self.assertEqual(st_diag, 200)
+        diag_text = raw_diag.decode("utf-8")
+        for sec in (self.owner_code, self.cookie_secret, self.bridge_token, self.master_bearer):
+            self.assertNotIn(sec, diag_text)
+        diag = json.loads(diag_text)
+        self.assertEqual(len(diag["checks"]), 12)
+        self.assertTrue(diag["local_only"])
+        self.assertFalse(diag["cached"])
+        by_id = {c["id"]: c for c in diag["checks"]}
+        self.assertEqual(by_id["admin_health"]["status"], "pass")
+        self.assertEqual(by_id["public_https_reachability"]["status"], "skip")
+        self.assertEqual(by_id["tailscale_funnel"]["status"], "skip")
+        self.assertIn("context", diag)
+        self.assertIn("public_host_configured", diag["context"])
+
+        # Cached hit on immediate repeat, bypassed with ?refresh=1
+        st_cached, _, raw_cached = self._req(
+            "GET",
+            "/api/diagnostics?local_only=1",
+            headers={"Cookie": cookie},
+        )
+        self.assertEqual(st_cached, 200)
+        self.assertTrue(json.loads(raw_cached)["cached"])
+
+        st_ref, _, raw_ref = self._req(
+            "GET",
+            "/api/diagnostics?local_only=1&refresh=1",
+            headers={"Cookie": cookie},
+        )
+        self.assertEqual(st_ref, 200)
+        self.assertFalse(json.loads(raw_ref)["cached"])
+
+        # 3. Failed tools/list returns recovery hint in /api/mcp-test/run
+        auth_hdrs = {
+            "Cookie": cookie,
+            "Origin": f"http://127.0.0.1:{self.admin_port}",
+            "X-CSRF-Token": csrf,
+        }
+        self.mock_bridge.fail_tools_list = True
+        try:
+            st_test, _, raw_test = self._req(
+                "POST",
+                "/api/mcp-test/run",
+                body={"target": "bridge", "server_id": "alpha"},
+                headers=auth_hdrs,
+            )
+            self.assertEqual(st_test, 200)
+            test_res = json.loads(raw_test)
+            self.assertFalse(test_res["ok"])
+            self.assertTrue(test_res.get("hint"))
+        finally:
+            self.mock_bridge.fail_tools_list = False
+
+        # 4. Wave 8C static assets served with strict CSP and zero external dependencies
+        for asset_path, marker in (
+            ("/static/js/diagnostics.js", "/api/diagnostics"),
+            ("/static/js/tester.js", "buildStarterArgsFromSchema"),
+            ("/static/js/logs.js", "jumpToFaultLogs"),
+            ("/static/js/auth.js", "owner_code_not_configured"),
+            ("/", "panel-diagnostics"),
+        ):
+            st_a, hdrs_a, raw_a = self._req("GET", asset_path)
+            self.assertEqual(st_a, 200, asset_path)
+            self.assertIn("default-src 'self'", hdrs_a.get("content-security-policy", ""))
+            txt = raw_a.decode("utf-8")
+            self.assertIn(marker, txt, asset_path)
+            self.assertNotIn("fonts.googleapis.com", txt)
+            self.assertNotIn("cdn.tailwindcss.com", txt)
 
 
 if __name__ == "__main__":

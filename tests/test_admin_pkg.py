@@ -18,6 +18,7 @@ if _SRC_DIR not in sys.path:
 
 from admin_pkg import (  # noqa: E402
     auth,
+    diagnostics_service,
     logs_service,
     mcp_tester,
     oauth_service,
@@ -784,6 +785,179 @@ class TestAdminWave8BFeatures(unittest.TestCase):
         )
         self.assertEqual(st, 404)
         self.assertIn("error", missing)
+
+
+class TestWave8CDiagnosticsAndTesterHints(unittest.TestCase):
+    def setUp(self):
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.conf_dir = self.tmpdir.name
+        self.reg_path = os.path.join(self.conf_dir, "mcp_servers.json")
+
+    def tearDown(self):
+        registry_mod.clear_cache()
+        self.tmpdir.cleanup()
+
+    def test_diagnostics_service_cache_refresh_redaction_and_no_self_deadlock(self):
+        secret_val = "sk_super_secret_owner_code_999"
+        calls = []
+        probed_urls = []
+        clock = [100.0]
+
+        def fake_local_get(url, timeout):
+            probed_urls.append(url)
+            return 200, b'{"ok":true}', None
+
+        def fake_run_diagnostics(**kwargs):
+            calls.append(kwargs)
+            # Exercise local_http_get_fn against admin /api/health to verify in-process interception
+            getter = kwargs["local_http_get_fn"]
+            st_admin, body_admin, err_admin = getter("http://127.0.0.1:8030/api/health", 2.0)
+            self.assertEqual(st_admin, 200)
+            self.assertIsNone(err_admin)
+            self.assertIn(b'"admin"', body_admin)
+            # Non-admin URL still delegates to base getter
+            getter("http://127.0.0.1:8010/healthz", 2.0)
+
+            return {
+                "ok": False,
+                "summary": {"total": 3, "pass": 1, "warn": 1, "fail": 1, "skip": 0},
+                "checks": [
+                    {
+                        "id": "admin_health",
+                        "status": "pass",
+                        "message": "Local Admin GUI healthy at http://127.0.0.1:8030/api/health.",
+                    },
+                    {
+                        "id": "public_host_config",
+                        "status": "warn",
+                        "message": f"Missing host; leaked={secret_val}",
+                        "remediation": f"Set MCP_PUBLIC_HOST (do not use {secret_val})",
+                    },
+                    {
+                        "id": "bridge_health",
+                        "status": "fail",
+                        "message": "Bridge unreachable",
+                        "remediation": "Run `python3 src/bridge.py`",
+                    },
+                ],
+            }
+
+        cache_store = {}
+        cache_lock = threading.Lock()
+        common_kwargs = dict(
+            bind_host="127.0.0.1",
+            bound_port=8030,
+            bridge_port=8010,
+            proxy_port=8020,
+            conf_dir=self.conf_dir,
+            registry_path=self.reg_path,
+            public_host="",
+            known_secrets=(secret_val,),
+            cache_store=cache_store,
+            cache_lock=cache_lock,
+            cache_ttl=10.0,
+            now_fn=lambda: clock[0],
+            run_diagnostics_fn=fake_run_diagnostics,
+            local_http_get_fn=fake_local_get,
+        )
+
+        # First call executes runner and redacts secret
+        st1, d1 = diagnostics_service.get_diagnostics("local_only=1", **common_kwargs)
+        self.assertEqual(st1, 200)
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(d1["local_only"])
+        self.assertFalse(d1["cached"])
+        self.assertEqual(d1["overall_status"], "ECLIPSE")
+        self.assertFalse(d1["context"]["public_host_configured"])
+        self.assertTrue(d1["context"]["registry_synthetic"])
+        self.assertNotIn(secret_val, json.dumps(d1))
+        # Admin /api/health was intercepted in-process, never passed to fake_local_get
+        self.assertEqual(probed_urls, ["http://127.0.0.1:8010/healthz"])
+
+        # Second call within TTL returns cached result
+        clock[0] = 105.0
+        st2, d2 = diagnostics_service.get_diagnostics("local_only=1", **common_kwargs)
+        self.assertEqual(st2, 200)
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(d2["cached"])
+
+        # ?refresh=1 bypasses cache
+        st3, d3 = diagnostics_service.get_diagnostics("local_only=1&refresh=1", **common_kwargs)
+        self.assertEqual(st3, 200)
+        self.assertEqual(len(calls), 2)
+        self.assertFalse(d3["cached"])
+
+    def test_mcp_tester_recovery_hints_and_redaction(self):
+        secret = "tok_secret_value_abc123"
+
+        # 1. missing_master_bearer returns actionable hint
+        st, err = mcp_tester.run_mcp_test(
+            {"target": "proxy", "server_id": "alpha"},
+            bridge_port=8010,
+            proxy_port=8020,
+            bridge_token="btok",
+            master_bearer="",
+            known_secrets=(secret,),
+        )
+        self.assertEqual(st, 400)
+        self.assertEqual(err["error"], "missing_master_bearer")
+        self.assertIn("hint", err)
+        self.assertIn("server.py", err["hint"])
+
+        # 2. Connection refused hint
+        def refused_http(*args, **kwargs):
+            return None, {}, b"", f"[Errno 111] Connection refused secret={secret}"
+
+        st, res = mcp_tester.run_mcp_test(
+            {"target": "bridge", "server_id": "alpha"},
+            bridge_port=8010,
+            proxy_port=8020,
+            bridge_token="btok",
+            master_bearer="mb",
+            known_secrets=(secret,),
+            http_request=refused_http,
+        )
+        self.assertEqual(st, 200)
+        self.assertFalse(res["ok"])
+        self.assertIn("unreachable", res["hint"].lower())
+        self.assertIn("bridge.py", res["hint"])
+        self.assertNotIn(secret, json.dumps(res))
+
+        # 3. HTTP 404 hint
+        def not_found_http(*args, **kwargs):
+            return 404, {"Content-Type": "application/json"}, b'{"error":"not_found"}', None
+
+        st, res404 = mcp_tester.run_mcp_test(
+            {"target": "bridge", "server_id": "missing"},
+            bridge_port=8010,
+            proxy_port=8020,
+            bridge_token="btok",
+            master_bearer="mb",
+            known_secrets=(secret,),
+            http_request=not_found_http,
+        )
+        self.assertFalse(res404["ok"])
+        self.assertIn("404", res404["hint"])
+        self.assertIn("Reload Bridge", res404["hint"])
+
+        # 4. JSON-RPC -32602 invalid params hint
+        def invalid_params_http(*args, **kwargs):
+            body = json.dumps({"jsonrpc": "2.0", "id": 1, "error": {"code": -32602, "message": f"bad arg {secret}"}}).encode()
+            return 200, {"Content-Type": "application/json"}, body, None
+
+        st, res_rpc = mcp_tester.run_mcp_test(
+            {"target": "bridge", "server_id": "alpha"},
+            bridge_port=8010,
+            proxy_port=8020,
+            bridge_token="btok",
+            master_bearer="mb",
+            known_secrets=(secret,),
+            http_request=invalid_params_http,
+        )
+        self.assertFalse(res_rpc["ok"])
+        self.assertIn("-32602", res_rpc["hint"])
+        self.assertIn("Input Schema", res_rpc["hint"])
+        self.assertNotIn(secret, json.dumps(res_rpc))
 
 
 if __name__ == "__main__":

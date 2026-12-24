@@ -103,10 +103,103 @@ def build_target_headers(
             {
                 "error": "missing_master_bearer",
                 "detail": "master_bearer file not found in config directory",
+                "hint": (
+                    "Start the local OAuth proxy (`python3 src/server.py`) once to generate "
+                    "master_bearer, or switch Target Service to Local Bridge :8010."
+                ),
             },
         )
     base_headers["Authorization"] = f"Bearer {master_bearer}"
     return (proxy_port, base_headers), None
+
+
+def build_step_hint(
+    *,
+    step_name: str,
+    target: str,
+    target_port: int,
+    mcp_path: str,
+    status: Optional[int],
+    err_msg: Optional[str],
+    parsed_resp: Any,
+    known_secrets: Sequence[str],
+) -> Optional[str]:
+    """Return a concise, redacted recovery hint for a failed MCP lifecycle step."""
+    target_label = f"Local Proxy :{target_port}" if target == "proxy" else f"Local Bridge :{target_port}"
+    start_cmd = "python3 src/server.py" if target == "proxy" else "python3 src/bridge.py"
+
+    raw_hint: Optional[str] = None
+    if err_msg:
+        low = err_msg.lower()
+        if any(tok in low for tok in ("timed out", "timeout")):
+            raw_hint = (
+                f"Timed out waiting for {target_label} during {step_name}. "
+                "The MCP stdio worker may be downloading packages or hung — check Workers & Wire Log (Bridge) for stderr output."
+            )
+        elif any(tok in low for tok in ("refused", "errno 111", "errno 61", "10061", "unreachable", "reset")):
+            raw_hint = (
+                f"{target_label} is unreachable. Start it with `{start_cmd}` or open the "
+                "Readiness & Doctor tab to verify local service health."
+            )
+        else:
+            raw_hint = (
+                f"Transport error talking to {target_label} ({step_name}). "
+                "Verify the service is running and inspect Workers & Wire Log."
+            )
+    elif status in (401, 403):
+        if target == "proxy":
+            raw_hint = (
+                f"Authentication rejected (HTTP {status}) by {target_label}. "
+                "Verify `master_bearer` matches the running proxy or re-run Readiness & Doctor."
+            )
+        else:
+            raw_hint = (
+                f"Bridge authentication rejected (HTTP {status}). "
+                "Verify `bridge_token` parity between Bridge and Admin (check Readiness & Doctor)."
+            )
+    elif status == 404:
+        raw_hint = (
+            f"Endpoint `{mcp_path}` was not found (HTTP 404). "
+            "Confirm the server ID exists and is enabled in MCP Servers, then click Reload Bridge."
+        )
+    elif status in (502, 503, 504):
+        raw_hint = (
+            f"Upstream worker unavailable (HTTP {status}) on `{mcp_path}`. "
+            "The worker may have faulted or hit exclusive pool contention — check Workers & Wire Log (Bridge · ERROR)."
+        )
+    elif isinstance(parsed_resp, dict) and isinstance(parsed_resp.get("error"), dict):
+        rpc_err = parsed_resp["error"]
+        code = rpc_err.get("code")
+        msg = str(rpc_err.get("message") or "").strip()
+        if code == -32602:
+            raw_hint = (
+                "JSON-RPC Invalid Params (-32602). Check required fields and value types in the tool's "
+                "Input Schema above, or click Reset Template."
+            )
+        elif code == -32601:
+            raw_hint = (
+                "JSON-RPC Method/Tool Not Found (-32601). Re-run Smoke Test to refresh discovered tools "
+                "and verify include/exclude tool filters in MCP Servers."
+            )
+        elif msg:
+            raw_hint = (
+                f"MCP server returned JSON-RPC error ({code}): {msg[:160]}. "
+                "Inspect the Response tab and Bridge Wire Log for worker details."
+            )
+        else:
+            raw_hint = (
+                f"MCP server returned JSON-RPC error ({code}) during {step_name}. "
+                "Check Bridge Wire Log for worker stderr."
+            )
+    elif status is not None and not (200 <= status < 300):
+        raw_hint = (
+            f"Unexpected HTTP {status} from {target_label} during {step_name}. "
+            "Inspect Headers/Response and check Workers & Wire Log."
+        )
+
+    if not raw_hint:
+        return None
+    return redact_text(raw_hint, extra_secrets=known_secrets)
 
 
 def execute_mcp_step(
@@ -117,6 +210,7 @@ def execute_mcp_step(
     base_headers: Mapping[str, str],
     known_secrets: Sequence[str],
     *,
+    target: str = "bridge",
     payload_obj: Optional[Dict[str, Any]] = None,
     session_id: Optional[str] = None,
     http_request: LoopbackRequestFn = loopback_http_request,
@@ -152,6 +246,20 @@ def execute_mcp_step(
         and 200 <= status < 300
         and not (isinstance(parsed_resp, dict) and "error" in parsed_resp)
     )
+    hint = (
+        None
+        if step_ok
+        else build_step_hint(
+            step_name=step_name,
+            target=target,
+            target_port=target_port,
+            mcp_path=mcp_path,
+            status=status,
+            err_msg=err_msg,
+            parsed_resp=parsed_resp,
+            known_secrets=known_secrets,
+        )
+    )
     record: Dict[str, Any] = {
         "step": step_name,
         "method": method,
@@ -160,6 +268,7 @@ def execute_mcp_step(
         "status": status,
         "latency_ms": latency_ms,
         "error": redact_text(err_msg, extra_secrets=known_secrets) if err_msg else None,
+        "hint": hint,
         "request_headers": redact_headers(hdrs, extra_secrets=known_secrets),
         "request_body": redact_obj(payload_obj, extra_secrets=known_secrets),
         "response_headers": redact_headers(resp_hdrs, extra_secrets=known_secrets),
@@ -175,6 +284,7 @@ def step_initialize(
     protocol_version: str,
     known_secrets: Sequence[str],
     *,
+    target: str = "bridge",
     http_request: LoopbackRequestFn = loopback_http_request,
 ) -> Tuple[bool, Optional[str], Any, Optional[str], Dict[str, Any]]:
     """Run MCP initialize handshake and extract session_id, serverInfo, and protocolVersion."""
@@ -195,6 +305,7 @@ def step_initialize(
         mcp_path,
         base_headers,
         known_secrets,
+        target=target,
         payload_obj=payload,
         http_request=http_request,
     )
@@ -218,6 +329,7 @@ def step_notifications_initialized(
     session_id: Optional[str],
     known_secrets: Sequence[str],
     *,
+    target: str = "bridge",
     http_request: LoopbackRequestFn = loopback_http_request,
 ) -> Tuple[bool, Dict[str, Any]]:
     """Send notifications/initialized for the active MCP session."""
@@ -229,6 +341,7 @@ def step_notifications_initialized(
         mcp_path,
         base_headers,
         known_secrets,
+        target=target,
         payload_obj=payload,
         session_id=session_id,
         http_request=http_request,
@@ -243,6 +356,7 @@ def step_tools_list(
     session_id: Optional[str],
     known_secrets: Sequence[str],
     *,
+    target: str = "bridge",
     http_request: LoopbackRequestFn = loopback_http_request,
 ) -> Tuple[bool, List[Dict[str, Any]], Dict[str, Any]]:
     """Run tools/list and return redacted discovered tool definitions."""
@@ -254,6 +368,7 @@ def step_tools_list(
         mcp_path,
         base_headers,
         known_secrets,
+        target=target,
         payload_obj=payload,
         session_id=session_id,
         http_request=http_request,
@@ -275,6 +390,7 @@ def step_tools_call(
     tool_args: Mapping[str, Any],
     known_secrets: Sequence[str],
     *,
+    target: str = "bridge",
     http_request: LoopbackRequestFn = loopback_http_request,
 ) -> Tuple[bool, Dict[str, Any]]:
     """Run an explicitly confirmed tools/call request."""
@@ -291,6 +407,7 @@ def step_tools_call(
         mcp_path,
         base_headers,
         known_secrets,
+        target=target,
         payload_obj=payload,
         session_id=session_id,
         http_request=http_request,
@@ -305,6 +422,7 @@ def step_cleanup_delete(
     session_id: str,
     known_secrets: Sequence[str],
     *,
+    target: str = "bridge",
     http_request: LoopbackRequestFn = loopback_http_request,
 ) -> Dict[str, Any]:
     """Terminate the MCP session via DELETE."""
@@ -315,6 +433,7 @@ def step_cleanup_delete(
         mcp_path,
         base_headers,
         known_secrets,
+        target=target,
         payload_obj=None,
         session_id=session_id,
         http_request=http_request,
@@ -333,9 +452,10 @@ def _run_post_init_steps(
     http_request: LoopbackRequestFn = loopback_http_request,
 ) -> Tuple[bool, List[Dict[str, Any]]]:
     """Run notifications/initialized, tools/list, and optional confirmed tools/call."""
+    target = str(req.get("target") or "bridge")
     ok2, rec2 = step_notifications_initialized(
         target_port, req["mcp_path"], base_headers, session_id,
-        known_secrets, http_request=http_request,
+        known_secrets, target=target, http_request=http_request,
     )
     steps.append(rec2)
     if not ok2:
@@ -343,7 +463,7 @@ def _run_post_init_steps(
 
     ok3, discovered_tools, rec3 = step_tools_list(
         target_port, req["mcp_path"], base_headers, session_id,
-        known_secrets, http_request=http_request,
+        known_secrets, target=target, http_request=http_request,
     )
     steps.append(rec3)
     if not ok3:
@@ -353,7 +473,7 @@ def _run_post_init_steps(
         ok4, rec4 = step_tools_call(
             target_port, req["mcp_path"], base_headers, session_id,
             req["tool_name"], req["tool_args"], known_secrets,
-            http_request=http_request,
+            target=target, http_request=http_request,
         )
         steps.append(rec4)
         return ok4, discovered_tools
@@ -394,7 +514,7 @@ def run_mcp_test(
     try:
         ok1, session_id, server_info, negotiated_protocol, rec1 = step_initialize(
             target_port, req["mcp_path"], base_headers, req["protocol_version"],
-            known_secrets, http_request=http_request,
+            known_secrets, target=req["target"], http_request=http_request,
         )
         steps.append(rec1)
         if ok1:
@@ -406,11 +526,19 @@ def run_mcp_test(
         if session_id:
             steps.append(step_cleanup_delete(
                 target_port, req["mcp_path"], base_headers, session_id,
-                known_secrets, http_request=http_request,
+                known_secrets, target=req["target"], http_request=http_request,
             ))
+
+    top_hint: Optional[str] = None
+    if not overall_ok:
+        for st in steps:
+            if not st.get("ok") and st.get("hint"):
+                top_hint = str(st["hint"])
+                break
 
     return 200, {
         "ok": overall_ok,
+        "hint": top_hint,
         "target": req["target"],
         "endpoint": f"http://127.0.0.1:{target_port}{req['mcp_path']}",
         "server_id": req["server_id"] or "default",

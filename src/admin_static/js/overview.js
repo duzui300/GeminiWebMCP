@@ -1,6 +1,7 @@
 import { state, $, SVG_NS } from "./state.js";
 import { apiFetch } from "./api.js";
 import { updateTesterEndpointPreview } from "./tester.js";
+import { jumpToFaultLogs } from "./logs.js";
 
 const OUTER_RING_RADIUS = 160;
 const OUTER_CIRC = 2 * Math.PI * OUTER_RING_RADIUS;
@@ -18,7 +19,48 @@ export async function loadOverview() {
   renderTopBar(res.data);
   renderAstrolabe(res.data);
   renderWorkersAndSessions(res.data);
+  updateSetupReadinessBanner();
   updateTesterEndpointPreview();
+}
+
+export function updateSetupReadinessBanner() {
+  const banner = $("setup-readiness-banner");
+  if (!banner) return;
+  const ov = state.overview;
+  const srvData = state.serversData;
+  const notices = [];
+
+  if (ov && ov.registry_error) {
+    notices.push(`Registry error: ${ov.registry_error}`);
+  }
+  if (srvData && srvData.synthetic) {
+    notices.push("Synthetic fallback registry active (save a server to persist mcp_servers.json).");
+  }
+  const pubHost = (ov && ov.isolation && ov.isolation.public_host) || "";
+  if (ov && !pubHost) {
+    notices.push("MCP_PUBLIC_HOST is unset (loopback-only URLs active).");
+  }
+
+  banner.textContent = "";
+  if (notices.length === 0) {
+    banner.classList.add("hidden");
+    return;
+  }
+
+  const msgSpan = document.createElement("span");
+  msgSpan.textContent = notices.join(" · ");
+
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "btn btn-brass-outline-sm mono";
+  btn.textContent = "Open Readiness & Doctor";
+  btn.addEventListener("click", () => {
+    if (tabActivator) tabActivator("diagnostics");
+  });
+
+  banner.appendChild(msgSpan);
+  banner.appendChild(btn);
+  banner.classList.remove("hidden");
 }
 
 export function renderTopBar(ov) {
@@ -264,7 +306,13 @@ function createWorkerRuneElement(slot) {
   label.setAttribute("class", "svg-rune-label");
   g.appendChild(label);
 
-  const activate = () => selectWorkerSlot(Number(g.dataset.slot), { scrollIntoView: true });
+  const activate = () => {
+    const slotNum = Number(g.dataset.slot);
+    selectWorkerSlot(slotNum, { scrollIntoView: true });
+    if (g.dataset.fault === "1") {
+      jumpToFaultLogs(slotNum, g.dataset.pid ? Number(g.dataset.pid) : null);
+    }
+  };
   g.addEventListener("click", activate);
   g.addEventListener("keydown", (evt) => {
     if (evt.key === "Enter" || evt.key === " ") {
@@ -380,6 +428,8 @@ export function renderAstrolabe(ov) {
     g.classList.toggle("is-busy", isBusy && iso.bridge_reachable && !isFault);
     g.classList.toggle("is-fault", Boolean(isFault || !iso.bridge_reachable));
     g.classList.toggle("is-selected", state.selectedWorkerSlot === slotNum);
+    g.dataset.fault = isFault ? "1" : "0";
+    g.dataset.pid = w.pid ? String(w.pid) : "";
 
     const poly = g.querySelector(".worker-rune-poly");
     const size = isBusy ? 10 : 8;
@@ -471,8 +521,35 @@ export function renderWorkersAndSessions(ov) {
     const tr = document.createElement("tr");
     const td = document.createElement("td");
     td.colSpan = 9;
-    td.className = "empty-cell text-eclipse";
-    td.textContent = `Bridge unreachable (${ov.bridge_error || "connection refused"})`;
+    td.className = "empty-cell bridge-unreachable-cell";
+
+    const wrap = document.createElement("div");
+    wrap.className = "bridge-unreachable-box";
+
+    const head = document.createElement("div");
+    head.className = "text-eclipse";
+    const bridgeBind = (ov.isolation && ov.isolation.bridge_bind) || "127.0.0.1:8010";
+    head.textContent = `Bridge unreachable at ${bridgeBind} (${ov.bridge_error || "connection refused"})`;
+
+    const hint = document.createElement("div");
+    hint.className = "bridge-unreachable-hint text-muted";
+    hint.textContent = "Next steps: Start the local bridge (`python3 src/bridge.py`), check port 8010 parity, or run Readiness & Doctor.";
+
+    const actions = document.createElement("div");
+    actions.className = "action-row";
+    const diagBtn = document.createElement("button");
+    diagBtn.type = "button";
+    diagBtn.className = "btn btn-brass-outline-sm mono";
+    diagBtn.textContent = "Open Readiness & Doctor";
+    diagBtn.addEventListener("click", () => {
+      if (tabActivator) tabActivator("diagnostics");
+    });
+    actions.appendChild(diagBtn);
+
+    wrap.appendChild(head);
+    wrap.appendChild(hint);
+    wrap.appendChild(actions);
+    td.appendChild(wrap);
     tr.appendChild(td);
     workersTbody.appendChild(tr);
   } else if (workers.length === 0) {
@@ -492,8 +569,25 @@ export function renderWorkersAndSessions(ov) {
         tr.classList.add("is-selected");
       }
       const isBusy = (w.in_flight || 0) > 0 || (w.active_streams || 0) > 0;
-      const stateText = isBusy ? "BUSY" : (w.alive ? (w.initialized ? "IDLE" : "INIT") : "COLD");
-      const pillClass = isBusy ? "state-pill is-busy" : ((!w.alive && w.pid) ? "state-pill is-error" : "state-pill");
+      const isFault = Boolean(!w.alive && w.pid);
+      const stateText = isFault ? "FAULT" : (isBusy ? "BUSY" : (w.alive ? (w.initialized ? "IDLE" : "INIT") : "COLD"));
+      const pillClass = isFault ? "state-pill is-error" : (isBusy ? "state-pill is-busy" : "state-pill");
+
+      if (isFault) {
+        tr.classList.add("is-fault-row");
+        tr.setAttribute("tabindex", "0");
+        tr.setAttribute("role", "button");
+        tr.setAttribute("aria-label", `Inspect bridge error logs for faulted SLOT_${String(slotNum).padStart(2, "0")}`);
+        tr.title = "Click or press Enter to filter Wire Log to Bridge · ERROR";
+        const onJump = () => jumpToFaultLogs(slotNum, w.pid || null);
+        tr.addEventListener("click", onJump);
+        tr.addEventListener("keydown", (evt) => {
+          if (evt.key === "Enter" || evt.key === " ") {
+            evt.preventDefault();
+            onJump();
+          }
+        });
+      }
 
       const cells = [
         `SLOT_${String(slotNum).padStart(2, "0")}`,
@@ -511,7 +605,7 @@ export function renderWorkersAndSessions(ov) {
         if (idx === 2) {
           const span = document.createElement("span");
           span.className = pillClass;
-          span.textContent = stateText;
+          span.textContent = isFault ? "FAULT · LOGS" : stateText;
           td.appendChild(span);
         } else {
           td.textContent = val;

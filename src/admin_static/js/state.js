@@ -37,6 +37,11 @@ export const state = {
   connectDrawerData: null,
   connectDrawerClient: "gemini_web",
   connectDrawerTriggerEl: null,
+  diagnosticsData: null,
+  diagnosticsLocalOnly: false,
+  diagnosticsLoading: false,
+  discoveredTools: [],
+  testerArgsDirty: false,
 };
 
 export const $ = (id) => document.getElementById(id);

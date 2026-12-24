@@ -2042,6 +2042,378 @@ input[type="checkbox"]:focus-visible,
   font-size: 11px;
 }
 
+/* ---- Wave 8C: Login Setup Guidance ---- */
+.login-guidance {
+  background: var(--bg-terminal);
+  border: 1px solid var(--brass-dim);
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 11px;
+  text-align: left;
+}
+
+.login-guidance-title {
+  color: var(--brass-gold);
+  font-weight: 600;
+  letter-spacing: 0.08em;
+}
+
+.login-guidance-step {
+  margin: 0;
+  color: var(--text-slate);
+  line-height: 1.45;
+}
+
+.login-guidance-cmd-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  background: var(--bg-obsidian);
+  border: 1px solid var(--border-hairline);
+  padding: 6px 8px;
+}
+
+.login-guidance-cmd-row code {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  color: var(--text-starlight);
+  word-break: break-all;
+}
+
+/* ---- Wave 8C: Readiness & Doctor Tab ---- */
+.pill-count.is-eclipse {
+  background: var(--eclipse-red);
+  color: var(--text-starlight);
+}
+
+.diag-summary-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 16px;
+  background: var(--bg-basalt);
+  border: 1px solid var(--brass-dim);
+  margin-bottom: 16px;
+}
+
+.diag-summary-left,
+.diag-summary-right {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 14px;
+}
+
+.diag-overall-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.diag-overall-label {
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: 0.14em;
+}
+
+.diag-divider {
+  width: 1px;
+  height: 16px;
+  background: var(--border-hairline);
+}
+
+.diag-counts {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 11px;
+}
+
+.diag-count-pass {
+  color: var(--text-starlight);
+}
+
+.diag-count-warn {
+  color: var(--brass-gold);
+}
+
+.diag-count-fail {
+  color: var(--eclipse-red);
+}
+
+.diag-count-skip {
+  color: var(--text-slate);
+}
+
+.diag-context-warnings {
+  background: var(--bg-basalt);
+  border: 1px solid var(--brass-dim);
+  border-left: 3px solid var(--brass-gold);
+  padding: 10px 14px;
+  margin-bottom: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--brass-bright);
+}
+
+.diag-groups-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.diag-group-card {
+  background: var(--bg-basalt);
+  border: 1px solid var(--border-hairline);
+}
+
+.diag-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  background: var(--bg-terminal);
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+.diag-group-stat {
+  font-size: 11px;
+}
+
+.diag-check-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.diag-check-row {
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border-hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.diag-check-row:last-child {
+  border-bottom: 0;
+}
+
+.diag-check-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.diag-check-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.diag-check-name {
+  color: var(--text-starlight);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.diag-check-row.is-skip .diag-check-name {
+  color: var(--text-slate);
+}
+
+.diag-check-msg {
+  font-size: 11px;
+  text-align: right;
+  word-break: break-word;
+}
+
+.diag-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 44px;
+  padding: 2px 7px;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-obsidian);
+  color: var(--text-starlight);
+}
+
+.diag-pill-pass {
+  border-color: var(--brass-dim);
+  color: var(--text-starlight);
+}
+
+.diag-pill-warn {
+  background: var(--brass-gold);
+  border-color: var(--brass-gold);
+  color: var(--bg-obsidian);
+}
+
+.diag-pill-fail {
+  background: var(--eclipse-red);
+  border-color: var(--eclipse-red);
+  color: var(--text-starlight);
+}
+
+.diag-pill-skip {
+  color: var(--text-slate);
+}
+
+.diag-remediation-box {
+  margin-left: 54px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 10px;
+  background: var(--bg-obsidian);
+  border: 1px solid var(--border-hairline);
+}
+
+.diag-remediation-text {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  color: var(--text-slate);
+  font-size: 11px;
+  word-break: break-word;
+}
+
+.diag-copy-btn {
+  flex-shrink: 0;
+}
+
+/* ---- Wave 8C: Setup Readiness Notice Banner ---- */
+.readiness-notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  margin-bottom: 14px;
+  background: var(--bg-basalt);
+  border: 1px solid var(--brass-dim);
+  border-left: 3px solid var(--brass-gold);
+  color: var(--brass-bright);
+  font-size: 11px;
+}
+
+/* ---- Wave 8C: Endpoint Tester Schema & Recovery Hint ---- */
+.field-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.tester-schema-box {
+  margin: 10px 0 12px;
+  padding: 10px 12px;
+  background: var(--bg-terminal);
+  border: 1px solid var(--border-hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 11px;
+}
+
+.tester-schema-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.tester-schema-desc {
+  font-size: 11px;
+}
+
+.tester-schema-params {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 2px;
+}
+
+.tester-schema-param {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.tester-param-req {
+  color: var(--brass-gold);
+  font-weight: 600;
+}
+
+.tester-hint-banner {
+  margin-bottom: 10px;
+  padding: 10px 12px;
+  background: var(--eclipse-bg);
+  border: 1px solid var(--eclipse-red);
+  color: var(--text-starlight);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.tester-hint-title {
+  color: #FCA5A5;
+  letter-spacing: 0.06em;
+}
+
+/* ---- Wave 8C: Workers Fault Drill-Down & Bridge Unreachable ---- */
+.bridge-unreachable-cell {
+  text-align: left !important;
+  padding: 12px 14px !important;
+}
+
+.bridge-unreachable-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.bridge-unreachable-hint {
+  font-size: 11px;
+}
+
+.data-table tbody tr.is-fault-row {
+  cursor: pointer;
+  background: rgba(220, 38, 38, 0.08);
+}
+
+.data-table tbody tr.is-fault-row:hover,
+.data-table tbody tr.is-fault-row:focus-visible {
+  background: rgba(220, 38, 38, 0.18);
+  outline: 1px solid var(--eclipse-red);
+  outline-offset: -1px;
+}
+
+@media (max-width: 720px) {
+  .diag-remediation-box {
+    margin-left: 0;
+  }
+
+  .diag-check-msg {
+    text-align: left;
+  }
+}
+
 /* ---- Reduced Motion ---- */
 @media (prefers-reduced-motion: reduce) {
   #ring-inner-guide.is-online,

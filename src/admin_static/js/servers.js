@@ -1,6 +1,6 @@
 import { state, $, MASKED_PLACEHOLDER } from "./state.js";
 import { apiFetch, showToast, armOrConfirmAction } from "./api.js";
-import { loadOverview } from "./overview.js";
+import { loadOverview, updateSetupReadinessBanner } from "./overview.js";
 import {
   renderGeminiConnectPanel,
   renderBundlesList,
@@ -29,6 +29,7 @@ export async function loadServers() {
   renderServersList(res.data);
   renderGeminiConnectPanel(res.data);
   renderBundlesList(res.data);
+  updateSetupReadinessBanner();
 }
 
 export function renderServersList(data) {

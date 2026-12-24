@@ -29,7 +29,14 @@ if _SRC_DIR not in sys.path:
 
 try:
     from admin_pkg import auth as admin_auth
-    from admin_pkg import logs_service, mcp_tester, oauth_service, rpc_client, servers_service
+    from admin_pkg import (
+        diagnostics_service,
+        logs_service,
+        mcp_tester,
+        oauth_service,
+        rpc_client,
+        servers_service,
+    )
     from common.env import (
         env_int as _common_env_int,
         resolve_conf_dir as _common_resolve_conf_dir,
@@ -42,6 +49,7 @@ try:
 except ImportError:
     from .admin_pkg import auth as admin_auth  # type: ignore[no-redef]
     from .admin_pkg import (  # type: ignore[no-redef]
+        diagnostics_service,
         logs_service,
         mcp_tester,
         oauth_service,
@@ -90,6 +98,7 @@ _JS_MODULES: Tuple[str, ...] = (
     "connect.js",
     "oauth.js",
     "tester.js",
+    "diagnostics.js",
 )
 
 _STATIC_DIR = os.path.join(_SRC_DIR, "admin_static")
@@ -199,6 +208,8 @@ class AdminServer(BoundedThreadingHTTPServer):
         self.public_base_domain_override = public_base_domain
         self._ephemeral_cookie_secret = secrets.token_urlsafe(32)
         self._registry_lock = threading.RLock()
+        self._diagnostics_lock = threading.Lock()
+        self._diagnostics_cache: Dict[Any, Tuple[float, Dict[str, Any]]] = {}
         super().__init__((host, port), AdminRequestHandler, max_connections=max_connections)
         self.bound_port = int(self.server_address[1])
 
@@ -357,6 +368,22 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
         if path.startswith("/static/"):
             return self._send_json(404, {"error": "not_found"})
 
+        if path == "/api/health":
+            if self.command not in ("GET", "HEAD"):
+                return self._send_json(405, {"error": "method_not_allowed"})
+            return self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "status": "ok",
+                    "service": "admin",
+                    "admin_bind": f"{self.server.bind_host}:{self.server.bound_port}",
+                    "bridge_port": self.server.bridge_port,
+                    "proxy_port": self.server.proxy_port,
+                    "owner_code_configured": bool(self.server.get_owner_code()),
+                },
+            )
+
         if path in ("/api/auth/session", "/api/auth/login", "/api/auth/logout"):
             return self._dispatch_auth(path)
 
@@ -413,6 +440,8 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
         parts = [urllib.parse.unquote(p) for p in parsed.path.split("/") if p]
         if parts == ["api", "overview"]:
             return self._route_method("GET", self._handle_overview)
+        if parts == ["api", "diagnostics"]:
+            return self._route_method("GET", lambda: self._handle_diagnostics(parsed.query))
         if parts == ["api", "logs"]:
             return self._route_method("GET", lambda: self._handle_logs(parsed.query))
         if parts[:2] == ["api", "servers"]:
@@ -457,6 +486,23 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
             registry_path=self.server.registry_path,
             bridge_caller=self._bridge_call,
             proxy_caller=self._proxy_call,
+        )
+
+    def _handle_diagnostics(self, query: str) -> Tuple[int, Dict[str, Any]]:
+        return diagnostics_service.get_diagnostics(
+            query,
+            bind_host=self.server.bind_host,
+            bound_port=self.server.bound_port,
+            bridge_port=self.server.bridge_port,
+            proxy_port=self.server.proxy_port,
+            conf_dir=self.server.conf_dir,
+            registry_path=self.server.registry_path,
+            bridge_token_file=self.server.bridge_token_file,
+            public_host=self.server.get_public_host(),
+            public_base_domain=self.server.get_public_base_domain(),
+            known_secrets=self.server.get_known_secrets(),
+            cache_store=self.server._diagnostics_cache,
+            cache_lock=self.server._diagnostics_lock,
         )
 
     def _handle_logs(self, query: str) -> Tuple[int, Dict[str, Any]]:
