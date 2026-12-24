@@ -2,7 +2,8 @@ import { state, $ } from "./js/state.js";
 import { initToastControls } from "./js/api.js";
 import { checkSession, submitLogin, logout } from "./js/auth.js";
 import { renderAstrolabe, renderWorkersAndSessions, setTabActivator } from "./js/overview.js";
-import { renderLogs } from "./js/logs.js";
+import { renderLogs, initLogsListeners, setLogsTabActivator } from "./js/logs.js";
+import { loadDiagnostics, initDiagnosticsListeners } from "./js/diagnostics.js";
 import {
   loadServers,
   addEnvRow,
@@ -18,6 +19,7 @@ import {
   updateTesterEndpointPreview,
   runEndpointTest,
   renderInspector,
+  initTesterListeners,
 } from "./js/tester.js";
 
 function activateTab(target, { focusTab = false } = {}) {
@@ -37,6 +39,7 @@ function activateTab(target, { focusTab = false } = {}) {
   });
   if (target === "servers") loadServers();
   if (target === "oauth") loadOAuthState();
+  if (target === "diagnostics" && !state.diagnosticsData) loadDiagnostics({ refresh: false });
 }
 
 function updateTabBarOverflow() {
@@ -51,6 +54,10 @@ function updateTabBarOverflow() {
 function initEventListeners() {
   initToastControls();
   setTabActivator((tab) => activateTab(tab, { focusTab: false }));
+  setLogsTabActivator((tab) => activateTab(tab, { focusTab: false }));
+  initDiagnosticsListeners();
+  initTesterListeners();
+  initLogsListeners();
 
   $("login-form").addEventListener("submit", submitLogin);
   $("logout-btn").addEventListener("click", logout);
