@@ -1,14 +1,16 @@
 import { state, $, POLL_INTERVAL_MS } from "./state.js";
 import { apiFetch, setUnauthorizedHandler } from "./api.js";
-import { loadOverview } from "./overview.js";
+import { loadOverview, startDialTimer, stopDialTimer } from "./overview.js";
 import { loadLogs } from "./logs.js";
 import { loadServers } from "./servers.js";
-import { loadOAuthState } from "./oauth.js";
+import { loadOAuthState, stopPendingCountdownTimer } from "./oauth.js";
 
 export function handleSessionExpired() {
   state.authenticated = false;
   state.csrfToken = "";
   stopPolling();
+  stopDialTimer();
+  stopPendingCountdownTimer();
   $("app-shell").classList.add("hidden");
   $("login-gate").classList.remove("hidden");
   $("owner-code-input").focus();
@@ -58,6 +60,7 @@ export function enterApp() {
   $("app-shell").classList.remove("hidden");
   refreshAll();
   startPolling();
+  startDialTimer();
 }
 
 export function startPolling() {

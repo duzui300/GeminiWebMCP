@@ -57,29 +57,39 @@
         </div>
       </div>
 
-      <div class="topbar-center">
-        <div class="status-badge" id="badge-admin-sealed">
+      <div class="topbar-center" id="topbar-status-drawer">
+        <div class="status-badge" id="badge-admin-sealed" title="SEALED 127.0.0.1:8030 Local Only">
           <span class="badge-dot dot-brass"></span>
-          <span class="mono" id="badge-admin-text">SEALED 127.0.0.1:8030 Local Only</span>
+          <span class="mono" id="badge-admin-text">SEALED :8030</span>
         </div>
-        <div class="status-badge" id="badge-tunnel-isolated">
+        <div class="status-badge" id="badge-tunnel-isolated" title="Port 8020 Tunnel Isolated">
           <span class="badge-dot dot-brass" id="dot-proxy"></span>
-          <span class="mono" id="badge-proxy-text">Port 8020 Tunnel Isolated</span>
+          <span class="mono" id="badge-proxy-text">8020 ISOLATED</span>
         </div>
-        <div class="status-badge" id="badge-bridge-health">
+        <div class="status-badge" id="badge-bridge-health" title="BRIDGE 127.0.0.1:8010">
           <span class="badge-dot dot-muted" id="dot-bridge"></span>
-          <span class="mono" id="badge-bridge-text">BRIDGE :8010</span>
+          <span class="mono" id="badge-bridge-text">8010 OK</span>
         </div>
       </div>
 
       <div class="topbar-right">
-        <button id="widget-view-btn" type="button" class="btn btn-outline mono">WIDGET VIEW</button>
+        <button id="status-drawer-toggle" type="button" class="btn btn-outline-sm mono status-drawer-toggle" aria-expanded="false" aria-controls="topbar-status-drawer" title="Toggle isolation and service health details">
+          <span class="badge-dot dot-brass" id="status-summary-dot"></span>
+          <span id="status-summary-text">ALL OK</span>
+        </button>
+        <button id="widget-view-btn" type="button" class="btn btn-outline mono" aria-pressed="false">WIDGET VIEW</button>
         <button id="logout-btn" type="button" class="btn btn-brass-outline ceremonial">Lock Session</button>
       </div>
     </header>
 
+    <!-- Polite Screen-Reader Live Region for Destructive Confirmations -->
+    <div id="sr-status-region" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
+
     <!-- Toast / Global Status Banner -->
-    <div id="global-toast" class="toast hidden mono" role="status" aria-live="polite"></div>
+    <div id="global-toast" class="toast hidden mono" role="status" aria-live="polite">
+      <span id="global-toast-msg" class="toast-msg"></span>
+      <button id="global-toast-close" type="button" class="toast-close mono" aria-label="Dismiss notification">&times;</button>
+    </div>
 
     <!-- Main Split Two-Pane Workspace -->
     <main id="workspace" class="workspace">
@@ -106,7 +116,7 @@
             <!-- Outer Ring: 8020 Public OAuth Gateway -->
             <circle id="ring-outer-base" cx="200" cy="200" r="160" fill="none" stroke="#4A4228" stroke-width="1"/>
             <circle id="ring-outer-arc" cx="200" cy="200" r="160" fill="none" stroke="#D4AF37" stroke-width="2"
-                    stroke-dasharray="251 1005" stroke-dashoffset="0" transform="rotate(-90 200 200)"/>
+                    stroke-linecap="round" stroke-dasharray="1005.31 1005.31" stroke-dashoffset="502.65" transform="rotate(-90 200 200)"/>
 
             <!-- Outer Ring Labels -->
             <text id="svg-outer-label" x="200" y="28" text-anchor="middle" fill="#F3F4F6" class="svg-mono-label">8020 · OAUTH GATEWAY</text>
@@ -126,7 +136,7 @@
 
             <!-- Inner Ring: 8010 Protected Loopback Bridge -->
             <circle id="ring-inner-base" cx="200" cy="200" r="96" fill="none" stroke="#4A4228" stroke-width="1.25"/>
-            <circle cx="200" cy="200" r="88" fill="none" stroke="#272A34" stroke-width="0.75" stroke-dasharray="4 4"/>
+            <circle id="ring-inner-guide" cx="200" cy="200" r="88" fill="none" stroke="#272A34" stroke-width="0.75" stroke-dasharray="4 4"/>
             <text id="svg-core-title" x="200" y="186" text-anchor="middle" fill="#F3F4F6" class="svg-serif-core">BRIDGE</text>
             <text id="svg-core-addr" x="200" y="205" text-anchor="middle" fill="#9CA3AF" class="svg-mono-core">127.0.0.1:8010</text>
             <text id="svg-core-state" x="200" y="222" text-anchor="middle" fill="#D4AF37" class="svg-mono-tiny">LOOPBACK SEALED</text>
@@ -155,15 +165,17 @@
 
       <!-- Right Pane: 4 Administration Tabs -->
       <section class="pane pane-right" aria-label="Administration Console">
-        <nav class="tab-bar" role="tablist" aria-label="Administration Tabs">
-          <button class="tab-btn active ceremonial" role="tab" aria-selected="true" data-tab="workers" type="button">Workers &amp; Wire Log</button>
-          <button class="tab-btn ceremonial" role="tab" aria-selected="false" data-tab="servers" type="button">MCP Servers</button>
-          <button class="tab-btn ceremonial" role="tab" aria-selected="false" data-tab="oauth" type="button">OAuth &amp; Clients <span id="tab-oauth-badge" class="pill-count hidden">0</span></button>
-          <button class="tab-btn ceremonial" role="tab" aria-selected="false" data-tab="tester" type="button">Endpoint Tester</button>
-        </nav>
+        <div class="tab-bar-wrap" id="tab-bar-wrap">
+          <nav class="tab-bar" id="admin-tab-bar" role="tablist" aria-label="Administration Tabs">
+            <button id="tab-workers" class="tab-btn active ceremonial" role="tab" aria-selected="true" aria-controls="panel-workers" tabindex="0" data-tab="workers" type="button">Workers &amp; Wire Log</button>
+            <button id="tab-servers" class="tab-btn ceremonial" role="tab" aria-selected="false" aria-controls="panel-servers" tabindex="-1" data-tab="servers" type="button">MCP Servers</button>
+            <button id="tab-oauth" class="tab-btn ceremonial" role="tab" aria-selected="false" aria-controls="panel-oauth" tabindex="-1" data-tab="oauth" type="button">OAuth &amp; Clients <span id="tab-oauth-badge" class="pill-count hidden">0</span></button>
+            <button id="tab-tester" class="tab-btn ceremonial" role="tab" aria-selected="false" aria-controls="panel-tester" tabindex="-1" data-tab="tester" type="button">Endpoint Tester</button>
+          </nav>
+        </div>
 
         <!-- TAB 1: Workers & Wire Log -->
-        <div id="panel-workers" class="tab-panel" role="tabpanel">
+        <div id="panel-workers" class="tab-panel" role="tabpanel" aria-labelledby="tab-workers">
           <div class="section-block">
             <div class="section-head">
               <h3 class="ceremonial-label">DYNAMIC WORKER SLOTS</h3>
@@ -219,9 +231,9 @@
               <h3 class="ceremonial-label">RAW WIRE LOG</h3>
               <div class="log-toolbar">
                 <div class="segmented" role="group" aria-label="Log source filter">
-                  <button class="seg-btn active mono" data-log-service="all" type="button">All</button>
-                  <button class="seg-btn mono" data-log-service="bridge" type="button">Bridge</button>
-                  <button class="seg-btn mono" data-log-service="proxy" type="button">Proxy</button>
+                  <button class="seg-btn active mono" data-log-service="all" aria-pressed="true" type="button">All</button>
+                  <button class="seg-btn mono" data-log-service="bridge" aria-pressed="false" type="button">Bridge</button>
+                  <button class="seg-btn mono" data-log-service="proxy" aria-pressed="false" type="button">Proxy</button>
                 </div>
                 <select id="log-level-filter" class="select-sm mono" aria-label="Log level filter">
                   <option value="">All Levels</option>
@@ -230,7 +242,7 @@
                   <option value="ERROR">ERROR</option>
                 </select>
                 <input id="log-search-input" type="search" class="input-sm mono" placeholder="Search logs..." aria-label="Search logs">
-                <button id="pause-polling-btn" type="button" class="btn btn-outline-sm mono">Pause Polling</button>
+                <button id="pause-polling-btn" type="button" class="btn btn-outline-sm mono" aria-pressed="false">Pause Polling</button>
                 <button id="clear-logs-btn" type="button" class="btn btn-outline-sm mono">Clear</button>
               </div>
             </div>
@@ -241,7 +253,7 @@
         </div>
 
         <!-- TAB 2: MCP Servers -->
-        <div id="panel-servers" class="tab-panel hidden" role="tabpanel">
+        <div id="panel-servers" class="tab-panel hidden" role="tabpanel" aria-labelledby="tab-servers">
           <div class="section-head">
             <h3 class="ceremonial-label">REGISTERED MCP SERVERS</h3>
             <div class="action-row">
@@ -334,7 +346,7 @@
         </div>
 
         <!-- TAB 3: OAuth & Clients -->
-        <div id="panel-oauth" class="tab-panel hidden" role="tabpanel">
+        <div id="panel-oauth" class="tab-panel hidden" role="tabpanel" aria-labelledby="tab-oauth">
           <div class="section-head">
             <h3 class="ceremonial-label">OAUTH COVENANTS &amp; CLIENTS</h3>
             <div class="action-row">
@@ -409,7 +421,7 @@
         </div>
 
         <!-- TAB 4: Endpoint Tester -->
-        <div id="panel-tester" class="tab-panel hidden" role="tabpanel">
+        <div id="panel-tester" class="tab-panel hidden" role="tabpanel" aria-labelledby="tab-tester">
           <div class="section-head">
             <h3 class="ceremonial-label">MCP ENDPOINT TESTER</h3>
             <span id="tester-endpoint-preview" class="mono text-brass">127.0.0.1:8010/mcp/default</span>
@@ -420,8 +432,8 @@
               <div class="form-group">
                 <label class="field-label mono" for="tester-target">Target Service</label>
                 <div class="segmented" role="group" aria-label="Test Target">
-                  <button class="seg-btn active mono" data-test-target="bridge" type="button">Local Bridge :8010</button>
-                  <button class="seg-btn mono" data-test-target="proxy" type="button">Local Proxy :8020</button>
+                  <button class="seg-btn active mono" data-test-target="bridge" aria-pressed="true" type="button">Local Bridge :8010</button>
+                  <button class="seg-btn mono" data-test-target="proxy" aria-pressed="false" type="button">Local Proxy :8020</button>
                 </div>
               </div>
               <div class="form-group">
@@ -485,9 +497,9 @@
               <div class="section-head">
                 <h4 class="ceremonial-label">REDACTED JSON-RPC INSPECTOR</h4>
                 <div class="segmented" role="group" aria-label="Inspector view">
-                  <button class="seg-btn active mono" data-inspector-tab="response" type="button">Response</button>
-                  <button class="seg-btn mono" data-inspector-tab="request" type="button">Request</button>
-                  <button class="seg-btn mono" data-inspector-tab="headers" type="button">Headers</button>
+                  <button class="seg-btn active mono" data-inspector-tab="response" aria-pressed="true" type="button">Response</button>
+                  <button class="seg-btn mono" data-inspector-tab="request" aria-pressed="false" type="button">Request</button>
+                  <button class="seg-btn mono" data-inspector-tab="headers" aria-pressed="false" type="button">Headers</button>
                 </div>
               </div>
               <pre id="tester-inspector-body" class="inspector-pre mono">Select a lifecycle step to inspect redacted payloads and headers.</pre>

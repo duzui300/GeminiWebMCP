@@ -369,6 +369,124 @@ class TestAdminLogsService(unittest.TestCase):
         self.assertNotIn("supersecret_val", res["entries"][1]["message"])
         self.assertIn("[REDACTED]", res["entries"][1]["message"])
 
+    def test_get_overview_pending_expiry_metadata(self):
+        now = time.time()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            registry_path = os.path.join(tmpdir, "mcp_servers.json")
+            store_path = os.path.join(tmpdir, "store.json")
+            registry_mod.save_registry(
+                {
+                    "version": 1,
+                    "default_server": "alpha",
+                    "servers": {
+                        "alpha": {
+                            "command": "python3",
+                            "args": ["-c", "print(1)"],
+                            "enabled": True,
+                            "pool": {"pool_size": 2, "idle_ttl": 60},
+                        }
+                    },
+                },
+                path=registry_path,
+            )
+
+            def fake_bridge(method, path, **kwargs):
+                return 200, {"ok": True, "workers": [], "sessions": []}, None
+
+            # 1. Live proxy with multiple pending records picks earliest expires_at
+            def proxy_with_pending(method, path, **kwargs):
+                return 200, {
+                    "pending": [
+                        {"request_id": "r2", "created_at": now - 10, "expires_at": now + 290},
+                        {"request_id": "r1", "created_at": now - 100, "expires_at": now + 200},
+                    ],
+                    "clients": [],
+                    "tokens": [],
+                }, None
+
+            st, ov = logs_service.get_overview(
+                bind_host="127.0.0.1",
+                bound_port=8030,
+                bridge_port=8010,
+                proxy_port=8020,
+                public_host="",
+                conf_dir=tmpdir,
+                store_path=store_path,
+                registry_path=registry_path,
+                bridge_caller=fake_bridge,
+                proxy_caller=proxy_with_pending,
+            )
+            self.assertEqual(st, 200)
+            self.assertEqual(ov["oauth"]["pending_count"], 2)
+            self.assertAlmostEqual(ov["oauth"]["earliest_pending_expires_at"], now + 200, places=3)
+            self.assertEqual(ov["oauth"]["pending_ttl_seconds"], 300)
+
+            # 2. Empty pending list defaults cleanly
+            def proxy_empty(method, path, **kwargs):
+                return 200, {"pending": [], "clients": [], "tokens": []}, None
+
+            st, ov_empty = logs_service.get_overview(
+                bind_host="127.0.0.1",
+                bound_port=8030,
+                bridge_port=8010,
+                proxy_port=8020,
+                public_host="",
+                conf_dir=tmpdir,
+                store_path=store_path,
+                registry_path=registry_path,
+                bridge_caller=fake_bridge,
+                proxy_caller=proxy_empty,
+            )
+            self.assertEqual(st, 200)
+            self.assertIsNone(ov_empty["oauth"]["earliest_pending_expires_at"])
+            self.assertEqual(ov_empty["oauth"]["pending_ttl_seconds"], 300)
+
+            # 3. Offline store fallback also populates earliest_pending_expires_at
+            with open(store_path, "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "clients": {},
+                        "codes": {},
+                        "access": {},
+                        "refresh": {},
+                        "pending": {
+                            "off_1": {
+                                "client_id": "c1",
+                                "status": "pending",
+                                "created_at": now - 50,
+                                "expires_at": now + 130,
+                            }
+                        },
+                    },
+                    f,
+                )
+
+            def proxy_offline(method, path, **kwargs):
+                return None, None, "connection refused"
+
+            def fake_http_offline(port, method, path, **kwargs):
+                return None, {}, b"", "connection refused"
+
+            st, ov_off = logs_service.get_overview(
+                bind_host="127.0.0.1",
+                bound_port=8030,
+                bridge_port=8010,
+                proxy_port=8020,
+                public_host="",
+                conf_dir=tmpdir,
+                store_path=store_path,
+                registry_path=registry_path,
+                bridge_caller=fake_bridge,
+                proxy_caller=proxy_offline,
+                http_request=fake_http_offline,
+            )
+            self.assertEqual(st, 200)
+            self.assertEqual(ov_off["oauth"]["source"], "offline_store")
+            self.assertEqual(ov_off["oauth"]["pending_count"], 1)
+            self.assertAlmostEqual(ov_off["oauth"]["earliest_pending_expires_at"], now + 130, places=3)
+            self.assertEqual(ov_off["oauth"]["pending_ttl_seconds"], 180)
+            registry_mod.clear_cache()
+
 
 class TestAdminMcpTester(unittest.TestCase):
     def test_validation_and_guaranteed_delete_cleanup_on_failure(self):

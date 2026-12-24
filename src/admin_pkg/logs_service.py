@@ -13,6 +13,30 @@ from .servers_service import load_registry_snapshot
 ServiceCaller = Callable[..., Tuple[Optional[int], Any, Optional[str]]]
 
 
+DEFAULT_PENDING_TTL_SECONDS = 300
+
+
+def _extract_pending_expiry_meta(pending_records: Sequence[Any]) -> Tuple[Optional[float], int]:
+    """Derive earliest pending expires_at timestamp and TTL seconds from active pending records."""
+    earliest_expires: Optional[float] = None
+    ttl_seconds = DEFAULT_PENDING_TTL_SECONDS
+    for rec in pending_records:
+        if not isinstance(rec, dict):
+            continue
+        raw_exp = rec.get("expires_at")
+        if not isinstance(raw_exp, (int, float)) or raw_exp <= 0:
+            continue
+        exp_val = float(raw_exp)
+        if earliest_expires is None or exp_val < earliest_expires:
+            earliest_expires = exp_val
+            raw_created = rec.get("created_at")
+            if isinstance(raw_created, (int, float)) and raw_created > 0 and exp_val > float(raw_created):
+                ttl_seconds = max(1, int(round(exp_val - float(raw_created))))
+            else:
+                ttl_seconds = DEFAULT_PENDING_TTL_SECONDS
+    return earliest_expires, ttl_seconds
+
+
 def _resolve_overview_oauth(
     *,
     conf_dir: str,
@@ -20,16 +44,22 @@ def _resolve_overview_oauth(
     proxy_port: int,
     proxy_caller: ServiceCaller,
     http_request: LoopbackRequestFn = loopback_http_request,
-) -> Tuple[bool, str, int, int, int]:
+) -> Tuple[bool, str, int, int, int, Optional[float], int]:
     p_status, p_data, p_err = proxy_caller("GET", "/internal/oauth/state")
     proxy_reachable = p_err is None and p_status == 200 and isinstance(p_data, dict)
     if proxy_reachable and isinstance(p_data, dict):
+        pending_list = p_data.get("pending", [])
+        if not isinstance(pending_list, list):
+            pending_list = []
+        earliest_exp, pending_ttl = _extract_pending_expiry_meta(pending_list)
         return (
             True,
             "proxy",
-            len(p_data.get("pending", [])),
+            len(pending_list),
             len(p_data.get("clients", [])),
             len(p_data.get("tokens", [])),
+            earliest_exp,
+            pending_ttl,
         )
 
     # Check plain /healthz to distinguish unreachable vs auth mismatch
@@ -40,14 +70,26 @@ def _resolve_overview_oauth(
     pending_count = 0
     clients_count = 0
     tokens_count = 0
+    earliest_exp: Optional[float] = None
+    pending_ttl = DEFAULT_PENDING_TTL_SECONDS
     try:
         offline = build_sanitized_oauth_state_from_store(conf_dir, store_path)
-        pending_count = len(offline["pending"])
+        pending_list = offline.get("pending", [])
+        pending_count = len(pending_list)
         clients_count = len(offline["clients"])
         tokens_count = len(offline["tokens"])
+        earliest_exp, pending_ttl = _extract_pending_expiry_meta(pending_list)
     except Exception:
         pass
-    return proxy_reachable, "offline_store", pending_count, clients_count, tokens_count
+    return (
+        proxy_reachable,
+        "offline_store",
+        pending_count,
+        clients_count,
+        tokens_count,
+        earliest_exp,
+        pending_ttl,
+    )
 
 
 def _build_servers_summary(registry_path: str) -> Tuple[List[Dict[str, Any]], str, Optional[str]]:
@@ -90,14 +132,20 @@ def get_overview(
     bridge_reachable = b_err is None and b_status == 200 and isinstance(b_data, dict)
     bridge_health = b_data if bridge_reachable else None
 
-    proxy_reachable, oauth_source, pending_count, clients_count, tokens_count = (
-        _resolve_overview_oauth(
-            conf_dir=conf_dir,
-            store_path=store_path,
-            proxy_port=proxy_port,
-            proxy_caller=proxy_caller,
-            http_request=http_request,
-        )
+    (
+        proxy_reachable,
+        oauth_source,
+        pending_count,
+        clients_count,
+        tokens_count,
+        earliest_pending_expires_at,
+        pending_ttl_seconds,
+    ) = _resolve_overview_oauth(
+        conf_dir=conf_dir,
+        store_path=store_path,
+        proxy_port=proxy_port,
+        proxy_caller=proxy_caller,
+        http_request=http_request,
     )
     servers_summary, default_server, registry_error = _build_servers_summary(registry_path)
 
@@ -119,6 +167,8 @@ def get_overview(
             "pending_count": pending_count,
             "clients_count": clients_count,
             "tokens_count": tokens_count,
+            "earliest_pending_expires_at": earliest_pending_expires_at,
+            "pending_ttl_seconds": pending_ttl_seconds,
         },
         "default_server": default_server,
         "servers": servers_summary,

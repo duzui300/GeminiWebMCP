@@ -409,12 +409,18 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
         if parts[:2] == ["api", "oauth"]:
             return self._dispatch_oauth(parts)
         if parts == ["api", "mcp-test", "run"]:
-            return self._route_method("POST", self._handle_mcp_test)
+            if self.command != "POST":
+                return self._send_json(405, {"error": "method_not_allowed"})
+            return self._route_with_body(self._handle_mcp_test)
         self._send_json(404, {"error": "not_found"})
 
     def _route_method(self, expected: str, handler: Any) -> None:
         if self.command != expected:
             return self._send_json(405, {"error": "method_not_allowed"})
+        if self.command in ("POST", "PUT", "PATCH", "DELETE"):
+            _, err = self._read_json_body()
+            if err is not None:
+                return self._send_json(err[0], {"error": err[1]})
         status, payload = handler()
         self._send_json(status, payload)
 
@@ -447,10 +453,7 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
             proxy_caller=self._proxy_call,
         )
 
-    def _handle_mcp_test(self) -> Tuple[int, Dict[str, Any]]:
-        body, err = self._read_json_body()
-        if err is not None:
-            return err[0], {"error": err[1]}
+    def _handle_mcp_test(self, body: Any) -> Tuple[int, Dict[str, Any]]:
         return mcp_tester.run_mcp_test(
             body,
             bridge_port=self.server.bridge_port,

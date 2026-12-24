@@ -515,6 +515,41 @@ class TestAdminServer(unittest.TestCase):
                 # Zero inline style= attributes
                 self.assertIsNone(re.search(r'\bstyle\s*=', content, re.I))
 
+    def test_wave8a_static_accessibility_and_animation_contracts(self):
+        static_dir = os.path.join(_SRC_DIR, "admin_static")
+        with open(os.path.join(static_dir, "index.html"), "r", encoding="utf-8") as f:
+            html = f.read()
+        with open(os.path.join(static_dir, "app.css"), "r", encoding="utf-8") as f:
+            css = f.read()
+
+        # CSS focus rings, animations, and reduced-motion guards
+        self.assertIn(":focus-visible", css)
+        self.assertIn("@keyframes", css)
+        self.assertIn("prefers-reduced-motion: reduce", css)
+        self.assertIn(".covenant-kv-val.text-brass", css)
+        self.assertIn(".covenant-kv-val.text-eclipse", css)
+        self.assertIn(".covenant-card.is-untrusted", css)
+
+        # WAI-ARIA tab bindings, toggle states, status drawer, and dismissible toast
+        for tab_id, panel_id in (
+            ("tab-workers", "panel-workers"),
+            ("tab-servers", "panel-servers"),
+            ("tab-oauth", "panel-oauth"),
+            ("tab-tester", "panel-tester"),
+        ):
+            self.assertIn(f'id="{tab_id}"', html)
+            self.assertIn(f'aria-controls="{panel_id}"', html)
+            self.assertIn(f'aria-labelledby="{tab_id}"', html)
+
+        self.assertIn('aria-pressed="false"', html)
+        self.assertIn('aria-pressed="true"', html)
+        self.assertIn('aria-controls="topbar-status-drawer"', html)
+        self.assertIn('id="global-toast-close"', html)
+        self.assertNotIn("https://", html)
+        self.assertNotIn("https://", css)
+        self.assertNotIn("cdn.", html)
+        self.assertNotIn("cdn.", css)
+
     def test_static_asset_allowlist_and_traversal_rejected(self):
         for bad_path in (
             "/static/js/../admin.py",
@@ -617,6 +652,9 @@ class TestAdminServer(unittest.TestCase):
         self.assertTrue(ov["isolation"]["bridge_reachable"])
         self.assertTrue(ov["isolation"]["proxy_reachable"])
         self.assertEqual(ov["oauth"]["pending_count"], 1)
+        self.assertIsInstance(ov["oauth"]["earliest_pending_expires_at"], (int, float))
+        self.assertGreater(ov["oauth"]["earliest_pending_expires_at"], 0)
+        self.assertEqual(ov["oauth"]["pending_ttl_seconds"], 510)
         self.assertEqual(ov["default_server"], "alpha")
 
         status, _, raw = self._req("GET", "/api/logs?service=all", headers={"Cookie": cookie})
