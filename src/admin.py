@@ -20,7 +20,7 @@ import secrets
 import sys
 import threading
 import urllib.parse
-from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 # Ensure sibling modules in src/ (admin_pkg/, common/, registry.py, server.py) are importable
 _SRC_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -664,12 +664,12 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--host",
         default=os.environ.get("MCP_ADMIN_HOST", DEFAULT_ADMIN_HOST),
-        help="Bind host (strictly loopback only; default 127.0.0.1).",
+        help="Bind host (strictly loopback only; default MCP_ADMIN_HOST or 127.0.0.1).",
     )
     parser.add_argument(
         "--port",
         type=int,
-        default=_env_int("MCP_ADMIN_PORT", DEFAULT_ADMIN_PORT),
+        default=None,
         help="Bind port (default MCP_ADMIN_PORT or 8030).",
     )
     parser.add_argument(
@@ -677,16 +677,124 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Config directory containing owner_code, cookie_secret, bridge_token, store.json, mcp_servers.json.",
     )
+    parser.add_argument(
+        "--check-config",
+        action="store_true",
+        help="Validate effective host, port, and config directory read-only without starting the server.",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON output (for use with --check-config).",
+    )
     return parser
+
+
+def _check_admin_config(
+    host: str,
+    port_arg: Optional[int],
+    conf_dir_arg: Optional[str],
+) -> Tuple[bool, Dict[str, Any]]:
+    """Validate admin server configuration read-only with zero side effects."""
+    errors: List[str] = []
+    effective_host = (host or "").strip() or DEFAULT_ADMIN_HOST
+    try:
+        effective_host = validate_bind_host(effective_host)
+    except ValueError as exc:
+        errors.append(str(exc))
+
+    effective_port: Optional[int] = None
+    if port_arg is not None:
+        if port_arg < 1 or port_arg > 65535:
+            errors.append(f"--port must be between 1 and 65535, got {port_arg}")
+        else:
+            effective_port = int(port_arg)
+    else:
+        try:
+            effective_port = _env_int("MCP_ADMIN_PORT", DEFAULT_ADMIN_PORT)
+        except ValueError as exc:
+            errors.append(str(exc))
+
+    bridge_port: Optional[int] = None
+    try:
+        default_bp = _env_int("MCP_UPSTREAM_PORT", DEFAULT_BRIDGE_PORT)
+        bridge_port = _env_int("MCP_BRIDGE_PORT", default_bp)
+    except ValueError as exc:
+        errors.append(str(exc))
+
+    proxy_port: Optional[int] = None
+    try:
+        proxy_port = _env_int("MCP_PROXY_PORT", DEFAULT_PROXY_PORT)
+    except ValueError as exc:
+        errors.append(str(exc))
+
+    resolved_conf = resolve_conf_dir(conf_dir_arg)
+    conf_exists = os.path.exists(resolved_conf)
+    if conf_exists and not os.path.isdir(resolved_conf):
+        errors.append(f"config path exists but is not a directory: {resolved_conf}")
+
+    reg_env = os.environ.get("MCP_REGISTRY_FILE", "").strip()
+    registry_path = (
+        os.path.expanduser(reg_env)
+        if reg_env
+        else os.path.join(resolved_conf, "mcp_servers.json")
+    )
+    tok_env = os.environ.get("MCP_BRIDGE_TOKEN_FILE", "").strip()
+    bridge_token_file = (
+        os.path.expanduser(tok_env)
+        if tok_env
+        else os.path.join(resolved_conf, "bridge_token")
+    )
+
+    ok = len(errors) == 0
+    payload: Dict[str, Any] = {
+        "ok": ok,
+        "service": "admin",
+        "config": {
+            "host": effective_host,
+            "port": effective_port,
+            "bridge_port": bridge_port,
+            "proxy_port": proxy_port,
+            "conf_dir": resolved_conf,
+            "conf_dir_exists": conf_exists,
+            "registry_path": registry_path,
+            "bridge_token_file": bridge_token_file,
+        },
+        "errors": errors,
+    }
+    return ok, payload
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
+
+    if args.check_config:
+        ok, payload = _check_admin_config(args.host, args.port, args.conf_dir)
+        if args.json:
+            print(json.dumps(payload, indent=2))
+        elif ok:
+            cfg = payload["config"]
+            print(
+                f"Config OK (admin): host={cfg['host']} port={cfg['port']} "
+                f"conf_dir={cfg['conf_dir']} bridge_port={cfg['bridge_port']} proxy_port={cfg['proxy_port']}"
+            )
+        else:
+            for err in payload["errors"]:
+                print(f"Error: {err}", file=sys.stderr)
+        return 0 if ok else 1
+
     try:
+        effective_port = (
+            args.port
+            if args.port is not None
+            else _env_int("MCP_ADMIN_PORT", DEFAULT_ADMIN_PORT)
+        )
+        if effective_port < 0 or effective_port > 65535:
+            raise ValueError(f"--port must be between 0 and 65535, got {effective_port}")
         validate_bind_host(args.host)
         httpd = AdminServer(
-            (args.host, args.port),
+            (args.host, effective_port),
             conf_dir=args.conf_dir,
         )
     except ValueError as exc:

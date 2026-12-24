@@ -292,4 +292,9 @@ def sync_facade_attr(name: str, value: Any) -> None:
         setattr(_facade_mod, name, value)
 
 
-reload_config()
+_CONFIG_LOAD_ERROR: Optional[str] = None
+try:
+    reload_config()
+except ValueError as _exc:
+    _CONFIG_LOAD_ERROR = str(_exc)
+    reload_config(env={})

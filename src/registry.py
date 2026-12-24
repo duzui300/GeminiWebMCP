@@ -1547,54 +1547,191 @@ def preflight_servers_map(
     return all_warnings
 
 
-def build_client_snippets(
-    spec: ServerSpec,
+_SNIPPET_CLIENT_ALIASES: Dict[str, str] = {
+    "gemini": "gemini_web",
+    "gemini_web": "gemini_web",
+    "gemini-web": "gemini_web",
+    "chatgpt": "gemini_web",
+    "claude": "claude_desktop",
+    "claude_desktop": "claude_desktop",
+    "claude-desktop": "claude_desktop",
+    "cursor": "cursor",
+    "inspector": "mcp_inspector",
+    "mcp_inspector": "mcp_inspector",
+    "mcp-inspector": "mcp_inspector",
+    "curl": "curl",
+}
+
+_SAFE_SNIPPET_ENV_KEYS = frozenset({
+    "MCP_PUBLIC_HOST",
+    "MCP_PUBLIC_BASE_DOMAIN",
+    "MCP_PROXY_PORT",
+})
+
+
+def _read_safe_env_file_keys(path: str, allowed_keys: Sequence[str] = ()) -> Dict[str, str]:
+    """Read only explicitly allowlisted non-secret keys from a dotenv-style file."""
+    allowed = set(allowed_keys) if allowed_keys else set(_SAFE_SNIPPET_ENV_KEYS)
+    values: Dict[str, str] = {}
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            lines = fh.readlines()
+    except OSError:
+        return values
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export ") and len(line) > 7:
+            line = line[7:].strip()
+        if "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1]
+        if key in allowed:
+            values[key] = val
+    return values
+
+
+def _read_single_line_file(path: str) -> str:
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            return fh.read().strip()
+    except OSError:
+        return ""
+
+
+def normalize_snippet_client(client: Optional[str]) -> Optional[str]:
+    """Normalize a CLI --client filter value to a canonical client ID."""
+    if client is None or not str(client).strip():
+        return None
+    raw = str(client).strip().lower()
+    canonical = _SNIPPET_CLIENT_ALIASES.get(raw)
+    if canonical is None:
+        valid = ", ".join(sorted(set(_SNIPPET_CLIENT_ALIASES.values())))
+        raise RegistryValidationError(
+            f"Unknown --client value {client!r}. Choose one of: {valid} "
+            "(aliases: gemini, chatgpt, claude, inspector)."
+        )
+    return canonical
+
+
+def resolve_snippet_endpoint_settings(
     *,
-    public_host: str = "",
-    proxy_port: int = 8020,
-    is_default: bool = False,
-    public_base_domain: str = "",
+    host: Optional[str] = None,
+    port: Optional[Any] = None,
+    base_domain: Optional[str] = None,
+    conf_dir: Optional[str] = None,
+    env: Optional[Mapping[str, str]] = None,
 ) -> Dict[str, Any]:
-    """Generate copy-ready MCP client snippets for a ServerSpec without leaking secrets."""
-    clean_host = str(public_host or "").strip().lower().rstrip(".")
-    clean_base_domain = str(public_base_domain or "").strip().lower().rstrip(".")
-    endpoint_path = f"/mcp/{spec.id}"
-    local_url = f"http://127.0.0.1:{int(proxy_port)}{endpoint_path}"
-    public_url = f"https://{clean_host}{endpoint_path}" if clean_host else ""
-    aggregated_public_url = f"https://{clean_host}/mcp" if clean_host else ""
-    aggregated_local_url = f"http://127.0.0.1:{int(proxy_port)}/mcp"
+    """Resolve public_host, public_base_domain, and proxy_port read-only without reading secrets."""
+    env_map = _env_lookup(env)
+    resolved_conf = _common_resolve_conf_dir(conf_dir, env=env_map, default=DEFAULT_CONF_DIR)
+    env_file_vals = _read_safe_env_file_keys(os.path.join(resolved_conf, "env"))
 
-    sub_label = spec.host_alias or spec.id
-    subdomain_url = (
-        f"https://{sub_label}.{clean_base_domain}/mcp"
-        if clean_base_domain and HOST_ALIAS_RE.match(sub_label)
-        else ""
-    )
+    # Public host: explicit flag -> process env -> <conf_dir>/public_host -> <conf_dir>/env
+    public_host = ""
+    public_host_source = "unset"
+    if host is not None and str(host).strip():
+        public_host = str(host).strip().lower().rstrip(".")
+        public_host_source = "flag"
+    elif str(env_map.get("MCP_PUBLIC_HOST", "")).strip():
+        public_host = str(env_map["MCP_PUBLIC_HOST"]).strip().lower().rstrip(".")
+        public_host_source = "env"
+    else:
+        file_host = _read_single_line_file(os.path.join(resolved_conf, "public_host"))
+        if file_host:
+            public_host = file_host.lower().rstrip(".")
+            public_host_source = "public_host_file"
+        elif env_file_vals.get("MCP_PUBLIC_HOST", "").strip():
+            public_host = env_file_vals["MCP_PUBLIC_HOST"].strip().lower().rstrip(".")
+            public_host_source = "env_file"
 
-    primary_url = subdomain_url or public_url or local_url
-    public_host_configured = bool(clean_host or subdomain_url)
+    # Public base domain: explicit flag -> process env -> <conf_dir>/public_base_domain -> <conf_dir>/env
+    public_base_domain = ""
+    if base_domain is not None and str(base_domain).strip():
+        public_base_domain = str(base_domain).strip().lower().rstrip(".")
+    elif str(env_map.get("MCP_PUBLIC_BASE_DOMAIN", "")).strip():
+        public_base_domain = str(env_map["MCP_PUBLIC_BASE_DOMAIN"]).strip().lower().rstrip(".")
+    else:
+        file_domain = _read_single_line_file(os.path.join(resolved_conf, "public_base_domain"))
+        if file_domain:
+            public_base_domain = file_domain.lower().rstrip(".")
+        elif env_file_vals.get("MCP_PUBLIC_BASE_DOMAIN", "").strip():
+            public_base_domain = env_file_vals["MCP_PUBLIC_BASE_DOMAIN"].strip().lower().rstrip(".")
 
-    # 1. Gemini Web & ChatGPT
+    # Proxy port: explicit flag -> process env -> <conf_dir>/env -> 8020
+    raw_port: Any = None
+    port_label = "MCP_PROXY_PORT"
+    if port is not None and str(port).strip() != "":
+        raw_port = port
+        port_label = "--port"
+    elif str(env_map.get("MCP_PROXY_PORT", "")).strip():
+        raw_port = env_map["MCP_PROXY_PORT"]
+        port_label = "MCP_PROXY_PORT"
+    elif env_file_vals.get("MCP_PROXY_PORT", "").strip():
+        raw_port = env_file_vals["MCP_PROXY_PORT"]
+        port_label = "MCP_PROXY_PORT (env file)"
+
+    if raw_port is None:
+        proxy_port = 8020
+    else:
+        try:
+            proxy_port = int(str(raw_port).strip())
+        except (TypeError, ValueError) as exc:
+            raise RegistryValidationError(
+                f"Invalid integer for {port_label}: {raw_port!r}"
+            ) from exc
+        if proxy_port < 1 or proxy_port > 65535:
+            raise RegistryValidationError(
+                f"{port_label} must be between 1 and 65535, got {proxy_port}"
+            )
+
+    return {
+        "public_host": public_host,
+        "public_host_source": public_host_source,
+        "public_base_domain": public_base_domain,
+        "proxy_port": proxy_port,
+        "conf_dir": resolved_conf,
+    }
+
+
+def _build_endpoint_clients(
+    *,
+    entry_name: str,
+    primary_url: str,
+    local_url: str,
+    scopes: Sequence[str],
+    public_host_configured: bool,
+    proxy_port: int,
+    aggregated_public_url: str = "",
+    extra_gemini_note: str = "",
+) -> List[Dict[str, str]]:
+    """Pure-stdlib builder for copy-ready MCP client snippets (never leaks secrets)."""
     gemini_lines = [
         f"Connector URL: {primary_url}",
-        f"Authentication: OAuth 2.1 (Dynamic Client Registration + PKCE)",
-        f"Scopes: {' '.join(spec.auth.scopes)}",
+        "Authentication: OAuth 2.1 (Dynamic Client Registration + PKCE)",
+        f"Scopes: {' '.join(scopes) if scopes else ' '.join(DEFAULT_SCOPES)}",
     ]
-    if aggregated_public_url:
+    if extra_gemini_note:
+        gemini_lines.append(extra_gemini_note)
+    elif aggregated_public_url:
         gemini_lines.append(
             f"Multi-MCP Aggregated URL (recommended for 2+ servers on Gemini Web): {aggregated_public_url}"
         )
-    elif not public_host_configured:
+    if not public_host_configured:
         gemini_lines.append(
             f"Note: MCP_PUBLIC_HOST is not set; showing local URL ({local_url}). "
-            "Expose port 8020 over HTTPS (e.g. Tailscale Funnel) for Gemini Web / ChatGPT."
+            f"Expose port {int(proxy_port)} over HTTPS (e.g. Tailscale Funnel) for Gemini Web / ChatGPT."
         )
     gemini_snippet = "\n".join(gemini_lines)
 
-    # 2. Claude Desktop (via mcp-remote)
     claude_cfg = {
         "mcpServers": {
-            spec.id: {
+            entry_name: {
                 "command": "npx",
                 "args": ["-y", "mcp-remote", primary_url],
             }
@@ -1602,10 +1739,9 @@ def build_client_snippets(
     }
     claude_snippet = json.dumps(claude_cfg, indent=2)
 
-    # 3. Cursor (Streamable HTTP + Bearer placeholder)
     cursor_cfg = {
         "mcpServers": {
-            spec.id: {
+            entry_name: {
                 "url": primary_url,
                 "headers": {
                     "Authorization": "Bearer <ACCESS_TOKEN>",
@@ -1615,13 +1751,11 @@ def build_client_snippets(
     }
     cursor_snippet = json.dumps(cursor_cfg, indent=2)
 
-    # 4. MCP Inspector CLI
     inspector_snippet = (
         f"npx @modelcontextprotocol/inspector --transport http "
         f"--server-url {shlex.quote(primary_url)}"
     )
 
-    # 5. curl smoke test (initialize handshake)
     init_body = json.dumps(
         {
             "jsonrpc": "2.0",
@@ -1643,7 +1777,7 @@ def build_client_snippets(
         f"  -d {shlex.quote(init_body)}"
     )
 
-    clients = [
+    return [
         {
             "id": "gemini_web",
             "label": "Gemini Web & ChatGPT",
@@ -1676,8 +1810,62 @@ def build_client_snippets(
         },
     ]
 
+
+def _filter_clients(
+    clients: List[Dict[str, str]],
+    client_filter: Optional[str] = None,
+) -> List[Dict[str, str]]:
+    canonical = normalize_snippet_client(client_filter)
+    if canonical is None:
+        return clients
+    return [c for c in clients if c["id"] == canonical]
+
+
+def build_client_snippets(
+    spec: ServerSpec,
+    *,
+    public_host: str = "",
+    proxy_port: int = 8020,
+    is_default: bool = False,
+    public_base_domain: str = "",
+    client: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Generate copy-ready MCP client snippets for a ServerSpec without leaking secrets."""
+    clean_host = str(public_host or "").strip().lower().rstrip(".")
+    clean_base_domain = str(public_base_domain or "").strip().lower().rstrip(".")
+    endpoint_path = f"/mcp/{spec.id}"
+    local_url = f"http://127.0.0.1:{int(proxy_port)}{endpoint_path}"
+    public_url = f"https://{clean_host}{endpoint_path}" if clean_host else ""
+    aggregated_public_url = f"https://{clean_host}/mcp" if clean_host else ""
+    aggregated_local_url = f"http://127.0.0.1:{int(proxy_port)}/mcp"
+
+    sub_label = spec.host_alias or spec.id
+    subdomain_url = (
+        f"https://{sub_label}.{clean_base_domain}/mcp"
+        if clean_base_domain and HOST_ALIAS_RE.match(sub_label)
+        else ""
+    )
+
+    primary_url = subdomain_url or public_url or local_url
+    public_host_configured = bool(clean_host or subdomain_url)
+
+    clients = _filter_clients(
+        _build_endpoint_clients(
+            entry_name=spec.id,
+            primary_url=primary_url,
+            local_url=local_url,
+            scopes=spec.auth.scopes,
+            public_host_configured=public_host_configured,
+            proxy_port=proxy_port,
+            aggregated_public_url=aggregated_public_url,
+        ),
+        client_filter=client,
+    )
+
     return {
+        "kind": "server",
         "server_id": spec.id,
+        "enabled": bool(spec.enabled),
         "is_default": bool(is_default),
         "public_host": clean_host,
         "public_base_domain": clean_base_domain,
@@ -1692,6 +1880,159 @@ def build_client_snippets(
         "clients": clients,
         "snippets": {c["id"]: c["snippet"] for c in clients},
     }
+
+
+def build_bundle_snippets(
+    bundle: BundleSpec,
+    *,
+    snapshot: Optional[RegistrySnapshot] = None,
+    public_host: str = "",
+    proxy_port: int = 8020,
+    public_base_domain: str = "",
+    client: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Generate copy-ready MCP client snippets for a virtual BundleSpec."""
+    clean_host = str(public_host or "").strip().lower().rstrip(".")
+    clean_base_domain = str(public_base_domain or "").strip().lower().rstrip(".")
+    endpoint_path = f"/mcp/{bundle.id}"
+    local_url = f"http://127.0.0.1:{int(proxy_port)}{endpoint_path}"
+    public_url = f"https://{clean_host}{endpoint_path}" if clean_host else ""
+    subdomain_url = (
+        f"https://{bundle.id}.{clean_base_domain}/mcp"
+        if clean_base_domain and HOST_ALIAS_RE.match(bundle.id)
+        else ""
+    )
+    primary_url = subdomain_url or public_url or local_url
+    public_host_configured = bool(clean_host or subdomain_url)
+
+    scopes: List[str] = []
+    if bundle.auth is not None and bundle.auth.scopes:
+        scopes = list(bundle.auth.scopes)
+    elif snapshot is not None:
+        seen = set()
+        for sid in bundle.servers:
+            sp = snapshot.get_server(sid, enabled_only=True)
+            if sp is not None:
+                for sc in sp.auth.scopes:
+                    if sc not in seen:
+                        seen.add(sc)
+                        scopes.append(sc)
+    if not scopes:
+        scopes = list(DEFAULT_SCOPES)
+
+    clients = _filter_clients(
+        _build_endpoint_clients(
+            entry_name=bundle.id,
+            primary_url=primary_url,
+            local_url=local_url,
+            scopes=scopes,
+            public_host_configured=public_host_configured,
+            proxy_port=proxy_port,
+            extra_gemini_note=f"Virtual bundle combining servers: {', '.join(bundle.servers)}",
+        ),
+        client_filter=client,
+    )
+
+    return {
+        "kind": "bundle",
+        "server_id": bundle.id,
+        "bundle_id": bundle.id,
+        "members": list(bundle.servers),
+        "public_host": clean_host,
+        "public_base_domain": clean_base_domain,
+        "public_host_configured": public_host_configured,
+        "endpoint_path": endpoint_path,
+        "local_url": local_url,
+        "public_url": public_url,
+        "subdomain_url": subdomain_url,
+        "primary_url": primary_url,
+        "cli_command": f"python3 src/registry.py snippets {bundle.id}",
+        "clients": clients,
+        "snippets": {c["id"]: c["snippet"] for c in clients},
+    }
+
+
+def build_aggregated_snippets(
+    snapshot: RegistrySnapshot,
+    *,
+    public_host: str = "",
+    proxy_port: int = 8020,
+    public_base_domain: str = "",
+    client: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Generate copy-ready MCP client snippets for the aggregated /mcp endpoint."""
+    clean_host = str(public_host or "").strip().lower().rstrip(".")
+    clean_base_domain = str(public_base_domain or "").strip().lower().rstrip(".")
+    endpoint_path = "/mcp"
+    local_url = f"http://127.0.0.1:{int(proxy_port)}/mcp"
+    public_url = f"https://{clean_host}/mcp" if clean_host else ""
+    primary_url = public_url or local_url
+    public_host_configured = bool(clean_host)
+
+    enabled = snapshot.list_enabled_servers()
+    scopes: List[str] = []
+    seen = set()
+    for sp in enabled:
+        for sc in sp.auth.scopes:
+            if sc not in seen:
+                seen.add(sc)
+                scopes.append(sc)
+    if not scopes:
+        scopes = list(DEFAULT_SCOPES)
+
+    member_ids = [sp.id for sp in enabled]
+    clients = _filter_clients(
+        _build_endpoint_clients(
+            entry_name="gemini-web-mcp",
+            primary_url=primary_url,
+            local_url=local_url,
+            scopes=scopes,
+            public_host_configured=public_host_configured,
+            proxy_port=proxy_port,
+            extra_gemini_note=(
+                f"Aggregated /mcp endpoint combining {len(member_ids)} enabled server(s): "
+                + ", ".join(member_ids)
+            ),
+        ),
+        client_filter=client,
+    )
+
+    return {
+        "kind": "aggregated",
+        "server_id": "aggregated",
+        "members": member_ids,
+        "aggregate_mode": snapshot.aggregate_mode or DEFAULT_AGGREGATE_MODE,
+        "public_host": clean_host,
+        "public_base_domain": clean_base_domain,
+        "public_host_configured": public_host_configured,
+        "endpoint_path": endpoint_path,
+        "local_url": local_url,
+        "public_url": public_url,
+        "subdomain_url": "",
+        "primary_url": primary_url,
+        "cli_command": "python3 src/registry.py snippets aggregated",
+        "clients": clients,
+        "snippets": {c["id"]: c["snippet"] for c in clients},
+    }
+
+
+def _format_snippet_target_text(target: Mapping[str, Any]) -> str:
+    kind = target.get("kind", "server")
+    tid = target.get("server_id", "")
+    lines: List[str] = [f"=== [{kind}] {tid} ==="]
+    lines.append(f"Primary URL: {target.get('primary_url', '')}")
+    if target.get("subdomain_url"):
+        lines.append(f"Subdomain URL: {target['subdomain_url']}")
+    if target.get("public_url"):
+        lines.append(f"Public URL: {target['public_url']}")
+    lines.append(f"Local URL: {target.get('local_url', '')}")
+    if not target.get("public_host_configured"):
+        lines.append("Notice: MCP_PUBLIC_HOST is unset; using local fallback URL.")
+    for client_item in target.get("clients", []):
+        lines.append("")
+        lines.append(f"--- {client_item['label']} ({client_item['id']}) ---")
+        lines.append(client_item["snippet"])
+    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------
@@ -1732,6 +2073,11 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Validate and preview import without writing to disk.",
     )
+    p_import.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON output.",
+    )
 
     p_validate = sub.add_parser(
         "validate",
@@ -1742,6 +2088,11 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         "--file",
         default=None,
         help="Registry file path (defaults to MCP_REGISTRY_FILE or <MCP_PROXY_CONF>/mcp_servers.json).",
+    )
+    p_validate.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON output.",
     )
 
     p_list = sub.add_parser(
@@ -1760,13 +2111,225 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         dest="include_disabled",
         help="Include disabled servers in output.",
     )
+    p_list.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON output (never includes raw env values).",
+    )
+
+    p_snippets = sub.add_parser(
+        "snippets",
+        help="Generate copy-ready client connection snippets and curl smoke tests (never leaks secrets).",
+    )
+    p_snippets.add_argument(
+        "server_id",
+        nargs="?",
+        default=None,
+        help=(
+            "Optional server ID, bundle ID, or 'aggregated'. "
+            "Omit to emit snippets for all enabled servers, aggregated /mcp, and bundles."
+        ),
+    )
+    p_snippets.add_argument(
+        "-f",
+        "--file",
+        default=None,
+        help="Registry file path (defaults to MCP_REGISTRY_FILE or <MCP_PROXY_CONF>/mcp_servers.json).",
+    )
+    p_snippets.add_argument(
+        "--conf-dir",
+        default=None,
+        help="Config directory for resolving public_host / public_base_domain / env.",
+    )
+    p_snippets.add_argument(
+        "--client",
+        default=None,
+        help="Filter to one client (gemini_web|claude_desktop|cursor|mcp_inspector|curl; aliases: gemini, chatgpt, claude, inspector).",
+    )
+    p_snippets.add_argument(
+        "--host",
+        default=None,
+        help="Override MCP_PUBLIC_HOST for generated URLs.",
+    )
+    p_snippets.add_argument(
+        "--base-domain",
+        default=None,
+        help="Override MCP_PUBLIC_BASE_DOMAIN for subdomain URLs.",
+    )
+    p_snippets.add_argument(
+        "--port",
+        default=None,
+        help="Override MCP_PROXY_PORT for local URLs (default: env or 8020).",
+    )
+    p_snippets.add_argument(
+        "--format",
+        choices=("text", "json"),
+        default="text",
+        help="Output format: 'text' (default) or 'json'.",
+    )
+    p_snippets.add_argument(
+        "--json",
+        action="store_true",
+        help="Alias for --format json.",
+    )
 
     return parser
+
+
+def _emit_cli_error(command: str, exc: Exception, *, as_json: bool, extra: Optional[Dict[str, Any]] = None) -> int:
+    errors_list = (
+        list(exc.errors)
+        if isinstance(exc, RegistryValidationError) and getattr(exc, "errors", None)
+        else [str(exc)]
+    )
+    if as_json:
+        payload: Dict[str, Any] = {
+            "ok": False,
+            "command": command,
+            "error": str(exc),
+            "errors": errors_list,
+        }
+        if extra:
+            payload.update(extra)
+        print(json.dumps(payload, indent=2))
+    else:
+        print(f"Error: {exc}", file=sys.stderr)
+    return 1
+
+
+def _serialize_spec_for_cli_json(spec: ServerSpec, *, default_server: str) -> Dict[str, Any]:
+    """Serialize ServerSpec for CLI JSON without ever including raw env values."""
+    env_keys = sorted(spec.env.keys())
+    return {
+        "id": spec.id,
+        "enabled": bool(spec.enabled),
+        "is_default": spec.id == default_server,
+        "command": spec.command,
+        "args": list(spec.args),
+        "cwd": spec.cwd,
+        "description": spec.description,
+        "host_alias": spec.host_alias,
+        "env_keys": env_keys,
+        "env_count": len(env_keys),
+        "pool": spec.pool.to_dict(),
+        "scopes": list(spec.auth.scopes),
+        "tools": spec.tools.to_dict() if spec.tools is not None else None,
+        "synthetic": bool(spec.synthetic),
+    }
+
+
+def _handle_snippets_cli(args: argparse.Namespace, *, as_json: bool) -> int:
+    canonical_client = normalize_snippet_client(args.client)
+    endpoint = resolve_snippet_endpoint_settings(
+        host=args.host,
+        port=args.port,
+        base_domain=args.base_domain,
+        conf_dir=args.conf_dir,
+    )
+    snapshot = load_registry(path=args.file)
+
+    pub_host = endpoint["public_host"]
+    pub_base_domain = endpoint["public_base_domain"]
+    proxy_port = endpoint["proxy_port"]
+
+    targets: List[Dict[str, Any]] = []
+    req_id = args.server_id
+    if req_id is not None and req_id != "all":
+        if req_id in ("aggregated", "aggregate", "mcp"):
+            targets.append(
+                build_aggregated_snippets(
+                    snapshot,
+                    public_host=pub_host,
+                    proxy_port=proxy_port,
+                    public_base_domain=pub_base_domain,
+                    client=canonical_client,
+                )
+            )
+        else:
+            spec = snapshot.get_server(req_id, enabled_only=False)
+            if spec is not None:
+                targets.append(
+                    build_client_snippets(
+                        spec,
+                        public_host=pub_host,
+                        proxy_port=proxy_port,
+                        is_default=(spec.id == snapshot.default_server),
+                        public_base_domain=pub_base_domain,
+                        client=canonical_client,
+                    )
+                )
+            elif req_id in snapshot.bundles:
+                targets.append(
+                    build_bundle_snippets(
+                        snapshot.bundles[req_id],
+                        snapshot=snapshot,
+                        public_host=pub_host,
+                        proxy_port=proxy_port,
+                        public_base_domain=pub_base_domain,
+                        client=canonical_client,
+                    )
+                )
+            else:
+                raise RegistryError(f"Unknown server or bundle ID: {req_id!r}")
+    else:
+        enabled_specs = snapshot.list_enabled_servers()
+        if len(enabled_specs) >= 2 or (snapshot.aggregate_mode or "").lower() == "aggregated":
+            targets.append(
+                build_aggregated_snippets(
+                    snapshot,
+                    public_host=pub_host,
+                    proxy_port=proxy_port,
+                    public_base_domain=pub_base_domain,
+                    client=canonical_client,
+                )
+            )
+        for spec in enabled_specs:
+            targets.append(
+                build_client_snippets(
+                    spec,
+                    public_host=pub_host,
+                    proxy_port=proxy_port,
+                    is_default=(spec.id == snapshot.default_server),
+                    public_base_domain=pub_base_domain,
+                    client=canonical_client,
+                )
+            )
+        for bundle in snapshot.list_bundles():
+            targets.append(
+                build_bundle_snippets(
+                    bundle,
+                    snapshot=snapshot,
+                    public_host=pub_host,
+                    proxy_port=proxy_port,
+                    public_base_domain=pub_base_domain,
+                    client=canonical_client,
+                )
+            )
+
+    if as_json:
+        payload: Dict[str, Any] = {
+            "ok": True,
+            "command": "snippets",
+            "public_host": pub_host,
+            "public_host_source": endpoint["public_host_source"],
+            "public_host_configured": bool(pub_host or pub_base_domain),
+            "public_base_domain": pub_base_domain,
+            "proxy_port": proxy_port,
+            "client_filter": canonical_client,
+            "targets": targets,
+        }
+        if len(targets) == 1 and req_id is not None and req_id != "all":
+            payload["target"] = targets[0]
+        print(json.dumps(payload, indent=2))
+    else:
+        print("\n\n".join(_format_snippet_target_text(t) for t in targets))
+    return 0
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = _build_arg_parser()
     args = parser.parse_args(argv)
+    as_json = bool(getattr(args, "json", False)) or getattr(args, "format", "text") == "json"
 
     try:
         if args.command == "import":
@@ -1777,6 +2340,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 default_server=args.default_server,
                 dry_run=args.dry_run,
             )
+            if as_json:
+                print(json.dumps({
+                    "ok": True,
+                    "command": "import",
+                    "mode": result.mode,
+                    "written": result.written,
+                    "dry_run": not result.written,
+                    "target_path": result.target_path,
+                    "default_server": result.default_server,
+                    "total_servers": result.total_servers,
+                    "imported_ids": list(result.imported_ids),
+                    "renamed_ids": dict(result.renamed_ids),
+                }, indent=2))
+                return 0
             action = "Validated (dry-run)" if not result.written else "Imported"
             print(
                 f"{action} {len(result.imported_ids)} server(s) "
@@ -1795,9 +2372,34 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.command == "validate":
             reg_path = get_registry_path(args.file)
             if not os.path.exists(reg_path):
-                print(f"Registry file not found: {reg_path}", file=sys.stderr)
+                msg = f"Registry file not found: {reg_path}"
+                if as_json:
+                    print(json.dumps({
+                        "ok": False,
+                        "command": "validate",
+                        "valid": False,
+                        "path": reg_path,
+                        "error": msg,
+                        "errors": [msg],
+                    }, indent=2))
+                else:
+                    print(msg, file=sys.stderr)
                 return 1
             snapshot = load_registry(path=reg_path)
+            if as_json:
+                print(json.dumps({
+                    "ok": True,
+                    "command": "validate",
+                    "valid": True,
+                    "path": reg_path,
+                    "version": snapshot.version,
+                    "default_server": snapshot.default_server,
+                    "aggregate_mode": snapshot.aggregate_mode or DEFAULT_AGGREGATE_MODE,
+                    "total_servers": len(snapshot.servers),
+                    "enabled_servers": len(snapshot.list_enabled_servers()),
+                    "bundles": len(snapshot.bundles),
+                }, indent=2))
+                return 0
             print(
                 f"Valid registry ({reg_path}): version={snapshot.version}, "
                 f"default_server={snapshot.default_server}, "
@@ -1810,6 +2412,31 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             snapshot = load_registry(path=args.file)
             specs = snapshot.list_servers() if args.include_disabled else snapshot.list_enabled_servers()
             source_label = "synthetic fallback" if snapshot.synthetic else str(snapshot.source_path)
+            if as_json:
+                print(json.dumps({
+                    "ok": True,
+                    "command": "list",
+                    "source": source_label,
+                    "synthetic": bool(snapshot.synthetic),
+                    "default_server": snapshot.default_server,
+                    "aggregate_mode": snapshot.aggregate_mode or DEFAULT_AGGREGATE_MODE,
+                    "total_servers": len(snapshot.servers),
+                    "enabled_servers": len(snapshot.list_enabled_servers()),
+                    "servers": [
+                        _serialize_spec_for_cli_json(spec, default_server=snapshot.default_server)
+                        for spec in specs
+                    ],
+                    "bundles": [
+                        {
+                            "id": b.id,
+                            "servers": list(b.servers),
+                            "description": b.description,
+                            "scopes": list(b.auth.scopes) if b.auth is not None else [],
+                        }
+                        for b in snapshot.list_bundles()
+                    ],
+                }, indent=2))
+                return 0
             print(f"Registry: {source_label} (default: {snapshot.default_server})")
             for spec in specs:
                 marker = "*" if spec.id == snapshot.default_server else " "
@@ -1823,9 +2450,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 )
             return 0
 
+        if args.command == "snippets":
+            return _handle_snippets_cli(args, as_json=as_json)
+
     except RegistryError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        return 1
+        extra = {"valid": False} if args.command == "validate" else None
+        return _emit_cli_error(args.command, exc, as_json=as_json, extra=extra)
 
     return 0
 

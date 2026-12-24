@@ -1,0 +1,116 @@
+"""CLI argument parsing and read-only config validation for src/bridge.py.
+
+Python 3.9+ standard library only.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from typing import Any, Dict, List, Optional, Tuple
+
+from .config import BridgeConfig, _validate_bind_host, mcp_registry
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build the stdlib argparse CLI parser for src/bridge.py."""
+    parser = argparse.ArgumentParser(
+        prog="bridge.py",
+        description=(
+            "Bounded-pool stdio-to-Streamable-HTTP MCP bridge. "
+            "Configured via environment variables (MCP_BRIDGE_HOST, MCP_BRIDGE_PORT, "
+            "MCP_BRIDGE_PATH, MCP_PROXY_CONF, MCP_REGISTRY_FILE, MCP_ALLOW_REMOTE, etc.)."
+        ),
+    )
+    parser.add_argument(
+        "--check-config",
+        action="store_true",
+        help="Validate effective host, port, and paths read-only without creating files or binding sockets.",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON output (for use with --check-config).",
+    )
+    return parser
+
+
+def _validate_port_env(errors: List[str]) -> None:
+    raw_port = os.environ.get("MCP_BRIDGE_PORT", "").strip()
+    if not raw_port:
+        return
+    try:
+        p = int(raw_port)
+        if p < 1 or p > 65535:
+            errors.append(f"MCP_BRIDGE_PORT must be between 1 and 65535, got {p}")
+    except ValueError:
+        errors.append(f"Invalid integer for MCP_BRIDGE_PORT: {raw_port!r}")
+
+
+def check_bridge_config() -> Tuple[bool, Dict[str, Any]]:
+    """Validate bridge configuration read-only with zero side effects."""
+    errors: List[str] = []
+    _validate_port_env(errors)
+    cfg: Optional[BridgeConfig] = None
+    try:
+        cfg = BridgeConfig.from_env()
+    except ValueError as exc:
+        if str(exc) not in errors:
+            errors.append(str(exc))
+
+    config_dict: Dict[str, Any] = {}
+    if cfg is not None:
+        try:
+            _validate_bind_host(cfg.listen_host, allow_remote=cfg.allow_remote, config=cfg)
+        except (SystemExit, ValueError) as exc:
+            errors.append(str(exc))
+        if os.path.exists(cfg.conf_dir) and not os.path.isdir(cfg.conf_dir):
+            errors.append(f"conf_dir exists but is not a directory: {cfg.conf_dir}")
+        reg_path = (
+            mcp_registry.get_registry_path(env=os.environ)
+            if mcp_registry is not None
+            else os.path.join(cfg.conf_dir, "mcp_servers.json")
+        )
+        registry_exists = os.path.exists(reg_path)
+        if registry_exists and mcp_registry is not None:
+            try:
+                mcp_registry.ServerRegistry(path=reg_path, env=os.environ).load()
+            except mcp_registry.RegistryError as exc:
+                errors.append(f"registry invalid ({reg_path}): {exc}")
+        config_dict = {
+            "listen_host": cfg.listen_host,
+            "listen_port": cfg.listen_port,
+            "mcp_path": cfg.mcp_path,
+            "allow_remote": cfg.allow_remote,
+            "conf_dir": cfg.conf_dir,
+            "conf_dir_exists": os.path.isdir(cfg.conf_dir),
+            "bridge_token_file": cfg.bridge_token_file,
+            "bridge_token_exists": os.path.isfile(cfg.bridge_token_file),
+            "registry_file": reg_path,
+            "registry_exists": registry_exists,
+            "log_file": cfg.log_file,
+            "child_pool_size": cfg.child_pool_size,
+            "child_idle_ttl": cfg.child_idle_ttl,
+            "aggregate_mode": cfg.aggregate_mode,
+        }
+
+    ok = len(errors) == 0
+    return ok, {"ok": ok, "service": "bridge", "config": config_dict, "errors": errors}
+
+
+def emit_check_config(as_json: bool) -> int:
+    """Run check_bridge_config and print human or JSON output."""
+    ok, payload = check_bridge_config()
+    if as_json:
+        print(json.dumps(payload, indent=2))
+    elif ok:
+        cfg = payload["config"]
+        print(
+            f"Config OK (bridge): {cfg['listen_host']}:{cfg['listen_port']}{cfg['mcp_path']} "
+            f"(conf_dir={cfg['conf_dir']}, pool_size={cfg['child_pool_size']})"
+        )
+    else:
+        for err in payload["errors"]:
+            print(f"Error: {err}", file=sys.stderr)
+    return 0 if ok else 1
