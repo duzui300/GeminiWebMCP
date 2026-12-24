@@ -28,6 +28,15 @@ export const state = {
   dialTimer: null,
   oauthCountdownTimer: null,
   pendingActionsInFlight: new Map(),
+  connectMode: "aggregated",
+  proxySnippetTab: "cloudflare",
+  customBaseDomain: "",
+  editingBundleId: null,
+  importLastPreview: null,
+  connectDrawerServerId: null,
+  connectDrawerData: null,
+  connectDrawerClient: "gemini_web",
+  connectDrawerTriggerEl: null,
 };
 
 export const $ = (id) => document.getElementById(id);

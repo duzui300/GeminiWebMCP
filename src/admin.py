@@ -87,6 +87,7 @@ _JS_MODULES: Tuple[str, ...] = (
     "overview.js",
     "logs.js",
     "servers.js",
+    "connect.js",
     "oauth.js",
     "tester.js",
 )
@@ -159,6 +160,7 @@ class AdminServer(BoundedThreadingHTTPServer):
         registry_path: Optional[str] = None,
         bridge_token_file: Optional[str] = None,
         public_host: Optional[str] = None,
+        public_base_domain: Optional[str] = None,
         max_connections: int = 64,
     ) -> None:
         host = validate_bind_host(server_address[0])
@@ -194,6 +196,7 @@ class AdminServer(BoundedThreadingHTTPServer):
             )
         )
         self.public_host_override = public_host
+        self.public_base_domain_override = public_base_domain
         self._ephemeral_cookie_secret = secrets.token_urlsafe(32)
         self._registry_lock = threading.RLock()
         super().__init__((host, port), AdminRequestHandler, max_connections=max_connections)
@@ -219,6 +222,14 @@ class AdminServer(BoundedThreadingHTTPServer):
         if env_host:
             return env_host
         return _read_secret_file(os.path.join(self.conf_dir, "public_host"))
+
+    def get_public_base_domain(self) -> str:
+        if self.public_base_domain_override is not None:
+            return self.public_base_domain_override.strip().lower().rstrip(".")
+        env_domain = os.environ.get("MCP_PUBLIC_BASE_DOMAIN", "").strip().lower().rstrip(".")
+        if env_domain:
+            return env_domain
+        return _read_secret_file(os.path.join(self.conf_dir, "public_base_domain")).lower().rstrip(".")
 
     def get_known_secrets(self) -> Tuple[str, ...]:
         items = [
@@ -406,6 +417,8 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
             return self._route_method("GET", lambda: self._handle_logs(parsed.query))
         if parts[:2] == ["api", "servers"]:
             return self._dispatch_servers(parts)
+        if parts[:2] == ["api", "bundles"]:
+            return self._dispatch_bundles(parts)
         if parts[:2] == ["api", "oauth"]:
             return self._dispatch_oauth(parts)
         if parts == ["api", "mcp-test", "run"]:
@@ -438,6 +451,7 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
             bridge_port=self.server.bridge_port,
             proxy_port=self.server.proxy_port,
             public_host=self.server.get_public_host(),
+            public_base_domain=self.server.get_public_base_domain(),
             conf_dir=self.server.conf_dir,
             store_path=self.server.store_path(),
             registry_path=self.server.registry_path,
@@ -469,6 +483,7 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
             "registry_lock": self.server._registry_lock,
             "proxy_port": self.server.proxy_port,
             "public_host": self.server.get_public_host(),
+            "public_base_domain": self.server.get_public_base_domain(),
             "bridge_caller": self._bridge_call,
         }
 
@@ -479,12 +494,21 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
                     self.server.registry_path,
                     proxy_port=self.server.proxy_port,
                     public_host=self.server.get_public_host(),
+                    public_base_domain=self.server.get_public_base_domain(),
                 ))
             if self.command == "POST":
                 return self._route_with_body(
                     lambda b: servers_service.create_server(b, **self._server_kwargs())
                 )
             return self._send_json(405, {"error": "method_not_allowed"})
+        if parts == ["api", "servers", "validate"]:
+            if self.command != "POST":
+                return self._send_json(405, {"error": "method_not_allowed"})
+            return self._route_with_body(lambda b: servers_service.validate_server(
+                b,
+                registry_path=self.server.registry_path,
+                registry_lock=self.server._registry_lock,
+            ))
         if parts == ["api", "servers", "import"]:
             if self.command != "POST":
                 return self._send_json(405, {"error": "method_not_allowed"})
@@ -496,6 +520,16 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
             ))
         if parts == ["api", "servers", "reload"]:
             return self._route_method("POST", lambda: servers_service.reload_servers(self._bridge_call))
+        if len(parts) == 4 and parts[3] == "snippets":
+            if self.command != "GET":
+                return self._send_json(405, {"error": "method_not_allowed"})
+            return self._send_json(*servers_service.get_server_snippets(
+                parts[2],
+                registry_path=self.server.registry_path,
+                proxy_port=self.server.proxy_port,
+                public_host=self.server.get_public_host(),
+                public_base_domain=self.server.get_public_base_domain(),
+            ))
         if len(parts) == 3:
             sid = parts[2]
             if self.command == "PUT":
@@ -505,6 +539,36 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
             if self.command == "DELETE":
                 return self._send_json(*servers_service.delete_server(
                     sid,
+                    registry_path=self.server.registry_path,
+                    registry_lock=self.server._registry_lock,
+                    bridge_caller=self._bridge_call,
+                ))
+            return self._send_json(405, {"error": "method_not_allowed"})
+        self._send_json(404, {"error": "not_found"})
+
+    def _dispatch_bundles(self, parts: Sequence[str]) -> None:
+        if parts == ["api", "bundles"]:
+            if self.command == "GET":
+                return self._send_json(*servers_service.list_bundles(
+                    self.server.registry_path,
+                    proxy_port=self.server.proxy_port,
+                    public_host=self.server.get_public_host(),
+                    public_base_domain=self.server.get_public_base_domain(),
+                ))
+            if self.command == "POST":
+                return self._route_with_body(
+                    lambda b: servers_service.create_bundle(b, **self._server_kwargs())
+                )
+            return self._send_json(405, {"error": "method_not_allowed"})
+        if len(parts) == 3:
+            bid = parts[2]
+            if self.command == "PUT":
+                return self._route_with_body(
+                    lambda b: servers_service.update_bundle(bid, b, **self._server_kwargs())
+                )
+            if self.command == "DELETE":
+                return self._send_json(*servers_service.delete_bundle(
+                    bid,
                     registry_path=self.server.registry_path,
                     registry_lock=self.server._registry_lock,
                     bridge_caller=self._bridge_call,

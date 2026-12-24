@@ -8,7 +8,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from .oauth_service import build_sanitized_oauth_state_from_store
 from .rpc_client import LoopbackRequestFn, loopback_http_request, redact_text
-from .servers_service import load_registry_snapshot
+from .servers_service import load_registry_snapshot, serialize_bundle_spec
 
 ServiceCaller = Callable[..., Tuple[Optional[int], Any, Optional[str]]]
 
@@ -92,13 +92,22 @@ def _resolve_overview_oauth(
     )
 
 
-def _build_servers_summary(registry_path: str) -> Tuple[List[Dict[str, Any]], str, Optional[str]]:
+def _build_servers_summary(
+    registry_path: str,
+    *,
+    proxy_port: int = 8020,
+    public_host: str = "",
+    public_base_domain: str = "",
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], str, str, Optional[str]]:
     servers_summary: List[Dict[str, Any]] = []
+    bundles_summary: List[Dict[str, Any]] = []
     default_server = "default"
+    aggregate_mode = "auto"
     registry_error: Optional[str] = None
     try:
         snap = load_registry_snapshot(registry_path)
         default_server = snap.default_server
+        aggregate_mode = snap.aggregate_mode or "auto"
         for spec in snap.list_servers():
             servers_summary.append({
                 "id": spec.id,
@@ -107,10 +116,20 @@ def _build_servers_summary(registry_path: str) -> Tuple[List[Dict[str, Any]], st
                 "pool_size": spec.pool.pool_size,
                 "endpoint_path": f"/mcp/{spec.id}",
                 "description": spec.description,
+                "host_alias": spec.host_alias,
             })
+        for bundle in snap.list_bundles():
+            bundles_summary.append(
+                serialize_bundle_spec(
+                    bundle,
+                    proxy_port=proxy_port,
+                    public_host=public_host,
+                    public_base_domain=public_base_domain,
+                )
+            )
     except Exception as exc:
         registry_error = str(exc)
-    return servers_summary, default_server, registry_error
+    return servers_summary, bundles_summary, default_server, aggregate_mode, registry_error
 
 
 def get_overview(
@@ -120,6 +139,7 @@ def get_overview(
     bridge_port: int,
     proxy_port: int,
     public_host: str,
+    public_base_domain: str = "",
     conf_dir: str,
     store_path: str,
     registry_path: str,
@@ -147,7 +167,21 @@ def get_overview(
         proxy_caller=proxy_caller,
         http_request=http_request,
     )
-    servers_summary, default_server, registry_error = _build_servers_summary(registry_path)
+    (
+        servers_summary,
+        bundles_summary,
+        default_server,
+        aggregate_mode,
+        registry_error,
+    ) = _build_servers_summary(
+        registry_path,
+        proxy_port=proxy_port,
+        public_host=public_host,
+        public_base_domain=public_base_domain,
+    )
+    clean_host = str(public_host or "").strip().lower().rstrip(".")
+    clean_base = str(public_base_domain or "").strip().lower().rstrip(".")
+    aggregated_url = f"https://{clean_host}/mcp" if clean_host else f"http://127.0.0.1:{proxy_port}/mcp"
 
     return 200, {
         "epoch": int(time.time()),
@@ -156,6 +190,7 @@ def get_overview(
             "bridge_bind": f"127.0.0.1:{bridge_port}",
             "proxy_bind": f"127.0.0.1:{proxy_port}",
             "public_host": public_host,
+            "public_base_domain": clean_base,
             "bridge_reachable": bridge_reachable,
             "proxy_reachable": proxy_reachable,
             "tunnel_isolated": True,
@@ -171,7 +206,11 @@ def get_overview(
             "pending_ttl_seconds": pending_ttl_seconds,
         },
         "default_server": default_server,
+        "aggregate_mode": aggregate_mode,
+        "aggregated_url": aggregated_url,
+        "public_base_domain": clean_base,
         "servers": servers_summary,
+        "bundles": bundles_summary,
         "registry_error": registry_error,
     }
 

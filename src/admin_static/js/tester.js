@@ -6,12 +6,15 @@ export function updateTesterEndpointPreview() {
   const bind = state.testTarget === "bridge"
     ? (iso.bridge_bind || "127.0.0.1:8010")
     : (iso.proxy_bind || "127.0.0.1:8020");
-  $("tester-endpoint-preview").textContent = `${bind}/mcp/${state.selectedServerId}`;
+  const path = state.selectedServerId === "__aggregate__"
+    ? "/mcp"
+    : `/mcp/${state.selectedServerId}`;
+  $("tester-endpoint-preview").textContent = `${bind}${path}`;
 }
 
 export async function runEndpointTest(withToolCall) {
   const payload = {
-    server_id: state.selectedServerId,
+    server_id: state.selectedServerId === "__aggregate__" ? "" : state.selectedServerId,
     target: state.testTarget,
     protocol_version: $("tester-protocol").value.trim() || "2025-03-26",
     accept: $("tester-accept").value,
