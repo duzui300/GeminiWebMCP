@@ -15,7 +15,7 @@ GeminiWebMCP bridges that gap with **three** localhost-only Python services:
 2. **OAuth 2.0 Auth Proxy (`src/server.py`, `127.0.0.1:8020`)**
    Terminates OAuth 2.0 discovery (`/.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server`, `/.well-known/openid-configuration`), Dynamic Client Registration (`/oauth/register`), owner-approved authorization (`/oauth/authorize` + `/oauth/authorize/status`), and PKCE S256 token issuance (`/oauth/token`). Supports path routing (`/mcp`, `/mcp/<id>`) and per-server subdomain routing (`https://<host_alias>.<base_domain>/mcp`). Only authenticated Bearer requests with valid scopes are forwarded to the bridge on `127.0.0.1:8010`.
 3. **Local Admin GUI (`src/admin.py`, `127.0.0.1:8030`)**
-   Standalone Astrolabe web dashboard (`http://127.0.0.1:8030`) bound strictly to loopback (refuses non-loopback addresses even if `MCP_ALLOW_REMOTE=1`). Manage `mcp_servers.json` servers and virtual bundles, view redacted logs, run `src/doctor.py` diagnostics, approve/deny pending OAuth requests, revoke clients/tokens, copy client and reverse-proxy snippets (Cloudflare Tunnel, Caddy, Nginx), and run interactive MCP tool probes.
+   Standalone Astrolabe web dashboard (`http://127.0.0.1:8030`) bound strictly to loopback (refuses non-loopback addresses even if `MCP_ALLOW_REMOTE=1`). Manage `mcp_servers.json` servers and virtual bundles, view redacted logs, run `src/doctor.py` diagnostics, approve/deny pending OAuth requests, revoke clients/tokens, copy client and reverse-proxy snippets (Cloudflare Tunnel, Caddy, Nginx), and run interactive MCP tool probes. The Astrolabe overview includes live bridge/worker telemetry, a celestial almanac, and a compact widget view.
 
 Expose **only** `127.0.0.1:8020` over HTTPS using **Tailscale Funnel**, **Cloudflare Tunnel**, **Caddy**, or **Nginx**. **Never expose port `8010` or port `8030`.**
 
@@ -59,7 +59,7 @@ GeminiWebMCP/
 │   └── systemd/                # Linux user systemd installer, uninstaller, and 3 unit files
 ├── tests/
 │   ├── test_*.py               # Unit, regression, CLI, multi-MCP, and doc-contract tests
-│   └── flow_test.py            # Full 14-step E2E OAuth + MCP + pool verification
+│   └── flow_test.py            # Full E2E OAuth + MCP + multi-MCP + Admin verification
 └── docs/
     ├── SETUP.md                # Human setup, mcp_servers.json schema, env reference & Gemini Web guide
     ├── AGENT_SETUP.md          # Safe setup & upgrade runbook for AI agents
@@ -89,12 +89,13 @@ chmod +x deploy/systemd/install.sh deploy/systemd/uninstall.sh
 ./deploy/systemd/install.sh your-host.your-tailnet.ts.net
 ```
 
-All three installers register the Bridge (`8010`), OAuth Proxy (`8020`), and Local Admin GUI (`8030`), preserve existing `mcp_servers.json` and custom `<MCP_PROXY_CONF>/env` keys across upgrades, and verify local health. Pass `--help` (or `--no-start` / `-NoStart`) to inspect or stage an installation without starting services.
+All three installers register the Bridge (`8010`), OAuth Proxy (`8020`), and Local Admin GUI (`8030`), preserve existing `mcp_servers.json` and custom `<MCP_PROXY_CONF>/env` keys across upgrades, and verify local health. Installed services start automatically at user login (Windows Task Scheduler logon trigger, macOS LaunchAgent, or systemd user unit; enable systemd lingering for boot-time startup before login). Pass `--help` (or `--no-start` / `-NoStart`) to inspect or stage an installation without starting services.
 
 ### Verify Health & Diagnostics
 
 ```bash
 python3 src/doctor.py
+python3 src/registry.py validate --json
 python3 src/bridge.py --check-config
 python3 src/server.py --check-config
 python3 src/admin.py --check-config
