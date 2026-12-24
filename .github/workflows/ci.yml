@@ -184,10 +184,42 @@ jobs:
         run: |
           python - <<'PY'
           import ast
+          import importlib.util
           import pathlib
           import sys
+          import sysconfig
 
-          allowed = set(sys.stdlib_module_names)
+          if hasattr(sys, "stdlib_module_names"):
+              allowed = set(sys.stdlib_module_names)
+          else:
+              stdlib_dirs = {
+                  pathlib.Path(sysconfig.get_paths()[k]).resolve()
+                  for k in ("stdlib", "platstdlib")
+                  if k in sysconfig.get_paths()
+              }
+              allowed = set(sys.builtin_module_names) | {
+                  "fcntl", "grp", "msvcrt", "nt", "posix", "pwd",
+                  "resource", "syslog", "termios", "winreg", "winsound",
+              }
+
+          def is_stdlib(mod_name):
+              if mod_name in allowed:
+                  return True
+              if hasattr(sys, "stdlib_module_names"):
+                  return False
+              spec = importlib.util.find_spec(mod_name)
+              if spec is None:
+                  return False
+              if spec.origin in ("built-in", "frozen"):
+                  return True
+              if not spec.origin:
+                  return False
+              origin_path = pathlib.Path(spec.origin).resolve()
+              parts_lower = {p.lower() for p in origin_path.parts}
+              if "site-packages" in parts_lower or "dist-packages" in parts_lower:
+                  return False
+              return any(origin_path == d or d in origin_path.parents for d in stdlib_dirs)
+
           targets = sorted(
               p
               for base in ("src", "deploy")
@@ -227,12 +259,12 @@ jobs:
                   if isinstance(node, ast.Import):
                       for alias in node.names:
                           top = alias.name.split(".")[0]
-                          if top not in local_modules and top not in allowed:
+                          if top not in local_modules and not is_stdlib(top):
                               violations.append(f"{path}:{node.lineno}: third-party import '{alias.name}'")
                   elif isinstance(node, ast.ImportFrom):
                       if node.level == 0 and node.module:
                           top = node.module.split(".")[0]
-                          if top not in local_modules and top not in allowed:
+                          if top not in local_modules and not is_stdlib(top):
                               violations.append(f"{path}:{node.lineno}: third-party import '{node.module}'")
 
           if violations:

@@ -48,6 +48,11 @@ class CiAstCheckTests(unittest.TestCase):
             2,
             f"Expected 2 CI AST check scripts (py39 + py312), found {len(self.scripts)}",
         )
+        self.assertEqual(
+            self.scripts[0],
+            self.scripts[1],
+            "unit-py39 and e2e CI AST check scripts should be identical and Python 3.9+ compatible",
+        )
         ci_text = CI_WORKFLOW.read_text(encoding="utf-8")
         # Ensure macos-latest is not present in any non-comment matrix os line.
         for line in ci_text.splitlines():
@@ -55,6 +60,46 @@ class CiAstCheckTests(unittest.TestCase):
             if stripped.startswith("#"):
                 continue
             self.assertNotIn("macos-latest", stripped)
+
+    def test_ci_ast_checks_support_python39_without_stdlib_module_names(self):
+        """Both CI AST checks work when sys.stdlib_module_names is absent (Python 3.9)."""
+        py39_shim = (
+            "import sys\n"
+            "if hasattr(sys, 'stdlib_module_names'):\n"
+            "    delattr(sys, 'stdlib_module_names')\n"
+        )
+        for idx, script in enumerate(self.scripts):
+            res = subprocess.run(
+                [sys.executable, "-c", py39_shim + script],
+                cwd=str(ROOT),
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(
+                res.returncode,
+                0,
+                f"CI AST check #{idx} failed in Python 3.9 fallback mode:\n"
+                f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}",
+            )
+
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            _write_file(base / "src" / "server.py", "import requests\n")
+            for idx, script in enumerate(self.scripts):
+                res = subprocess.run(
+                    [sys.executable, "-c", py39_shim + script],
+                    cwd=str(base),
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                self.assertNotEqual(
+                    res.returncode,
+                    0,
+                    f"CI AST check #{idx} accepted third-party import in Python 3.9 fallback mode",
+                )
+                self.assertIn("requests", res.stderr)
 
     def test_ci_ast_checks_pass_on_real_repo(self):
         """Both CI AST checks succeed on the actual repository tree."""
