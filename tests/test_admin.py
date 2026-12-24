@@ -587,6 +587,91 @@ class TestAdminServer(unittest.TestCase):
         self.assertNotIn("supersecret123", serialized)
         self.assertIn("[REDACTED]", serialized)
 
+    def _seed_offline_store(self):
+        store_path = os.path.join(self.conf_dir, "store.json")
+        now = int(time.time())
+        with open(store_path, "w", encoding="utf-8") as f:
+            json.dump({
+                "clients": {
+                    "offline_cli": {
+                        "name": "Offline Client",
+                        "secret": "raw-client-secret-must-not-leak",
+                        "redirect_uris": ["https://claude.ai/cb"],
+                        "created": now - 50,
+                    }
+                },
+                "codes": {"code_1": {"client_id": "offline_cli", "exp": now + 300}},
+                "access": {
+                    "mcp_at_offline_overview_access_123": {
+                        "client_id": "offline_cli",
+                        "scope": "mcp:read",
+                        "resource": "https://mcp.example.test/mcp/alpha",
+                        "created": now - 10,
+                        "exp": now + 3600,
+                    }
+                },
+                "refresh": {
+                    "mcp_rt_offline_overview_refresh_456": {
+                        "client_id": "offline_cli",
+                        "scope": "mcp:read",
+                        "resource": "https://mcp.example.test/mcp/alpha",
+                        "created": now - 10,
+                        "exp": 0,
+                        "non_expiring": True,
+                    }
+                },
+                "pending": {
+                    "offline_req_1": {
+                        "client_id": "offline_cli",
+                        "client_name": "Offline Client",
+                        "redirect_uri": "https://claude.ai/cb",
+                        "redirect_host_trusted": True,
+                        "scope": "mcp:read",
+                        "resource": "https://mcp.example.test/mcp/alpha",
+                        "code_challenge_method": "S256",
+                        "created_at": now - 5,
+                        "expires_at": now + 300,
+                        "status": "pending",
+                    }
+                },
+            }, f)
+        return store_path
+
+    def test_overview_offline_proxy_fallback(self):
+        cookie, _ = self._login()
+        self._seed_offline_store()
+
+        # Shut down and close mock proxy socket to simulate an unreachable proxy
+        self.mock_proxy.shutdown()
+        self.mock_proxy.server_close()
+
+        status, _, raw = self._req("GET", "/api/overview", headers={"Cookie": cookie})
+        self.assertEqual(status, 200)
+        ov = json.loads(raw)
+        self.assertTrue(ov["isolation"]["bridge_reachable"])
+        self.assertFalse(ov["isolation"]["proxy_reachable"])
+        self.assertEqual(ov["oauth"]["source"], "offline_store")
+        self.assertEqual(ov["oauth"]["pending_count"], 1)
+        self.assertEqual(ov["oauth"]["clients_count"], 1)
+        self.assertEqual(ov["oauth"]["tokens_count"], 2)
+
+    def test_overview_proxy_auth_mismatch_fallback(self):
+        cookie, _ = self._login()
+        self._seed_offline_store()
+
+        # Proxy /healthz returns 200, while /internal/oauth/state rejects with 401
+        self.mock_proxy.bridge_token = "mismatched-bridge-token"
+
+        status, _, raw = self._req("GET", "/api/overview", headers={"Cookie": cookie})
+        self.assertEqual(status, 200)
+        ov = json.loads(raw)
+        self.assertTrue(ov["isolation"]["bridge_reachable"])
+        self.assertTrue(ov["isolation"]["proxy_reachable"])
+        self.assertEqual(ov["oauth"]["source"], "offline_store")
+        self.assertEqual(ov["oauth"]["pending_count"], 1)
+        self.assertEqual(ov["oauth"]["clients_count"], 1)
+        self.assertEqual(ov["oauth"]["tokens_count"], 2)
+
     # ---- 5. MCP Server CRUD, env secret masking & preservation, import, reload ----
 
     def test_servers_crud_masking_and_import(self):
