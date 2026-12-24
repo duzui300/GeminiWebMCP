@@ -16,6 +16,8 @@ Env: MCP_PROXY_CONF (default ~/.config/mcp-auth-proxy),
      MCP_PROXY_PORT (default 8020),
      MCP_TRUSTED_REDIRECT_HOSTS (comma-separated exact hostnames).
 """
+import argparse
+import json
 import os
 import re
 import subprocess
@@ -192,32 +194,196 @@ def _load_log_text(log_file=None, platform=None, conf_dir=None, unit=None):
     return out
 
 
-def main():
-    out = _load_log_text()
+def _build_parser():
+    parser = argparse.ArgumentParser(
+        prog="approve_latest.py",
+        description="Approve the latest pending OAuth authorize request server-side.",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON output.",
+    )
+    parser.add_argument(
+        "--conf-dir",
+        default=None,
+        help="Config directory containing owner_code and proxy.log (default: MCP_PROXY_CONF or ~/.config/mcp-auth-proxy).",
+    )
+    parser.add_argument(
+        "--log-file",
+        default=None,
+        help="Path to proxy log file (default: MCP_PROXY_LOG, journalctl, or <conf-dir>/proxy.log).",
+    )
+    parser.add_argument(
+        "--port",
+        default=None,
+        help="Local auth proxy port (default: MCP_PROXY_PORT or 8020).",
+    )
+    parser.add_argument(
+        "--unit",
+        default=None,
+        help="Systemd user unit name for journalctl lookup (default: MCP_PROXY_UNIT or gemini-web-mcp-proxy).",
+    )
+    return parser
+
+
+def _parse_port_value(raw, label="--port"):
+    try:
+        port = int(str(raw).strip())
+    except (TypeError, ValueError):
+        raise ValueError(f"invalid integer for {label}: {raw!r}")
+    if port < 1 or port > 65535:
+        raise ValueError(f"{label} must be between 1 and 65535, got {port}")
+    return port
+
+
+def _emit_result(
+    as_json,
+    *,
+    ok,
+    client_id=None,
+    status=None,
+    location=None,
+    error=None,
+    body_preview=None,
+    unexpected_status=False,
+):
+    if as_json:
+        print(json.dumps({
+            "ok": bool(ok),
+            "client_id": client_id,
+            "status": status,
+            "location": location,
+            "error": error,
+        }, indent=2))
+    else:
+        if client_id is not None:
+            print("client_id:", client_id)
+        if unexpected_status and status is not None:
+            print("UNEXPECTED STATUS", status)
+        elif status is not None:
+            print("status:", status)
+        if location:
+            print("LOCATION:", location)
+        if body_preview:
+            print("body:", body_preview)
+        if error:
+            print(f"Error: {error}", file=sys.stderr)
+    return 0 if ok else 1
+
+
+def main(argv=None):
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+
+    conf_dir = os.path.expanduser(args.conf_dir) if args.conf_dir is not None else CONF
+    log_file = args.log_file if args.log_file is not None else LOG_FILE
+    unit = args.unit if args.unit is not None else UNIT
+
+    try:
+        if args.port is not None:
+            port = _parse_port_value(args.port, "--port")
+            base_url = f"http://127.0.0.1:{port}"
+        else:
+            env_port = os.environ.get("MCP_PROXY_PORT", "").strip()
+            if env_port:
+                port = _parse_port_value(env_port, "MCP_PROXY_PORT")
+                base_url = f"http://127.0.0.1:{port}"
+            else:
+                base_url = BASE
+    except ValueError as exc:
+        return _emit_result(args.json, ok=False, error=str(exc))
+
+    try:
+        out = _load_log_text(log_file=log_file, conf_dir=conf_dir, unit=unit)
+    except SystemExit as exc:
+        msg = str(exc) if exc.code not in (None, 0) else "failed to load proxy log"
+        return _emit_result(args.json, ok=False, error=msg)
+    except (FileNotFoundError, OSError) as exc:
+        return _emit_result(args.json, ok=False, error=f"failed to read proxy log: {exc}")
 
     params = extract_latest_authorize_params(out)
     if not params:
-        raise SystemExit("no trusted-client HTTP 200 authorize GET found in log")
-    print("client_id:", params.get("client_id"))
+        return _emit_result(
+            args.json,
+            ok=False,
+            error="no trusted-client HTTP 200 authorize GET found in log",
+        )
+    client_id = params.get("client_id")
 
-    with open(os.path.join(CONF, "owner_code"), "r", encoding="utf-8") as f:
-        params["owner_code"] = f.read().strip()
+    owner_code_path = os.path.join(conf_dir, "owner_code")
+    try:
+        with open(owner_code_path, "r", encoding="utf-8") as f:
+            owner_code = f.read().strip()
+    except (FileNotFoundError, OSError) as exc:
+        return _emit_result(
+            args.json,
+            ok=False,
+            client_id=client_id,
+            error=f"failed to read owner_code ({owner_code_path}): {exc}",
+        )
+    if not owner_code:
+        return _emit_result(
+            args.json,
+            ok=False,
+            client_id=client_id,
+            error=f"owner_code file is empty ({owner_code_path})",
+        )
 
-    data = urllib.parse.urlencode(params).encode()
+    post_params = dict(params)
+    post_params["owner_code"] = owner_code
+    data = urllib.parse.urlencode(post_params).encode()
     opener = _build_local_opener()
-    req = urllib.request.Request(BASE + "/oauth/authorize", data=data,
-                                 method="POST")
+    req = urllib.request.Request(
+        base_url + "/oauth/authorize",
+        data=data,
+        method="POST",
+    )
     try:
         with opener.open(req, timeout=15) as resp:
-            print("UNEXPECTED STATUS", resp.status)
+            status_code = getattr(resp, "status", None) or resp.getcode()
+            return _emit_result(
+                args.json,
+                ok=False,
+                client_id=client_id,
+                status=int(status_code) if status_code is not None else None,
+                error=f"unexpected non-redirect HTTP status {status_code}",
+                unexpected_status=True,
+            )
     except urllib.error.HTTPError as e:
-        loc = e.headers.get("Location")
-        print("status:", e.code)
-        if loc:
-            print("LOCATION:", loc)
-        else:
-            print("body:", e.read().decode()[:200])
+        loc = e.headers.get("Location") if e.headers is not None else None
+        status_code = int(e.code)
+        if 300 <= status_code < 400 and loc:
+            return _emit_result(
+                args.json,
+                ok=True,
+                client_id=client_id,
+                status=status_code,
+                location=loc,
+            )
+        try:
+            body_preview = e.read().decode("utf-8", errors="replace").strip()[:200]
+        except Exception:
+            body_preview = ""
+        err_msg = f"HTTP {status_code}" + (f": {body_preview}" if body_preview else "")
+        return _emit_result(
+            args.json,
+            ok=False,
+            client_id=client_id,
+            status=status_code,
+            location=loc,
+            error=err_msg,
+            body_preview=body_preview or None,
+        )
+    except (urllib.error.URLError, OSError, TimeoutError) as exc:
+        reason = getattr(exc, "reason", exc)
+        return _emit_result(
+            args.json,
+            ok=False,
+            client_id=client_id,
+            error=f"request to {base_url}/oauth/authorize failed: {reason}",
+        )
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

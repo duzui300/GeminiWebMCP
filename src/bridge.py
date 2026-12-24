@@ -13,7 +13,7 @@ import os
 import signal
 import sys
 import threading
-from typing import Set
+from typing import Optional, Sequence, Set
 
 try:
     from bridge_pkg import (
@@ -32,6 +32,7 @@ try:
         get_default_config, hash_session_id, is_tool_allowed, mcp_registry, register_facade,
         resolve_child_cmd, rewrite_and_check_tool_call, summarize_jsonrpc_messages,
     )
+    from bridge_pkg import cli as _cli
 except ImportError:
     from .bridge_pkg import (  # type: ignore[no-redef]
         AggregatedRouter, BridgeConfig, BridgeHandler, BridgeServer, BundlePoolConfig,
@@ -49,6 +50,7 @@ except ImportError:
         get_default_config, hash_session_id, is_tool_allowed, mcp_registry, register_facade,
         resolve_child_cmd, rewrite_and_check_tool_call, summarize_jsonrpc_messages,
     )
+    from .bridge_pkg import cli as _cli  # type: ignore[no-redef]
 
 _CONFIG: BridgeConfig = get_default_config()
 
@@ -83,8 +85,16 @@ _LOG_BUFFER: LogRingBuffer = DEFAULT_LOG_BUFFER
 register_facade(sys.modules[__name__])
 
 
-def main() -> None:
+def main(argv: Optional[Sequence[str]] = None) -> int:
     """Run the stdio-to-Streamable-HTTP MCP bridge service."""
+    args = _cli.build_parser().parse_args(argv)
+    if args.check_config:
+        return _cli.emit_check_config(as_json=bool(args.json))
+    try:
+        BridgeConfig.from_env()
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
     _validate_bind_host(LISTEN_HOST)
     if LOG_FILE:
         log_fh = _RotatingLogStream(LOG_FILE, max_bytes=LOG_MAX_BYTES)
@@ -98,7 +108,6 @@ def main() -> None:
         bridge_token=bridge_token,
         registry=pool_registry,
     )
-
     shutdown_event = threading.Event()
     shutdown_triggered = False
 
@@ -122,7 +131,6 @@ def main() -> None:
         except (ValueError, OSError):
             pass
 
-    # Pre-warm slot 0 asynchronously only for servers configured with prewarm enabled.
     threading.Thread(target=pool_registry.prewarm_configured, daemon=True).start()
     _log(
         f"listening on {LISTEN_HOST}:{LISTEN_PORT}{MCP_PATH} "
@@ -133,7 +141,8 @@ def main() -> None:
         srv.serve_forever()
     finally:
         pool_registry.stop_all()
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

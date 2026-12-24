@@ -491,7 +491,8 @@ class HelperSecurityTests(unittest.TestCase):
                 # 1) Normal 302 redirect response prints client_id and LOCATION
                 buf = io.StringIO()
                 with mock.patch("sys.stdout", buf):
-                    approve_latest.main()
+                    rc = approve_latest.main([])
+                self.assertEqual(rc, 0)
                 out = buf.getvalue()
                 self.assertIn("client_id: mcp_cli_test1", out)
                 self.assertIn("status: 302", out)
@@ -504,30 +505,35 @@ class HelperSecurityTests(unittest.TestCase):
                 self.assertEqual(posted["scope"], ["mcp:read mcp:write"])
                 self.assertEqual(posted["resource"], ["https://test.example.ts.net/mcp"])
 
-                # 2) Error 403 without Location prints body
+                # 2) Error 403 without Location prints body and returns non-zero
                 mode["status"] = 403
                 buf = io.StringIO()
-                with mock.patch("sys.stdout", buf):
-                    approve_latest.main()
+                err_buf = io.StringIO()
+                with mock.patch("sys.stdout", buf), mock.patch("sys.stderr", err_buf):
+                    rc = approve_latest.main([])
+                self.assertEqual(rc, 1)
                 self.assertIn("status: 403", buf.getvalue())
                 self.assertIn("body: invalid owner code", buf.getvalue())
 
-                # 3) Unexpected 200 status prints UNEXPECTED STATUS
+                # 3) Unexpected 200 status prints UNEXPECTED STATUS and returns non-zero
                 mode["status"] = 200
                 buf = io.StringIO()
-                with mock.patch("sys.stdout", buf):
-                    approve_latest.main()
+                err_buf = io.StringIO()
+                with mock.patch("sys.stdout", buf), mock.patch("sys.stderr", err_buf):
+                    rc = approve_latest.main([])
+                self.assertEqual(rc, 1)
                 self.assertIn("UNEXPECTED STATUS 200", buf.getvalue())
 
-            # 4) Log with no matching authorize line raises SystemExit
+            # 4) Log with no matching authorize line returns non-zero
             empty_log = os.path.join(tmpdir, "empty.log")
             with open(empty_log, "w", encoding="utf-8") as f:
                 f.write("2026-12-23 10:00:00 127.0.0.1 GET /healthz HTTP/1.1 200 -\n")
             with mock.patch.object(approve_latest, "CONF", tmpdir), \
                  mock.patch.object(approve_latest, "LOG_FILE", empty_log), \
                  mock.patch.object(approve_latest, "BASE", base_url):
-                with self.assertRaises(SystemExit):
-                    approve_latest.main()
+                err_buf = io.StringIO()
+                with mock.patch("sys.stderr", err_buf):
+                    self.assertEqual(approve_latest.main([]), 1)
 
     def test_approve_redirect_env_int_validate_and_semaphore_error_release(self):
         """Cover _env_int, validate_location edge cases, and BoundedRedirectServer error semaphore release."""
@@ -560,12 +566,13 @@ class HelperSecurityTests(unittest.TestCase):
     def test_approve_redirect_main_valid_wrong_token_replay_and_invalid_location(self):
         """Exercise approve_redirect.main() Handler: wrong token 404, valid 302, replay 404, and invalid location."""
         with tempfile.TemporaryDirectory() as tmpdir:
-            # 1) Invalid location raises SystemExit
+            # 1) Invalid location returns non-zero exit code
             bad_loc = os.path.join(tmpdir, "bad_loc.txt")
             with open(bad_loc, "w", encoding="utf-8") as f:
                 f.write("http://insecure.example/cb\n")
-            with self.assertRaises(SystemExit):
-                approve_redirect.main([bad_loc, "0", "5"])
+            err_buf = io.StringIO()
+            with mock.patch("sys.stderr", err_buf):
+                self.assertEqual(approve_redirect.main([bad_loc, "0", "5"]), 1)
 
             # 2) Valid one-shot redirect + wrong token 404 + deterministic replay 404
             loc_file = os.path.join(tmpdir, "loc.txt")

@@ -191,7 +191,12 @@ class BridgeConfig:
         )
 
 
-_DEFAULT_CONFIG: BridgeConfig = BridgeConfig.from_env()
+_DEFAULT_CONFIG_ERROR: Optional[str] = None
+try:
+    _DEFAULT_CONFIG: BridgeConfig = BridgeConfig.from_env()
+except ValueError as _exc:
+    _DEFAULT_CONFIG_ERROR = str(_exc)
+    _DEFAULT_CONFIG = BridgeConfig.from_env(env={})
 _FACADE_MODULE: Optional[Any] = None
 
 DEFAULT_LOG_BUFFER: LogRingBuffer = LogRingBuffer(

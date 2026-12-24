@@ -12,7 +12,7 @@ import sys
 import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Callable, Dict, List, Optional, Tuple, Type
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Type
 
 try:
     from common.env import env_float as _env_float, env_int as _env_int
@@ -20,21 +20,12 @@ try:
     from common.http_server import BoundedThreadingHTTPServer
     from common.logging import LogRingBuffer, _RotatingLogStream
     from common.net import (
-        ct_eq as _ct_eq,
-        host_header_hostname as _host_header_hostname,
-        is_loopback_host as _is_loopback_bind,
+        ct_eq as _ct_eq, host_header_hostname as _host_header_hostname, is_loopback_host as _is_loopback_bind,
     )
     from proxy import (
-        config as _config,
-        errors as _errors,
-        internal_api as _internal_api,
-        log_summary as _log_summary,
-        mcp_proxy as _mcp_proxy,
-        oauth as _oauth,
-        origin as _origin,
-        routing as _routing,
-        security as _security,
-        store as _store,
+        cli as _cli, config as _config, errors as _errors, internal_api as _internal_api,
+        log_summary as _log_summary, mcp_proxy as _mcp_proxy, oauth as _oauth,
+        origin as _origin, routing as _routing, security as _security, store as _store,
     )
 except ImportError:
     from .common.env import env_float as _env_float, env_int as _env_int  # type: ignore[no-redef]
@@ -42,26 +33,22 @@ except ImportError:
     from .common.http_server import BoundedThreadingHTTPServer  # type: ignore[no-redef]
     from .common.logging import LogRingBuffer, _RotatingLogStream  # type: ignore[no-redef]
     from .common.net import (  # type: ignore[no-redef]
-        ct_eq as _ct_eq,
-        host_header_hostname as _host_header_hostname,
-        is_loopback_host as _is_loopback_bind,
+        ct_eq as _ct_eq, host_header_hostname as _host_header_hostname, is_loopback_host as _is_loopback_bind,
     )
     from .proxy import (  # type: ignore[no-redef]
-        config as _config,
-        errors as _errors,
-        internal_api as _internal_api,
-        log_summary as _log_summary,
-        mcp_proxy as _mcp_proxy,
-        oauth as _oauth,
-        origin as _origin,
-        routing as _routing,
-        security as _security,
-        store as _store,
+        cli as _cli, config as _config, errors as _errors, internal_api as _internal_api,
+        log_summary as _log_summary, mcp_proxy as _mcp_proxy, oauth as _oauth,
+        origin as _origin, routing as _routing, security as _security, store as _store,
     )
 
 # Refresh config and reset mutable caches on import / importlib.reload(server).
 _config.bind_facade(None)
-_config.reload_config()
+_CONFIG_LOAD_ERROR: Optional[str] = None
+try:
+    _config.reload_config()
+except ValueError as _exc:
+    _CONFIG_LOAD_ERROR = str(_exc)
+    _config.reload_config(env={})
 _store.reset_state()
 _security.reset_state()
 globals().update(_config.current_config())
@@ -213,7 +200,14 @@ class ProxyServer(BoundedThreadingHTTPServer):
             raise
 
 
-def main() -> None:
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = _cli.build_parser().parse_args(argv)
+    if args.check_config:
+        return _cli.emit_check_config(as_json=bool(args.json))
+    if _CONFIG_LOAD_ERROR is not None:
+        print(f"Error: {_CONFIG_LOAD_ERROR}", file=sys.stderr)
+        return 1
+
     listen_host = str(_config.get_setting("LISTEN_HOST"))
     listen_port = int(_config.get_setting("LISTEN_PORT"))
     _security._validate_bind_host(listen_host)
@@ -242,7 +236,8 @@ def main() -> None:
         f"{_config.get_setting('UPSTREAM_PATH')}"
     )
     srv.serve_forever()
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
