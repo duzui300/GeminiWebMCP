@@ -19,6 +19,8 @@ verify). This helper avoids transcription entirely:
 
 Usage: approve_redirect.py [location_file] [port] [ttl_seconds]
 """
+from __future__ import annotations
+
 import argparse
 import hmac
 import json
@@ -28,6 +30,7 @@ import sys
 import threading
 import urllib.parse
 from http.server import BaseHTTPRequestHandler
+from typing import Any, Optional, Sequence, Tuple, Type
 
 try:
     from common.env import env_int as _common_env_int
@@ -40,7 +43,7 @@ except ImportError:
 CLIENT_SOCKET_TIMEOUT = float(os.environ.get("MCP_CLIENT_TIMEOUT", "30"))
 
 
-def _env_int(name, default, minimum=1):
+def _env_int(name: str, default: int, minimum: int = 1) -> int:
     return _common_env_int(name, default, minimum=minimum, on_invalid="default")
 
 
@@ -48,12 +51,17 @@ MAX_CONNECTIONS = _env_int("MCP_MAX_CONNECTIONS", 32, minimum=1)
 
 
 class BoundedRedirectServer(BoundedThreadingHTTPServer):
-    def __init__(self, server_address, handler_cls, max_connections=None):
+    def __init__(
+        self,
+        server_address: Tuple[str, int],
+        handler_cls: Type[Any],
+        max_connections: Optional[int] = None,
+    ) -> None:
         cap = MAX_CONNECTIONS if max_connections is None else max(1, int(max_connections))
         super().__init__(server_address, handler_cls, max_connections=cap)
 
 
-def validate_location(location):
+def validate_location(location: object) -> bool:
     """Return True iff location is a safe, well-formed https URL with a hostname."""
     if not isinstance(location, str) or not location or "\\" in location:
         return False
@@ -69,7 +77,7 @@ def validate_location(location):
     return u.scheme == "https" and bool(u.hostname)
 
 
-def _build_parser():
+def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="approve_redirect.py",
         description="Serve an OAuth approval redirect Location behind a short one-shot token URL.",
@@ -100,7 +108,7 @@ def _build_parser():
     return parser
 
 
-def _emit_error(as_json, message):
+def _emit_error(as_json: bool, message: str) -> int:
     if as_json:
         print(json.dumps({"ok": False, "error": message}, indent=2), flush=True)
     else:
@@ -108,7 +116,7 @@ def _emit_error(as_json, message):
     return 1
 
 
-def main(argv=None):
+def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
 
@@ -142,12 +150,12 @@ def main(argv=None):
     served = False
 
     class Handler(BaseHTTPRequestHandler):
-        def setup(self):
+        def setup(self) -> None:
             super().setup()
             if CLIENT_SOCKET_TIMEOUT > 0:
                 self.connection.settimeout(CLIENT_SOCKET_TIMEOUT)
 
-        def do_GET(self):
+        def do_GET(self) -> None:
             nonlocal served
             matched = False
             if hmac.compare_digest(
@@ -171,7 +179,7 @@ def main(argv=None):
                 self.send_header("Content-Length", "0")
                 self.end_headers()
 
-        def log_message(self, *args):
+        def log_message(self, *args: Any) -> None:
             pass
 
     try:

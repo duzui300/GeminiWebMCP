@@ -135,6 +135,8 @@ jobs:
               raise SystemExit(1)
           print(f"Stdlib-only check OK: {len(targets)} files")
           PY
+      - name: Stdlib AST typing coverage gate (src/)
+        run: python -m unittest tests/test_typing_coverage.py -v
       - name: Python 3.9 unit tests
         run: python -m unittest discover -s tests -p "test_*.py" -v
 
