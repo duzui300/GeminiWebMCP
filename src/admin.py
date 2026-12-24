@@ -292,6 +292,13 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(body)
 
+    def _send_no_content(self) -> None:
+        self.send_response(204)
+        for k, v in _SECURITY_HEADERS:
+            self.send_header(k, v)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def _send_json(
         self,
         status: int,
@@ -360,6 +367,11 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
             path = parsed.path
         except ValueError:
             return self._send_json(400, {"error": "invalid_request"})
+
+        if path == "/favicon.ico":
+            if self.command not in ("GET", "HEAD"):
+                return self._send_json(405, {"error": "method_not_allowed"})
+            return self._send_no_content()
 
         if path in _STATIC_FILES:
             if self.command not in ("GET", "HEAD"):

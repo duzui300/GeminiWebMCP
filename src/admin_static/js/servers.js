@@ -277,7 +277,7 @@ function collectServerFormPayload() {
   const description = $("srv-description").value.trim();
   const rawPoolSize = $("srv-pool-size").value.trim();
   const rawIdleTtl = $("srv-idle-ttl").value.trim();
-  const pool_size = rawPoolSize === "" ? 4 : Number(rawPoolSize);
+  const pool_size = rawPoolSize === "" ? 8 : Number(rawPoolSize);
   const idle_ttl = rawIdleTtl === "" ? 0 : Number(rawIdleTtl);
   const host_alias = $("srv-host-alias").value.trim() || null;
   const session_isolation = $("srv-session-isolation").value || "shared";
@@ -416,7 +416,7 @@ export function populateServerForm(srv) {
   $("srv-args").value = (srv.args || []).join("\n");
   $("srv-cwd").value = srv.cwd || "";
   $("srv-description").value = srv.description || "";
-  $("srv-pool-size").value = String(srv.pool_size || 4);
+  $("srv-pool-size").value = String(srv.pool_size || 8);
   $("srv-idle-ttl").value = String(srv.idle_ttl !== undefined ? srv.idle_ttl : 300);
   $("srv-host-alias").value = srv.host_alias || "";
   $("srv-session-isolation").value = srv.session_isolation || srv.isolation || "shared";
@@ -444,7 +444,7 @@ export function resetServerForm() {
   $("srv-args").value = "";
   $("srv-cwd").value = "";
   $("srv-description").value = "";
-  $("srv-pool-size").value = "4";
+  $("srv-pool-size").value = "8";
   $("srv-idle-ttl").value = "300";
   $("srv-host-alias").value = "";
   $("srv-session-isolation").value = "shared";

@@ -164,7 +164,7 @@
         </div>
       </section>
 
-      <!-- Right Pane: 4 Administration Tabs -->
+      <!-- Right Pane: 5 Administration Tabs -->
       <section class="pane pane-right" aria-label="Administration Console">
         <div class="tab-bar-wrap" id="tab-bar-wrap">
           <nav class="tab-bar" id="admin-tab-bar" role="tablist" aria-label="Administration Tabs">
@@ -480,7 +480,7 @@
               </div>
               <div class="form-group">
                 <label class="field-label mono" for="srv-pool-size">Pool Size</label>
-                <input id="srv-pool-size" type="number" min="1" max="64" value="4" class="input-field mono" aria-describedby="err-srv-pool-size">
+                <input id="srv-pool-size" type="number" min="1" max="64" value="8" class="input-field mono" aria-describedby="err-srv-pool-size">
                 <div id="err-srv-pool-size" class="field-error hidden mono" role="alert"></div>
               </div>
               <div class="form-group">
@@ -625,8 +625,8 @@
           <div class="card-panel tester-controls">
             <div class="form-grid">
               <div class="form-group">
-                <label class="field-label mono" for="tester-target">Target Service</label>
-                <div class="segmented" role="group" aria-label="Test Target">
+                <span id="tester-target-label" class="field-label mono">Target Service</span>
+                <div class="segmented" role="group" aria-labelledby="tester-target-label">
                   <button class="seg-btn active mono" data-test-target="bridge" aria-pressed="true" type="button">Local Bridge :8010</button>
                   <button class="seg-btn mono" data-test-target="proxy" aria-pressed="false" type="button">Local Proxy :8020</button>
                 </div>
@@ -739,7 +739,7 @@
           <div id="diag-context-warnings" class="diag-context-warnings hidden mono" role="status"></div>
 
           <div id="diag-groups-container" class="diag-groups-grid">
-            <div class="empty-cell mono">Click "Run Diagnostics" to run all 12 setup readiness checks.</div>
+            <div class="empty-cell mono">Click "Run Diagnostics" to run all 15 setup readiness checks.</div>
           </div>
         </div>
       </section>

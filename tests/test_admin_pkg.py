@@ -959,6 +959,117 @@ class TestWave8CDiagnosticsAndTesterHints(unittest.TestCase):
         self.assertIn("Input Schema", res_rpc["hint"])
         self.assertNotIn(secret, json.dumps(res_rpc))
 
+    def test_diagnostics_check_metadata_covers_all_doctor_checks(self):
+        import doctor as doctor_mod
+
+        def fake_http_get(url, timeout):
+            return 200, b'{"ok":true}', None
+
+        report = doctor_mod.run_diagnostics(
+            conf_dir=self.conf_dir,
+            local_only=True,
+            local_http_get_fn=fake_http_get,
+            remote_http_get_fn=fake_http_get,
+        )
+        emitted_ids = [c["id"] for c in report.get("checks", [])]
+        self.assertGreaterEqual(len(emitted_ids), 15)
+
+        valid_categories = {cat_id for cat_id, _ in diagnostics_service._CATEGORY_ORDER}
+        missing = [cid for cid in emitted_ids if cid not in diagnostics_service._CHECK_METADATA]
+        self.assertEqual(missing, [], f"Doctor check IDs missing from _CHECK_METADATA: {missing}")
+
+        for cid in emitted_ids:
+            category, label = diagnostics_service._CHECK_METADATA[cid]
+            self.assertIn(category, valid_categories)
+            self.assertTrue(label.strip())
+
+        self.assertEqual(
+            diagnostics_service._CHECK_METADATA["virtual_bundles"],
+            ("runtime_registry", "Virtual Bundles"),
+        )
+        self.assertEqual(
+            diagnostics_service._CHECK_METADATA["gemini_multi_mcp_readiness"],
+            ("public_exposure", "Gemini Web Multi-MCP Readiness"),
+        )
+        self.assertEqual(
+            diagnostics_service._CHECK_METADATA["subdomain_oauth_metadata"],
+            ("public_exposure", "Subdomain OAuth Metadata"),
+        )
+
+    def test_mcp_tester_structured_hints_preserved_and_redacted(self):
+        secret = "tok_structured_hint_secret_xyz789"
+
+        # 1. JSON-RPC error.data.hint (e.g. Bridge -32004 exclusive_pool_exhausted on HTTP 503)
+        def pool_exhausted_http(*args, **kwargs):
+            body = json.dumps({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "error": {
+                    "code": -32004,
+                    "message": "exclusive pool exhausted",
+                    "data": {
+                        "reason": "exclusive_pool_exhausted",
+                        "hint": f"Close an existing session (DELETE) or increase pool.pool_size (secret={secret})",
+                        "retryable": True,
+                    },
+                },
+            }).encode("utf-8")
+            return 503, {"Content-Type": "application/json"}, body, None
+
+        st, res_pool = mcp_tester.run_mcp_test(
+            {"target": "bridge", "server_id": "alpha"},
+            bridge_port=8010,
+            proxy_port=8020,
+            bridge_token="btok",
+            master_bearer="mb",
+            known_secrets=(secret,),
+            http_request=pool_exhausted_http,
+        )
+        self.assertEqual(st, 200)
+        self.assertFalse(res_pool["ok"])
+        self.assertIn("Close an existing session (DELETE) or increase pool.pool_size", res_pool["hint"])
+        self.assertIn("[REDACTED]", res_pool["hint"])
+        self.assertNotIn(secret, json.dumps(res_pool))
+
+        # 2. HTTP JSON top-level hint (e.g. Proxy HTTP 401/429 canonical error payload)
+        def proxy_http_hint(*args, **kwargs):
+            body = json.dumps({
+                "error": "too_many_requests",
+                "error_description": "Rate limit exceeded.",
+                "hint": f"Wait for Retry-After before retrying with token {secret}.",
+                "retryable": True,
+            }).encode("utf-8")
+            return 429, {"Content-Type": "application/json"}, body, None
+
+        st, res_http = mcp_tester.run_mcp_test(
+            {"target": "proxy", "server_id": "alpha"},
+            bridge_port=8010,
+            proxy_port=8020,
+            bridge_token="btok",
+            master_bearer="mb",
+            known_secrets=(secret,),
+            http_request=proxy_http_hint,
+        )
+        self.assertEqual(st, 200)
+        self.assertFalse(res_http["ok"])
+        self.assertIn("Wait for Retry-After before retrying", res_http["hint"])
+        self.assertIn("[REDACTED]", res_http["hint"])
+        self.assertNotIn(secret, json.dumps(res_http))
+
+        # 3. Blank/whitespace structured hint falls back to heuristic hint
+        fallback_hint = mcp_tester.build_step_hint(
+            step_name="initialize",
+            target="proxy",
+            target_port=8020,
+            mcp_path="/mcp/alpha",
+            status=401,
+            err_msg=None,
+            parsed_resp={"error": "unauthorized", "hint": "   "},
+            known_secrets=(secret,),
+        )
+        self.assertIsNotNone(fallback_hint)
+        self.assertIn("Authentication rejected (HTTP 401)", fallback_hint)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -573,6 +573,61 @@ class TestAdminServer(unittest.TestCase):
             status, _, _ = self._req("GET", "/api/auth/session", headers={hdr: "1.2.3.4"})
             self.assertEqual(status, 403, f"Header {hdr} should be rejected")
 
+    def test_favicon_returns_204_with_security_headers_and_enforces_boundary(self):
+        for method in ("GET", "HEAD"):
+            status, hdrs, body = self._req(method, "/favicon.ico")
+            self.assertEqual(status, 204, f"{method} /favicon.ico should return 204")
+            self.assertEqual(body, b"")
+            self.assertEqual(hdrs.get("content-length"), "0")
+            self.assertEqual(hdrs.get("content-security-policy"), "default-src 'self'")
+            self.assertEqual(hdrs.get("x-frame-options"), "DENY")
+            self.assertEqual(hdrs.get("x-content-type-options"), "nosniff")
+            self.assertEqual(hdrs.get("referrer-policy"), "no-referrer")
+            self.assertEqual(hdrs.get("cache-control"), "no-store")
+
+        # Non-GET/HEAD rejected with 405
+        status, _, _ = self._req(
+            "POST",
+            "/favicon.ico",
+            headers={"Origin": f"http://127.0.0.1:{self.admin_port}"},
+        )
+        self.assertEqual(status, 405)
+
+        # Non-loopback Host rejected with 403
+        status, _, _ = self._req("GET", "/favicon.ico", headers={"Host": "evil.example.com:8030"})
+        self.assertEqual(status, 403)
+
+        # Forwarding headers rejected with 403
+        for hdr in ("X-Forwarded-For", "X-Forwarded-Host", "CF-Connecting-IP", "Forwarded"):
+            status, _, _ = self._req("GET", "/favicon.ico", headers={hdr: "1.2.3.4"})
+            self.assertEqual(status, 403, f"Header {hdr} should be rejected on /favicon.ico")
+
+    def test_wave11_static_gui_consistency_contracts(self):
+        static_dir = os.path.join(_SRC_DIR, "admin_static")
+        with open(os.path.join(static_dir, "index.html"), "r", encoding="utf-8") as f:
+            html = f.read()
+        with open(os.path.join(static_dir, "js", "servers.js"), "r", encoding="utf-8") as f:
+            servers_js = f.read()
+        with open(os.path.join(static_dir, "js", "logs.js"), "r", encoding="utf-8") as f:
+            logs_js = f.read()
+
+        # Pool size defaults aligned to 8
+        self.assertIn('id="srv-pool-size" type="number" min="1" max="64" value="8"', html)
+        self.assertIn('rawPoolSize === "" ? 8 : Number(rawPoolSize)', servers_js)
+        self.assertIn('$("srv-pool-size").value = "8";', servers_js)
+
+        # Broken tester-target label fixed & stale counts/comments updated
+        self.assertNotIn('for="tester-target"', html)
+        self.assertIn('<span id="tester-target-label" class="field-label mono">Target Service</span>', html)
+        self.assertIn('aria-labelledby="tester-target-label"', html)
+        self.assertIn("all 15 setup readiness checks", html)
+        self.assertIn("<!-- Right Pane: 5 Administration Tabs -->", html)
+
+        # Bridge fault-log filter checks worker[<slot>], worker=<slot>, and slot <slot>
+        self.assertIn("worker[${slotNum}]", logs_js)
+        self.assertIn("worker=${slotNum}", logs_js)
+        self.assertIn("slot ${slotNum}", logs_js)
+
     def test_auth_origin_and_csrf_enforcement(self):
         # Unauthenticated API returns 401
         status, _, _ = self._req("GET", "/api/overview")

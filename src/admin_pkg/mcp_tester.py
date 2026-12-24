@@ -125,6 +125,22 @@ def build_step_hint(
     known_secrets: Sequence[str],
 ) -> Optional[str]:
     """Return a concise, redacted recovery hint for a failed MCP lifecycle step."""
+    structured_hint: Optional[str] = None
+    if isinstance(parsed_resp, dict):
+        rpc_err = parsed_resp.get("error")
+        if isinstance(rpc_err, dict):
+            err_data = rpc_err.get("data")
+            if isinstance(err_data, dict):
+                candidate = err_data.get("hint")
+                if isinstance(candidate, str) and candidate.strip():
+                    structured_hint = candidate.strip()
+        if structured_hint is None:
+            candidate = parsed_resp.get("hint")
+            if isinstance(candidate, str) and candidate.strip():
+                structured_hint = candidate.strip()
+    if structured_hint:
+        return redact_text(structured_hint, extra_secrets=known_secrets)
+
     target_label = f"Local Proxy :{target_port}" if target == "proxy" else f"Local Bridge :{target_port}"
     start_cmd = "python3 src/server.py" if target == "proxy" else "python3 src/bridge.py"
 
