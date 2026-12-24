@@ -2,6 +2,15 @@ import { state, $, SVG_NS } from "./state.js";
 import { apiFetch } from "./api.js";
 import { updateTesterEndpointPreview } from "./tester.js";
 
+const OUTER_RING_RADIUS = 160;
+const OUTER_CIRC = 2 * Math.PI * OUTER_RING_RADIUS;
+
+let tabActivator = null;
+
+export function setTabActivator(fn) {
+  tabActivator = typeof fn === "function" ? fn : null;
+}
+
 export async function loadOverview() {
   const res = await apiFetch("/api/overview");
   if (!res.ok || !res.data) return;
@@ -14,21 +23,53 @@ export async function loadOverview() {
 
 export function renderTopBar(ov) {
   const iso = ov.isolation || {};
-  $("badge-admin-text").textContent = `SEALED ${iso.admin_bind || "127.0.0.1:8030"} Local Only`;
-  const proxyPort = (iso.proxy_bind || "127.0.0.1:8020").split(":").pop();
-  const bridgePort = (iso.bridge_bind || "127.0.0.1:8010").split(":").pop();
+  const adminBind = iso.admin_bind || "127.0.0.1:8030";
+  const proxyBind = iso.proxy_bind || "127.0.0.1:8020";
+  const bridgeBind = iso.bridge_bind || "127.0.0.1:8010";
+  const adminPort = adminBind.split(":").pop();
+  const proxyPort = proxyBind.split(":").pop();
+  const bridgePort = bridgeBind.split(":").pop();
+
+  $("badge-admin-text").textContent = `SEALED :${adminPort}`;
+  const adminBadge = $("badge-admin-sealed");
+  if (adminBadge) {
+    adminBadge.title = `SEALED ${adminBind} Local Only`;
+  }
 
   $("badge-proxy-text").textContent = iso.proxy_reachable
-    ? `Port ${proxyPort} Tunnel Isolated`
-    : `Port ${proxyPort} Offline`;
+    ? `${proxyPort} ISOLATED`
+    : `${proxyPort} OFFLINE`;
+  const proxyBadge = $("badge-tunnel-isolated");
+  if (proxyBadge) {
+    proxyBadge.title = iso.proxy_reachable
+      ? `Port ${proxyPort} Tunnel Isolated (${proxyBind})`
+      : `Port ${proxyPort} Offline (${proxyBind})`;
+  }
   const dotProxy = $("dot-proxy");
   dotProxy.className = "badge-dot " + (iso.proxy_reachable ? "dot-brass" : "dot-eclipse");
 
   $("badge-bridge-text").textContent = iso.bridge_reachable
-    ? `BRIDGE :${bridgePort} OK`
-    : `BRIDGE :${bridgePort} OFFLINE`;
+    ? `${bridgePort} OK`
+    : `${bridgePort} OFFLINE`;
+  const bridgeBadge = $("badge-bridge-health");
+  if (bridgeBadge) {
+    bridgeBadge.title = iso.bridge_reachable
+      ? `BRIDGE ${bridgeBind} SEALED`
+      : `BRIDGE ${bridgeBind} OFFLINE`;
+  }
   const dotBridge = $("dot-bridge");
   dotBridge.className = "badge-dot " + (iso.bridge_reachable ? "dot-brass" : "dot-eclipse");
+
+  // Mobile/widget aggregate health summary button
+  const faultCount = (iso.proxy_reachable ? 0 : 1) + (iso.bridge_reachable ? 0 : 1);
+  const summaryDot = $("status-summary-dot");
+  const summaryText = $("status-summary-text");
+  if (summaryDot) {
+    summaryDot.className = "badge-dot " + (faultCount === 0 ? "dot-brass" : "dot-eclipse");
+  }
+  if (summaryText) {
+    summaryText.textContent = faultCount === 0 ? "ALL OK" : `${faultCount} FAULT${faultCount > 1 ? "S" : ""}`;
+  }
 
   // Populate server selector
   const switcher = $("mcp-switcher");
@@ -73,6 +114,153 @@ export function getSelectedServerHealth(ov) {
   return bridge;
 }
 
+export function updateOuterOAuthArc(ov = state.overview) {
+  if (!ov) return;
+  const iso = ov.isolation || {};
+  const oauth = ov.oauth || {};
+  const outerArc = $("ring-outer-arc");
+  const outerSub = $("svg-outer-sublabel");
+  if (!outerArc || !outerSub) return;
+
+  outerArc.setAttribute("stroke-dasharray", `${OUTER_CIRC.toFixed(2)} ${OUTER_CIRC.toFixed(2)}`);
+
+  const pendingCount = oauth.pending_count || 0;
+  if (!iso.proxy_reachable) {
+    outerArc.setAttribute("stroke", "#DC2626");
+    outerArc.setAttribute("stroke-dashoffset", (OUTER_CIRC * 0.88).toFixed(2));
+    outerArc.classList.add("is-offline");
+    outerSub.setAttribute("fill", "#DC2626");
+    outerSub.textContent = `PROXY OFFLINE · ${pendingCount} PENDING (STORE)`;
+    return;
+  }
+
+  outerArc.classList.remove("is-offline");
+  if (pendingCount > 0) {
+    outerArc.setAttribute("stroke", "#D4AF37");
+    outerSub.setAttribute("fill", "#F2CA50");
+    const earliestExp = oauth.earliest_pending_expires_at;
+    if (typeof earliestExp === "number" && earliestExp > 0) {
+      const ttl = Math.max(1, Number(oauth.pending_ttl_seconds) || 300);
+      const remaining = Math.max(0, Math.ceil(earliestExp - Date.now() / 1000));
+      const fraction = remaining === 0 ? 0 : Math.min(1, Math.max(0.03, remaining / ttl));
+      const offset = OUTER_CIRC * (1 - fraction);
+      outerArc.setAttribute("stroke-dashoffset", offset.toFixed(2));
+      outerSub.textContent = remaining === 0
+        ? `COVENANT ACTIVE · ${pendingCount} PENDING · EXPIRED`
+        : `COVENANT ACTIVE · ${pendingCount} PENDING · ${remaining}s`;
+    } else {
+      outerArc.setAttribute("stroke-dashoffset", (OUTER_CIRC * 0.2).toFixed(2));
+      outerSub.textContent = `COVENANT ACTIVE · ${pendingCount} PENDING`;
+    }
+  } else {
+    outerArc.setAttribute("stroke", "#D4AF37");
+    outerArc.setAttribute("stroke-dashoffset", (OUTER_CIRC * 0.5).toFixed(2));
+    outerSub.setAttribute("fill", "#D4AF37");
+    outerSub.textContent = `PROXY SEALED · ${oauth.tokens_count || 0} TOKENS`;
+  }
+}
+
+export function startDialTimer() {
+  stopDialTimer();
+  state.dialTimer = setInterval(() => {
+    if (state.overview && state.overview.oauth && (state.overview.oauth.pending_count || 0) > 0) {
+      updateOuterOAuthArc(state.overview);
+    }
+  }, 1000);
+}
+
+export function stopDialTimer() {
+  if (state.dialTimer) {
+    clearInterval(state.dialTimer);
+    state.dialTimer = null;
+  }
+}
+
+function setWorkerRowHover(slot, hovered) {
+  const tbody = $("workers-tbody");
+  if (!tbody) return;
+  const row = tbody.querySelector(`tr[data-slot="${slot}"]`);
+  if (row) {
+    row.classList.toggle("is-hovered", hovered);
+  }
+}
+
+export function selectWorkerSlot(slot, { scrollIntoView = true } = {}) {
+  state.selectedWorkerSlot = slot;
+
+  const workersGroup = $("svg-worker-runes");
+  if (workersGroup) {
+    workersGroup.querySelectorAll(".worker-rune").forEach((g) => {
+      g.classList.toggle("is-selected", Number(g.dataset.slot) === slot);
+    });
+  }
+
+  if (state.activeTab !== "workers" && tabActivator) {
+    tabActivator("workers");
+  }
+
+  const tbody = $("workers-tbody");
+  if (tbody) {
+    let targetRow = null;
+    tbody.querySelectorAll("tr[data-slot]").forEach((tr) => {
+      const isMatch = Number(tr.dataset.slot) === slot;
+      tr.classList.toggle("is-selected", isMatch);
+      if (isMatch) targetRow = tr;
+    });
+    if (targetRow && scrollIntoView) {
+      const reduced = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      targetRow.scrollIntoView({ behavior: reduced ? "auto" : "smooth", block: "nearest" });
+    }
+  }
+}
+
+function createWorkerRuneElement(slot) {
+  const g = document.createElementNS(SVG_NS, "g");
+  g.setAttribute("class", "worker-rune");
+  g.setAttribute("tabindex", "0");
+  g.setAttribute("role", "button");
+  g.dataset.slot = String(slot);
+
+  const titleEl = document.createElementNS(SVG_NS, "title");
+  g.appendChild(titleEl);
+
+  const ring = document.createElementNS(SVG_NS, "circle");
+  ring.setAttribute("class", "worker-rune-ring");
+  ring.setAttribute("cx", "0");
+  ring.setAttribute("cy", "0");
+  ring.setAttribute("r", "14");
+  ring.setAttribute("fill", "rgba(212, 175, 55, 0.12)");
+  ring.setAttribute("stroke", "#F2CA50");
+  ring.setAttribute("stroke-width", "1.2");
+  ring.setAttribute("stroke-dasharray", "3 2");
+  g.appendChild(ring);
+
+  const poly = document.createElementNS(SVG_NS, "polygon");
+  poly.setAttribute("class", "worker-rune-poly");
+  g.appendChild(poly);
+
+  const label = document.createElementNS(SVG_NS, "text");
+  label.setAttribute("x", "0");
+  label.setAttribute("text-anchor", "middle");
+  label.setAttribute("class", "svg-rune-label");
+  g.appendChild(label);
+
+  const activate = () => selectWorkerSlot(Number(g.dataset.slot), { scrollIntoView: true });
+  g.addEventListener("click", activate);
+  g.addEventListener("keydown", (evt) => {
+    if (evt.key === "Enter" || evt.key === " ") {
+      evt.preventDefault();
+      activate();
+    }
+  });
+  g.addEventListener("mouseenter", () => setWorkerRowHover(Number(g.dataset.slot), true));
+  g.addEventListener("mouseleave", () => setWorkerRowHover(Number(g.dataset.slot), false));
+  g.addEventListener("focus", () => setWorkerRowHover(Number(g.dataset.slot), true));
+  g.addEventListener("blur", () => setWorkerRowHover(Number(g.dataset.slot), false));
+
+  return g;
+}
+
 export function renderAstrolabe(ov) {
   $("telemetry-epoch").textContent = `EPOCH ${ov.epoch || "—"}`;
   const iso = ov.isolation || {};
@@ -83,24 +271,7 @@ export function renderAstrolabe(ov) {
   const bridgeAddr = iso.bridge_bind || "127.0.0.1:8010";
   $("svg-outer-label").textContent = `${proxyPort} · OAUTH GATEWAY`;
 
-  const outerArc = $("ring-outer-arc");
-  const outerSub = $("svg-outer-sublabel");
-  if (!iso.proxy_reachable) {
-    outerArc.setAttribute("stroke", "#DC2626");
-    outerArc.setAttribute("stroke-dasharray", "120 1005");
-    outerSub.setAttribute("fill", "#DC2626");
-    outerSub.textContent = `PROXY OFFLINE · ${oauth.pending_count || 0} PENDING (STORE)`;
-  } else if ((oauth.pending_count || 0) > 0) {
-    outerArc.setAttribute("stroke", "#D4AF37");
-    outerArc.setAttribute("stroke-dasharray", "820 1005");
-    outerSub.setAttribute("fill", "#F2CA50");
-    outerSub.textContent = `COVENANT ACTIVE · ${oauth.pending_count} PENDING`;
-  } else {
-    outerArc.setAttribute("stroke", "#D4AF37");
-    outerArc.setAttribute("stroke-dasharray", "502 1005");
-    outerSub.setAttribute("fill", "#D4AF37");
-    outerSub.textContent = `PROXY SEALED · ${oauth.tokens_count || 0} TOKENS`;
-  }
+  updateOuterOAuthArc(ov);
 
   // Highlight handshake nodes proportionally to clients/pending
   const nodes = $("svg-handshake-nodes").querySelectorAll("circle");
@@ -109,32 +280,47 @@ export function renderAstrolabe(ov) {
     if (!iso.proxy_reachable) {
       node.setAttribute("fill", "#2A0F12");
       node.setAttribute("stroke", "#DC2626");
+      node.classList.remove("is-active");
+      node.classList.add("is-offline");
     } else if (idx < activeNodes) {
       node.setAttribute("fill", "#D4AF37");
       node.setAttribute("stroke", "#F2CA50");
+      node.classList.add("is-active");
+      node.classList.remove("is-offline");
     } else {
       node.setAttribute("fill", "#12141A");
       node.setAttribute("stroke", "#4A4228");
+      node.classList.remove("is-active", "is-offline");
     }
   });
 
   // Inner ring (Bridge)
   const innerRing = $("ring-inner-base");
+  const innerGuide = $("ring-inner-guide");
   $("svg-core-addr").textContent = bridgeAddr;
   const coreState = $("svg-core-state");
   if (iso.bridge_reachable) {
     innerRing.setAttribute("stroke", "#D4AF37");
+    innerRing.classList.remove("is-offline");
+    if (innerGuide) innerGuide.classList.add("is-online");
     coreState.setAttribute("fill", "#D4AF37");
     coreState.textContent = "LOOPBACK SEALED";
   } else {
     innerRing.setAttribute("stroke", "#DC2626");
+    innerRing.classList.add("is-offline");
+    if (innerGuide) innerGuide.classList.remove("is-online");
     coreState.setAttribute("fill", "#DC2626");
     coreState.textContent = "ECLIPSE · OFFLINE";
   }
 
-  // Dynamic 0..N-1 worker satellite runes via polar coordinates
+  // Dynamic 0..N-1 worker satellite runes via keyed SVG DOM reconciliation
   const workersGroup = $("svg-worker-runes");
-  workersGroup.textContent = "";
+  const existingRunes = new Map();
+  Array.from(workersGroup.children).forEach((child) => {
+    if (child.dataset && child.dataset.slot !== undefined) {
+      existingRunes.set(child.dataset.slot, child);
+    }
+  });
 
   const workers = (srvHealth && Array.isArray(srvHealth.workers)) ? srvHealth.workers : [];
   const configuredSrv = (ov.servers || []).find((s) => s.id === state.selectedServerId);
@@ -143,8 +329,14 @@ export function renderAstrolabe(ov) {
 
   let busyCount = 0;
   const orbitRadius = 128;
+  const activeSlotKeys = new Set();
+
   for (let i = 0; i < count; i++) {
     const w = workers[i] || { slot: i, alive: false, initialized: false, in_flight: 0 };
+    const slotNum = w.slot !== undefined ? w.slot : i;
+    const slotKey = String(slotNum);
+    activeSlotKeys.add(slotKey);
+
     const isBusy = (w.in_flight || 0) > 0 || (w.active_streams || 0) > 0;
     const isFault = iso.bridge_reachable && w.pid && !w.alive;
     if (isBusy) busyCount += 1;
@@ -153,13 +345,24 @@ export function renderAstrolabe(ov) {
     const x = 200 + orbitRadius * Math.cos(angle);
     const y = 200 + orbitRadius * Math.sin(angle);
 
-    const g = document.createElementNS(SVG_NS, "g");
+    let g = existingRunes.get(slotKey);
+    if (!g) {
+      g = createWorkerRuneElement(slotNum);
+      workersGroup.appendChild(g);
+    }
+
     g.setAttribute("transform", `translate(${x.toFixed(1)}, ${y.toFixed(1)})`);
     if (isBusy) {
       g.setAttribute("filter", "url(#brass-glow)");
+    } else {
+      g.removeAttribute("filter");
     }
 
-    const poly = document.createElementNS(SVG_NS, "polygon");
+    g.classList.toggle("is-busy", isBusy && iso.bridge_reachable && !isFault);
+    g.classList.toggle("is-fault", Boolean(isFault || !iso.bridge_reachable));
+    g.classList.toggle("is-selected", state.selectedWorkerSlot === slotNum);
+
+    const poly = g.querySelector(".worker-rune-poly");
     const size = isBusy ? 10 : 8;
     poly.setAttribute("points", `0,-${size} ${size},0 0,${size} -${size},0`);
     if (isFault || !iso.bridge_reachable) {
@@ -179,13 +382,9 @@ export function renderAstrolabe(ov) {
       poly.setAttribute("stroke", "#4A4228");
       poly.setAttribute("stroke-width", "1.1");
     }
-    g.appendChild(poly);
 
-    const label = document.createElementNS(SVG_NS, "text");
-    label.setAttribute("x", "0");
+    const label = g.querySelector(".svg-rune-label");
     label.setAttribute("y", y < 200 ? "-14" : "20");
-    label.setAttribute("text-anchor", "middle");
-    label.setAttribute("class", "svg-rune-label");
     let statusLabel = "STANDBY";
     if (!iso.bridge_reachable) {
       statusLabel = "OFF";
@@ -203,10 +402,28 @@ export function renderAstrolabe(ov) {
       statusLabel = "COLD";
       label.setAttribute("fill", "#9CA3AF");
     }
-    label.textContent = `W${w.slot !== undefined ? w.slot : i}·${statusLabel}`;
-    g.appendChild(label);
-    workersGroup.appendChild(g);
+    const nextLabelText = `W${slotNum}·${statusLabel}`;
+    if (label.textContent !== nextLabelText) {
+      label.textContent = nextLabelText;
+    }
+
+    const pidText = w.pid ? `PID ${w.pid}` : "not spawned";
+    const inFlight = w.in_flight || 0;
+    const slotTag = `SLOT_${String(slotNum).padStart(2, "0")}`;
+    const infoText = `${slotTag} · ${statusLabel} · ${pidText} · ${inFlight} in-flight`;
+    g.setAttribute("aria-label", `Inspect ${infoText}`);
+    const titleEl = g.querySelector("title");
+    if (titleEl && titleEl.textContent !== infoText) {
+      titleEl.textContent = infoText;
+    }
   }
+
+  // Remove stale runes no longer in the pool
+  existingRunes.forEach((node, key) => {
+    if (!activeSlotKeys.has(key)) {
+      node.remove();
+    }
+  });
 
   // Bottom KPIs
   const activeSessions = (srvHealth && srvHealth.active_sessions) || 0;
@@ -247,12 +464,17 @@ export function renderWorkersAndSessions(ov) {
   } else {
     workers.forEach((w) => {
       const tr = document.createElement("tr");
+      const slotNum = w.slot !== undefined ? w.slot : 0;
+      tr.dataset.slot = String(slotNum);
+      if (state.selectedWorkerSlot === slotNum) {
+        tr.classList.add("is-selected");
+      }
       const isBusy = (w.in_flight || 0) > 0 || (w.active_streams || 0) > 0;
       const stateText = isBusy ? "BUSY" : (w.alive ? (w.initialized ? "IDLE" : "INIT") : "COLD");
       const pillClass = isBusy ? "state-pill is-busy" : ((!w.alive && w.pid) ? "state-pill is-error" : "state-pill");
 
       const cells = [
-        `SLOT_${String(w.slot).padStart(2, "0")}`,
+        `SLOT_${String(slotNum).padStart(2, "0")}`,
         w.pid ? String(w.pid) : "—",
         null, // state pill
         String(w.in_flight || 0),

@@ -24,6 +24,10 @@ export const state = {
   testResult: null,
   selectedStepIdx: 0,
   inspectorTab: "response",
+  selectedWorkerSlot: null,
+  dialTimer: null,
+  oauthCountdownTimer: null,
+  pendingActionsInFlight: new Map(),
 };
 
 export const $ = (id) => document.getElementById(id);

@@ -1,5 +1,5 @@
 import { state, $, MASKED_PLACEHOLDER } from "./state.js";
-import { apiFetch, showToast } from "./api.js";
+import { apiFetch, showToast, armOrConfirmAction } from "./api.js";
 import { loadOverview } from "./overview.js";
 
 export async function loadServers() {
@@ -78,7 +78,7 @@ export function renderServersList(data) {
     delBtn.type = "button";
     delBtn.className = "btn btn-eclipse-sm mono";
     delBtn.textContent = "Delete";
-    delBtn.addEventListener("click", () => deleteServer(srv.id));
+    delBtn.addEventListener("click", () => deleteServer(srv.id, delBtn));
 
     actions.appendChild(copyBtn);
     actions.appendChild(editBtn);
@@ -213,15 +213,27 @@ export async function saveServerForm(evt) {
   }
 }
 
-export async function deleteServer(id) {
-  const res = await apiFetch(`/api/servers/${encodeURIComponent(id)}`, { method: "DELETE" });
-  if (res.ok && res.data) {
-    showReloadBanner(res.data.reload, `Deleted /mcp/${id}`);
-    showToast(`Deleted /mcp/${id}`);
-    if (state.editingServerId === id) resetServerForm();
-    await Promise.all([loadServers(), loadOverview()]);
+export async function deleteServer(id, buttonEl = null) {
+  const execute = async () => {
+    const res = await apiFetch(`/api/servers/${encodeURIComponent(id)}`, { method: "DELETE" });
+    if (res.ok && res.data) {
+      showReloadBanner(res.data.reload, `Deleted /mcp/${id}`);
+      showToast(`Deleted /mcp/${id}`);
+      if (state.editingServerId === id) resetServerForm();
+      await Promise.all([loadServers(), loadOverview()]);
+    } else {
+      showToast((res.data && (res.data.detail || res.data.error)) || "Delete failed", true);
+    }
+  };
+  if (buttonEl) {
+    await armOrConfirmAction(buttonEl, {
+      confirmLabel: "Confirm Delete?",
+      busyLabel: "Deleting...",
+      announceText: `Confirm deleting server ${id}. Click again to confirm or press Escape to cancel.`,
+      onConfirm: execute,
+    });
   } else {
-    showToast((res.data && (res.data.detail || res.data.error)) || "Delete failed", true);
+    await execute();
   }
 }
 
