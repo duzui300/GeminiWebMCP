@@ -30,6 +30,9 @@ _CHECK_METADATA: Dict[str, Tuple[str, str]] = {
     "public_host_config": ("public_exposure", "Public Host Configuration"),
     "public_https_reachability": ("public_exposure", "Public HTTPS Reachability"),
     "tailscale_funnel": ("public_exposure", "Tailscale Funnel"),
+    "virtual_bundles": ("runtime_registry", "Virtual Bundles"),
+    "gemini_multi_mcp_readiness": ("public_exposure", "Gemini Web Multi-MCP Readiness"),
+    "subdomain_oauth_metadata": ("public_exposure", "Subdomain OAuth Metadata"),
 }
 
 _CATEGORY_ORDER: Tuple[Tuple[str, str], ...] = (

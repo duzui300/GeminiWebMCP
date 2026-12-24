@@ -118,12 +118,15 @@ export function jumpToFaultLogs(slotNum, pid) {
   let nextQuery = "";
   if (pid && bridgeErrs.some((e) => String(e.message || "").includes(String(pid)))) {
     nextQuery = String(pid);
-  } else if (
-    slotNum !== null &&
-    slotNum !== undefined &&
-    bridgeErrs.some((e) => String(e.message || "").toLowerCase().includes(`slot ${slotNum}`))
-  ) {
-    nextQuery = `slot ${slotNum}`;
+  } else if (slotNum !== null && slotNum !== undefined) {
+    const slotCandidates = [`worker[${slotNum}]`, `worker=${slotNum}`, `slot ${slotNum}`];
+    const matched = slotCandidates.find((cand) => {
+      const needle = cand.toLowerCase();
+      return bridgeErrs.some((e) => String(e.message || "").toLowerCase().includes(needle));
+    });
+    if (matched) {
+      nextQuery = matched;
+    }
   }
   state.logQuery = nextQuery;
 
