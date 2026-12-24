@@ -1,52 +1,70 @@
 # GeminiWebMCP
 
-Self-hosted OAuth 2.0 proxy and bounded-pool Streamable HTTP MCP bridge for connecting **Gemini** and **ChatGPT** web clients to a local stdio MCP server (default: `@wonderwhy-er/desktop-commander`).
+Self-hosted OAuth 2.0 proxy, bounded-pool multi-MCP Streamable HTTP bridge, and strictly loopback-only Local Admin GUI for connecting **Gemini**, **ChatGPT**, **Claude Desktop**, and **Cursor** to one or more local stdio MCP servers (default: `@wonderwhy-er/desktop-commander`).
 
-Zero third-party Python dependencies. Runs on Windows, macOS, and Linux with Python 3.9+ and Node.js 20+.
+Zero third-party Python dependencies. Runs on Windows, macOS, and Linux with Python 3.9+ and Node.js 20+ (optional when using non-Node stdio MCP servers).
 
 ## What It Does
 
 Web AI clients require a public HTTPS MCP endpoint speaking **Streamable HTTP** with **OAuth 2.0 + PKCE + Dynamic Client Registration (RFC 7591)**. Local MCP servers speak **stdio** with no authentication.
 
-GeminiWebMCP splits that gap into two localhost-only Python services:
+GeminiWebMCP bridges that gap with **three** localhost-only Python services:
 
-1. **Bounded-Pool MCP Bridge (`src/bridge.py`, `127.0.0.1:8010`)**
-   Translates Streamable HTTP (`POST`/`GET`/`DELETE /mcp`) to stdio JSON-RPC across an on-demand pool of worker processes (`MCP_CHILD_POOL_SIZE`, default `8`). Concurrent tool calls and parallel sessions fan out across distinct workers without spawning unbounded Node processes, and idle overflow workers are reaped automatically (`MCP_CHILD_IDLE_TTL`, default `300s`).
+1. **Bounded-Pool Multi-MCP Bridge (`src/bridge.py`, `127.0.0.1:8010`)**
+   Translates Streamable HTTP (`POST`/`GET`/`DELETE` on `/mcp` and `/mcp/<id>`) to stdio JSON-RPC across bounded on-demand worker pools (`MCP_CHILD_POOL_SIZE`, default `8`). Supports multi-MCP server registries (`mcp_servers.json`), aggregated `/mcp` multiplexing, virtual bundles (`/mcp/<bundle>`), per-server tool filtering/prefixing, exclusive session isolation, and automatic idle worker reaping (`MCP_CHILD_IDLE_TTL`, default `300s`).
 2. **OAuth 2.0 Auth Proxy (`src/server.py`, `127.0.0.1:8020`)**
-   Terminates OAuth 2.0 discovery (`/.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server`), Dynamic Client Registration (`/oauth/register`), owner-approved authorization (`/oauth/authorize`), and PKCE S256 token issuance (`/oauth/token`). Only authenticated Bearer requests are forwarded to the bridge on `127.0.0.1:8010`.
+   Terminates OAuth 2.0 discovery (`/.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server`, `/.well-known/openid-configuration`), Dynamic Client Registration (`/oauth/register`), owner-approved authorization (`/oauth/authorize` + `/oauth/authorize/status`), and PKCE S256 token issuance (`/oauth/token`). Supports path routing (`/mcp`, `/mcp/<id>`) and per-server subdomain routing (`https://<host_alias>.<base_domain>/mcp`). Only authenticated Bearer requests with valid scopes are forwarded to the bridge on `127.0.0.1:8010`.
+3. **Local Admin GUI (`src/admin.py`, `127.0.0.1:8030`)**
+   Standalone Astrolabe web dashboard (`http://127.0.0.1:8030`) bound strictly to loopback (refuses non-loopback addresses even if `MCP_ALLOW_REMOTE=1`). Manage `mcp_servers.json` servers and virtual bundles, view redacted logs, run `src/doctor.py` diagnostics, approve/deny pending OAuth requests, revoke clients/tokens, copy client and reverse-proxy snippets (Cloudflare Tunnel, Caddy, Nginx), and run interactive MCP tool probes.
 
-Expose only `127.0.0.1:8020` over HTTPS using **Tailscale Funnel** or **Cloudflare Tunnel**. Never expose port `8010`.
+Expose **only** `127.0.0.1:8020` over HTTPS using **Tailscale Funnel**, **Cloudflare Tunnel**, **Caddy**, or **Nginx**. **Never expose port `8010` or port `8030`.**
+
+## Multi-MCP for Gemini Web
+
+Gemini Web deduplicates MCP connectors that share the same hostname, so registering multiple `https://same-host/mcp/<id>` URLs in Gemini Web can cause connectors to collide or overwrite each other. Use one of these supported multi-MCP patterns instead:
+
+1. **Aggregated `/mcp` endpoint (easiest):** Register a single `https://<host>/mcp` URL. With `aggregate_mode: "auto"` (default when 2+ servers are enabled) or `"aggregated"`, the bridge merges tools across enabled servers with optional `tools.prefix` and `tools.allow` / `tools.deny` filters.
+2. **Virtual bundles (`/mcp/<bundle>`):** Group a curated subset of servers into a named bundle in `mcp_servers.json` and connect one bundle URL (`https://<host>/mcp/<bundle>`).
+3. **Distinct `host_alias` subdomains (`https://<alias>.<base_domain>/mcp`):** Assign each server a `host_alias`, configure `MCP_PUBLIC_BASE_DOMAIN` + `MCP_TRUST_FORWARDED_HOST=1`, and front port `8020` with wildcard/per-subdomain routing (Cloudflare Tunnel, Caddy, or Nginx snippets are built into the Local Admin GUI Connect view and `python3 src/registry.py snippets`).
+
+See [docs/SETUP.md](docs/SETUP.md) for step-by-step multi-MCP and Gemini Web configuration.
 
 ## Limitations
 
 - The bridge supports client-initiated MCP methods. Server-initiated requests other than `ping` are answered with `-32601`, and client-to-server JSON-RPC responses are dropped. MCP servers that require sampling, roots, or elicitation are not supported.
-- Each worker initializes one stdio child. The first session assigned to a worker determines the negotiated `protocolVersion` and capabilities; later sessions receive the cached result, and the child sees the bridge's `clientInfo`. Multiple virtual sessions on one worker also share that child's notifications (see `docs/SECURITY.md`).
+- In default `shared` pool isolation mode, each worker initializes one stdio child: the first session assigned to a worker determines the negotiated `protocolVersion` and capabilities, later sessions receive the cached result, and multiple virtual sessions on one worker share that child's notifications (see `docs/SECURITY.md`). Use `pool.isolation: "exclusive"` (and optional `pool.recycle_on_close: true`) in `mcp_servers.json` for stateful servers that need dedicated per-session workers.
 - Idle overflow workers are reaped only when they have no in-flight requests, no pending initialization, and no active SSE streams.
 
 ## Repository Layout
 
 ```text
 GeminiWebMCP/
+├── AGENTS.md                   # Coding-agent safety rules, self-checks, and HTTP/API contracts
 ├── src/
-│   ├── bridge.py              # Bounded-pool stdio <-> Streamable HTTP MCP bridge
-│   ├── server.py              # OAuth 2.0 + PKCE + DCR auth proxy
-│   ├── approve_latest.py      # Local CLI fallback to approve the latest OAuth request
-│   └── approve_redirect.py    # One-shot redirect helper for long OAuth callback URLs
+│   ├── bridge.py               # Bounded-pool multi-MCP bridge entrypoint (127.0.0.1:8010)
+│   ├── bridge_pkg/             # Bridge config, CLI, worker pool, sessions, multiplex, HTTP handler
+│   ├── server.py               # OAuth 2.0 + PKCE + DCR auth proxy entrypoint (127.0.0.1:8020)
+│   ├── proxy/                  # Proxy config, CLI, OAuth, consent, routing, store, internal API
+│   ├── admin.py                # Strictly loopback-only Local Admin GUI entrypoint (127.0.0.1:8030)
+│   ├── admin_pkg/              # Admin auth/CSRF, server/bundle CRUD, OAuth, logs, diagnostics, tester
+│   ├── admin_static/           # Astrolabe Local Admin GUI HTML/CSS/JS (including reverse-proxy snippets)
+│   ├── common/                 # Shared env, files, net, logging, child_cmd, HTTP server helpers
+│   ├── registry.py             # Multi-MCP schema validation, import, and client snippets CLI
+│   ├── doctor.py               # Read-only, secret-safe cross-OS diagnostics CLI
+│   ├── approve_latest.py       # Local CLI fallback to approve the latest OAuth request
+│   └── approve_redirect.py     # One-shot redirect helper for long OAuth callback URLs
 ├── deploy/
-│   ├── windows/               # Windowless pythonw Job-Object launcher + Task Scheduler scripts
-│   ├── launchd/               # macOS LaunchAgent installer & uninstaller
-│   └── systemd/               # Linux user systemd unit files
+│   ├── windows/                # Windowless pythonw Job-Object launcher + Task Scheduler scripts
+│   ├── launchd/                # macOS LaunchAgent installer & uninstaller (3 services)
+│   └── systemd/                # Linux user systemd installer, uninstaller, and 3 unit files
 ├── tests/
-│   ├── test_bridge.py         # Bridge lifecycle, concurrency, SSE, and protocol tests
-│   ├── test_server.py         # OAuth, PKCE, DCR, CSP, framing, and store tests
-│   ├── test_helpers.py        # approve_latest & approve_redirect security tests
-│   ├── test_windows_launcher.py # Windows Job Object exit-code & process-tree tests
-│   └── flow_test.py           # Full 14-step E2E OAuth + MCP + pool verification
+│   ├── test_*.py               # Unit, regression, CLI, multi-MCP, and doc-contract tests
+│   └── flow_test.py            # Full 14-step E2E OAuth + MCP + pool verification
 └── docs/
-    ├── SETUP.md               # Step-by-step human installation & tunnel guide
-    ├── AGENT_SETUP.md         # Safe setup & upgrade runbook for AI agents
-    ├── ARCHITECTURE.md        # System design, threading, and lifecycle invariants
-    └── SECURITY.md            # Threat model, controls, and credential revocation
+    ├── SETUP.md                # Human setup, mcp_servers.json schema, env reference & Gemini Web guide
+    ├── AGENT_SETUP.md          # Safe setup & upgrade runbook for AI agents
+    ├── ARCHITECTURE.md         # Three-service design, multi-MCP routing, and lifecycle invariants
+    └── SECURITY.md             # Threat model, Admin GUI isolation, secret hygiene & revocation
 ```
 
 ## Quick Start
@@ -60,12 +78,27 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\deploy\windows\install
 ### macOS (LaunchAgents)
 
 ```bash
+chmod +x deploy/launchd/install.sh deploy/launchd/uninstall.sh
 ./deploy/launchd/install.sh your-host.your-tailnet.ts.net
 ```
 
 ### Linux (systemd user services)
 
-See [docs/SETUP.md](docs/SETUP.md) for the systemd unit installation commands and tunnel setup.
+```bash
+chmod +x deploy/systemd/install.sh deploy/systemd/uninstall.sh
+./deploy/systemd/install.sh your-host.your-tailnet.ts.net
+```
+
+All three installers register the Bridge (`8010`), OAuth Proxy (`8020`), and Local Admin GUI (`8030`), preserve existing `mcp_servers.json` and custom `<MCP_PROXY_CONF>/env` keys across upgrades, and verify local health. Pass `--help` (or `--no-start` / `-NoStart`) to inspect or stage an installation without starting services.
+
+### Verify Health & Diagnostics
+
+```bash
+python3 src/doctor.py
+python3 src/bridge.py --check-config
+python3 src/server.py --check-config
+python3 src/admin.py --check-config
+```
 
 ### Expose via Tailscale Funnel
 
@@ -73,11 +106,11 @@ See [docs/SETUP.md](docs/SETUP.md) for the systemd unit installation commands an
 tailscale funnel --bg http://127.0.0.1:8020
 ```
 
-Then add `https://your-host.your-tailnet.ts.net/mcp` as an MCP connector in Gemini or ChatGPT. On first connection, approve the request using the locally generated `owner_code` in `~/.config/mcp-auth-proxy/owner_code`.
+Then add `https://your-host.your-tailnet.ts.net/mcp` as an MCP connector in Gemini or ChatGPT (or generate copy-ready snippets with `python3 src/registry.py snippets` or the Local Admin GUI at `http://127.0.0.1:8030`). On first connection, approve the request using the locally generated `owner_code` in `~/.config/mcp-auth-proxy/owner_code`.
 
 ## Running Tests
 
-Unit and regression suite (no live services required):
+Unit, regression, and doc-contract suite (no live services required):
 
 ```bash
 python -m unittest discover -s tests -p "test_*.py" -v
@@ -91,11 +124,12 @@ python tests/flow_test.py http://127.0.0.1:8020
 
 ## Documentation
 
-- [Human Setup Guide](docs/SETUP.md)
+- [Coding Agent Contract](AGENTS.md)
+- [Human Setup Guide & Configuration Reference](docs/SETUP.md)
 - [AI Agent Setup Runbook](docs/AGENT_SETUP.md)
 - [Architecture](docs/ARCHITECTURE.md)
 - [Security Model](docs/SECURITY.md)
 
 ## License & Attribution
 
-Released under the [MIT License](LICENSE). Based on [gemini-desktop-commander-mcp](https://github.com/kuraneko1/gemini-desktop-commander-mcp) by `kuraneko1`, and built to front [@wonderwhy-er/desktop-commander](https://github.com/wonderwhy-er/DesktopCommanderMCP) or any stdio MCP server that uses client-initiated requests (`MCP_CHILD_CMD`; see Limitations).
+Released under the [MIT License](LICENSE). Based on [gemini-desktop-commander-mcp](https://github.com/kuraneko1/gemini-desktop-commander-mcp) by `kuraneko1`, and built to front [@wonderwhy-er/desktop-commander](https://github.com/wonderwhy-er/DesktopCommanderMCP) or any stdio MCP server that uses client-initiated requests (`mcp_servers.json` or `MCP_CHILD_CMD`; see Limitations).
