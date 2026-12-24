@@ -1694,6 +1694,40 @@ def build_client_snippets(
     }
 
 
+_PUBLIC_ENV_KEYS = frozenset({
+    "MCP_PUBLIC_HOST",
+    "MCP_PUBLIC_BASE_DOMAIN",
+    "MCP_PROXY_PORT",
+})
+
+
+def _read_public_env_defaults(env: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
+    """Read only non-secret public routing keys from ``<MCP_PROXY_CONF>/env`` if present."""
+    env_path = os.path.join(get_conf_dir(env), "env")
+    result: Dict[str, str] = {}
+    if not os.path.isfile(env_path):
+        return result
+    try:
+        with open(env_path, "r", encoding="utf-8", errors="replace") as fh:
+            for raw_line in fh:
+                line = raw_line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, val = line.split("=", 1)
+                key = key.strip()
+                if key.startswith("export "):
+                    key = key[7:].strip()
+                if key not in _PUBLIC_ENV_KEYS:
+                    continue
+                val = val.strip()
+                if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+                    val = val[1:-1]
+                result[key] = val.strip()
+    except OSError:
+        return {}
+    return result
+
+
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
@@ -1761,6 +1795,45 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Include disabled servers in output.",
     )
 
+    p_snippets = sub.add_parser(
+        "snippets",
+        help="Print copy-ready MCP client connection snippets (never prints raw secrets).",
+    )
+    p_snippets.add_argument(
+        "server_id",
+        nargs="?",
+        default=None,
+        help="Server ID to generate snippets for (defaults to the registry default_server).",
+    )
+    p_snippets.add_argument(
+        "-f",
+        "--file",
+        default=None,
+        help="Registry file path (defaults to MCP_REGISTRY_FILE or <MCP_PROXY_CONF>/mcp_servers.json).",
+    )
+    p_snippets.add_argument(
+        "--public-host",
+        default=None,
+        help="Public HTTPS hostname (defaults to MCP_PUBLIC_HOST env or <MCP_PROXY_CONF>/env).",
+    )
+    p_snippets.add_argument(
+        "--public-base-domain",
+        default=None,
+        help="Public base domain for subdomain routing (defaults to MCP_PUBLIC_BASE_DOMAIN env or <MCP_PROXY_CONF>/env).",
+    )
+    p_snippets.add_argument(
+        "--proxy-port",
+        type=int,
+        default=None,
+        help="Local proxy port (defaults to MCP_PROXY_PORT env, <MCP_PROXY_CONF>/env, or 8020).",
+    )
+    p_snippets.add_argument(
+        "--json",
+        action="store_true",
+        dest="as_json",
+        help="Output snippets payload as JSON.",
+    )
+
     return parser
 
 
@@ -1821,6 +1894,74 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     f"pool={spec.pool.pool_size}/{spec.pool.idle_ttl}s "
                     f"scopes={','.join(spec.auth.scopes)}"
                 )
+            return 0
+
+        if args.command == "snippets":
+            snapshot = load_registry(path=args.file)
+            target_id = args.server_id if args.server_id is not None else snapshot.default_server
+            spec = snapshot.get_server(target_id)
+            if spec is None:
+                available = ", ".join(sorted(snapshot.servers.keys()))
+                print(
+                    f"Error: Server {target_id!r} not found in registry (available: {available})",
+                    file=sys.stderr,
+                )
+                return 1
+
+            env_defaults = _read_public_env_defaults()
+            if args.public_host is not None:
+                public_host = args.public_host
+            elif "MCP_PUBLIC_HOST" in os.environ:
+                public_host = os.environ.get("MCP_PUBLIC_HOST", "")
+            else:
+                public_host = env_defaults.get("MCP_PUBLIC_HOST", "")
+
+            if args.public_base_domain is not None:
+                public_base_domain = args.public_base_domain
+            elif "MCP_PUBLIC_BASE_DOMAIN" in os.environ:
+                public_base_domain = os.environ.get("MCP_PUBLIC_BASE_DOMAIN", "")
+            else:
+                public_base_domain = env_defaults.get("MCP_PUBLIC_BASE_DOMAIN", "")
+
+            if args.proxy_port is not None:
+                if args.proxy_port < 1 or args.proxy_port > 65535:
+                    print(
+                        f"Error: --proxy-port must be between 1 and 65535, got {args.proxy_port}",
+                        file=sys.stderr,
+                    )
+                    return 1
+                proxy_port = args.proxy_port
+            else:
+                merged_port_env = dict(env_defaults)
+                if "MCP_PROXY_PORT" in os.environ:
+                    merged_port_env["MCP_PROXY_PORT"] = os.environ["MCP_PROXY_PORT"]
+                proxy_port = _env_int(
+                    "MCP_PROXY_PORT",
+                    8020,
+                    minimum=1,
+                    maximum=65535,
+                    env=merged_port_env,
+                    on_invalid="default",
+                )
+
+            payload = build_client_snippets(
+                spec,
+                public_host=public_host,
+                proxy_port=proxy_port,
+                is_default=(spec.id == snapshot.default_server),
+                public_base_domain=public_base_domain,
+            )
+            if args.as_json:
+                print(json.dumps(payload, indent=2))
+                return 0
+
+            default_tag = " (default)" if payload["is_default"] else ""
+            print(f"Client snippets for server: {spec.id}{default_tag}")
+            print(f"Primary URL: {payload['primary_url']}")
+            print(f"Aggregated URL: {payload['aggregated_url']}")
+            for client in payload["clients"]:
+                print(f"\n=== {client['label']} ===")
+                print(client["snippet"])
             return 0
 
     except RegistryError as exc:
