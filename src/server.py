@@ -11,7 +11,7 @@ import re
 import sys
 import time
 import urllib.parse
-from http.server import BaseHTTPRequestHandler
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Dict, List, Optional, Tuple, Type
 
 try:
@@ -26,9 +26,12 @@ try:
     )
     from proxy import (
         config as _config,
+        errors as _errors,
         internal_api as _internal_api,
+        log_summary as _log_summary,
         mcp_proxy as _mcp_proxy,
         oauth as _oauth,
+        origin as _origin,
         routing as _routing,
         security as _security,
         store as _store,
@@ -45,9 +48,12 @@ except ImportError:
     )
     from .proxy import (  # type: ignore[no-redef]
         config as _config,
+        errors as _errors,
         internal_api as _internal_api,
+        log_summary as _log_summary,
         mcp_proxy as _mcp_proxy,
         oauth as _oauth,
+        origin as _origin,
         routing as _routing,
         security as _security,
         store as _store,
@@ -77,6 +83,9 @@ _REEXPORT_MAP: Tuple[Tuple[Any, Tuple[str, ...]], ...] = (
         "_owner_cookie_value", "_get_valid_owner_cookie", "_valid_owner_cookie",
         "_sanitize_log_message", "_append_log_ring", "_get_log_entries", "_log",
         "_check_internal_admin_request", "_send_json", "_cors",
+    )),
+    (_origin, (
+        "_RequestOrigin", "_resolve_request_context",
     )),
     (_routing, (
         "_registry_mod", "_RegistryError", "_SERVER_ID_RE", "_RESERVED_SERVER_IDS",
@@ -111,7 +120,10 @@ class Handler(BaseHTTPRequestHandler):
         msg = _security._sanitize_log_message(raw_msg)
         req_path = (getattr(self, "path", "") or "").split("?", 1)[0]
         skip_ring = getattr(self, "command", "") == "GET" and req_path == "/internal/logs"
-        _security._log(f"{self.address_string()} {msg}", record_ring=not skip_ring)
+        _security._log(f"{_security._client_ip(self)} {msg}", record_ring=not skip_ring)
+
+    def send_error(self, code: int, message: Optional[str] = None, explain: Optional[str] = None) -> None:
+        _errors.send_handler_send_error_json(self, code, message=message, explain=explain)
 
     def _body(self, max_bytes: Optional[int] = None) -> Tuple[Optional[bytes], int]:
         return _mcp_proxy.read_request_body(self, max_bytes=max_bytes)
@@ -120,8 +132,6 @@ class Handler(BaseHTTPRequestHandler):
         return _mcp_proxy.read_chunked_body(self, max_bytes=max_bytes)
 
     def do_OPTIONS(self) -> None:
-        if not _security._valid_host(self):
-            return _security._send_json(self, 403, {"error": "forbidden_host"})
         try:
             path = urllib.parse.urlparse(self.path).path
         except ValueError:
@@ -130,6 +140,8 @@ class Handler(BaseHTTPRequestHandler):
             rejected = _security._check_internal_admin_request(self)
             if rejected is not None:
                 return _security._send_json(self, rejected[0], rejected[1])
+        elif not _security._valid_host(self):
+            return _security._send_json(self, 403, {"error": "forbidden_host"})
         self.send_response(204)
         if path not in ("/oauth/authorize", "/oauth/authorize/status", "/oauth/register", "/oauth/token") and not path.startswith("/internal/"):
             _security._cors(self)
@@ -154,13 +166,16 @@ class Handler(BaseHTTPRequestHandler):
             _security._send_json(self, 500, {"error": "server_error", "error_description": "registry file is unreadable"})
 
     def _dispatch(self) -> None:
-        if not _security._valid_host(self):
-            return _security._send_json(self, 403, {"error": "forbidden_host"})
         try:
             parsed = urllib.parse.urlparse(self.path)
         except ValueError:
             return _security._send_json(self, 400, {"error": "invalid_request"})
-        _mcp_proxy.dispatch_route(self, parsed)
+        if parsed.path.startswith("/internal/"):
+            return self._handle_internal(parsed)
+        req_origin = _origin._resolve_request_context(self)
+        if req_origin is None:
+            return _security._send_json(self, 403, {"error": "forbidden_host"})
+        _mcp_proxy.dispatch_route(self, parsed, req_origin=req_origin)
 
     def _dcr(self) -> None: _oauth.handle_dcr(self)
     def _authorize_form(self, parsed: urllib.parse.ParseResult) -> None: _oauth.handle_authorize_form(self, parsed)
@@ -185,6 +200,17 @@ class ProxyServer(BoundedThreadingHTTPServer):
     ) -> None:
         cap = int(_config.get_setting("MAX_CONNECTIONS")) if max_connections is None else max(1, int(max_connections))
         super().__init__(server_address, handler_cls, max_connections=cap)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._conn_sem.acquire(blocking=False):
+            _errors.send_overload_503(request)
+            self.shutdown_request(request)
+            return
+        try:
+            ThreadingHTTPServer.process_request(self, request, client_address)
+        except Exception:
+            self._conn_sem.release()
+            raise
 
 
 def main() -> None:

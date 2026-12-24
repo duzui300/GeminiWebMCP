@@ -39,7 +39,7 @@ except ImportError:
         validate_bind_host as _common_validate_bind_host,
     )
 
-from . import config, store
+from . import config, errors, origin as origin_mod, store
 
 _rate_lock: threading.Lock = threading.Lock()
 _auth_fails_by_ip: Dict[str, List[float]] = {}
@@ -88,57 +88,56 @@ def _validate_bind_host(host: str, allow_remote: Optional[bool] = None) -> None:
 
 
 def _valid_host(handler: Any) -> bool:
-    hosts = handler.headers.get_all("Host") or []
-    if len(hosts) != 1:
-        return False
-    host = _host_header_hostname(hosts[0])
-    if not host:
-        return False
-    public_host = str(config.get_setting("PUBLIC_HOST"))
-    pub_host = _host_header_hostname(public_host) or public_host.lower().rstrip(".")
-    if host == pub_host:
-        return True
-    return _is_loopback_bind(host)
+    return origin_mod._resolve_request_context(handler) is not None
 
 
-def _valid_authorize_origin(handler: Any) -> bool:
+def _valid_authorize_origin(
+    handler: Any,
+    req_origin: Optional[origin_mod._RequestOrigin] = None,
+) -> bool:
+    resolved = req_origin if req_origin is not None else origin_mod._resolve_request_context(handler)
+    if resolved is None:
+        return False
     origins = handler.headers.get_all("Origin") or []
     if len(origins) > 1:
         return False
-    origin = (origins[0] if origins else "").strip()
-    if not origin:
+    origin_hdr = (origins[0] if origins else "").strip()
+    if not origin_hdr:
         return True
-    if origin.lower() == "null":
+    if origin_hdr.lower() == "null":
         return False
     try:
-        u = urllib.parse.urlsplit(origin)
+        u = urllib.parse.urlsplit(origin_hdr)
         _ = u.port
     except ValueError:
         return False
     host = (u.hostname or "").lower().rstrip(".")
     if not host:
         return False
-    public_host = str(config.get_setting("PUBLIC_HOST"))
-    pub_host = _host_header_hostname(public_host) or public_host.lower().rstrip(".")
-    if u.scheme == "https" and host == pub_host:
+    if u.scheme == "https" and host == resolved.host:
         return True
-    if u.scheme in ("http", "https") and _is_loopback_bind(host):
+    if not resolved.is_subdomain and u.scheme in ("http", "https") and _is_loopback_bind(host):
         return True
     return False
 
 
-def _valid_machine_origin(handler: Any) -> bool:
-    """Return True for no Origin or exactly https://PUBLIC_HOST."""
+def _valid_machine_origin(
+    handler: Any,
+    req_origin: Optional[origin_mod._RequestOrigin] = None,
+) -> bool:
+    """Return True for no Origin or exactly the resolved request origin's HTTPS base_url."""
+    resolved = req_origin if req_origin is not None else origin_mod._resolve_request_context(handler)
+    if resolved is None:
+        return False
     origins = handler.headers.get_all("Origin") or []
     if len(origins) > 1:
         return False
-    origin = (origins[0] if origins else "").strip()
-    if not origin:
+    origin_hdr = (origins[0] if origins else "").strip()
+    if not origin_hdr:
         return True
-    if origin.lower() == "null":
+    if origin_hdr.lower() == "null":
         return False
-    public_base = str(config.get_setting("PUBLIC_BASE"))
-    return origin.rstrip("/").lower() == public_base.lower()
+    return origin_hdr.rstrip("/").lower() == resolved.base_url.lower()
 
 
 def _client_ip(handler: Any) -> str:
@@ -361,7 +360,7 @@ def _sanitize_log_message(
     return _common_sanitize_log_message(
         raw_msg,
         max_chars=max_len,
-        whole_line_redact_tokens=config._LOG_REDACT_TOKENS,
+        whole_line_redact_tokens=(),
         hex_whitespace=True,
         truncate_suffix="",
     )
@@ -421,7 +420,8 @@ def _send_json(
     obj: Any,
     extra_headers: Optional[Mapping[str, str]] = None,
 ) -> None:
-    body = json.dumps(obj).encode("utf-8")
+    payload = errors.enrich_http_error_obj(status, obj)
+    body = json.dumps(payload).encode("utf-8")
     handler.send_response(status)
     handler.send_header("Content-Type", "application/json")
     handler.send_header("Content-Length", str(len(body)))

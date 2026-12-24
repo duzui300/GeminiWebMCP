@@ -16,7 +16,7 @@ try:
 except ImportError:
     from ..common.net import ct_eq as _ct_eq  # type: ignore[no-redef]
 
-from . import config, routing, security, store
+from . import config, origin as origin_mod, routing, security, store
 from .oauth_consent import (
     handle_authorize_form,
     handle_authorize_status,
@@ -44,9 +44,12 @@ def _evict_idle_clients(data: Dict[str, Any], max_clients: int) -> bool:
     return len(data["clients"]) < max_clients
 
 
-def _parse_dcr_payload(handler: Any) -> Optional[Tuple[Dict[str, Any], List[str], str]]:
+def _parse_dcr_payload(
+    handler: Any,
+    req_origin: Optional[origin_mod._RequestOrigin] = None,
+) -> Optional[Tuple[Dict[str, Any], List[str], str]]:
     """Validate DCR headers, JSON body, redirect_uris, and auth method."""
-    if not security._valid_machine_origin(handler):
+    if not security._valid_machine_origin(handler, req_origin=req_origin):
         security._send_json(handler, 403, {"error": "forbidden_origin"})
         return None
     ctype = (handler.headers.get("Content-Type") or "").split(";")[0].strip().lower()
@@ -86,9 +89,13 @@ def _parse_dcr_payload(handler: Any) -> Optional[Tuple[Dict[str, Any], List[str]
     return req, redirect_uris, auth_method
 
 
-def handle_dcr(handler: Any) -> None:
+def handle_dcr(
+    handler: Any,
+    req_origin: Optional[origin_mod._RequestOrigin] = None,
+) -> None:
     """Handle POST /oauth/register Dynamic Client Registration."""
-    parsed = _parse_dcr_payload(handler)
+    resolved = req_origin if req_origin is not None else origin_mod._resolve_request_context(handler)
+    parsed = _parse_dcr_payload(handler, req_origin=resolved)
     if parsed is None:
         return
     req, redirect_uris, auth_method = parsed
@@ -117,13 +124,18 @@ def handle_dcr(handler: Any) -> None:
             "created": int(time.time()),
         }
         store._save_store(data)
+    dcr_scopes = (
+        list(resolved.scopes)
+        if (resolved is not None and resolved.is_subdomain and resolved.scopes)
+        else routing._all_supported_scopes()
+    )
     resp: Dict[str, Any] = {
         "client_id": client_id,
         "redirect_uris": redirect_uris,
         "token_endpoint_auth_method": auth_method,
         "grant_types": ["authorization_code", "refresh_token"],
         "response_types": ["code"],
-        "scope": " ".join(routing._all_supported_scopes()),
+        "scope": " ".join(dcr_scopes),
     }
     if client_secret:
         resp["client_secret"] = client_secret
@@ -259,9 +271,13 @@ def _parse_token_form(handler: Any, raw: bytes) -> Optional[Dict[str, List[str]]
     return form
 
 
-def handle_token(handler: Any) -> None:
+def handle_token(
+    handler: Any,
+    req_origin: Optional[origin_mod._RequestOrigin] = None,
+) -> None:
     """Handle POST /oauth/token for authorization_code and refresh_token grants."""
-    if not security._valid_machine_origin(handler):
+    resolved = req_origin if req_origin is not None else origin_mod._resolve_request_context(handler)
+    if not security._valid_machine_origin(handler, req_origin=resolved):
         return security._send_json(handler, 403, {"error": "forbidden_origin"})
     raw, err = handler._body(max_bytes=int(config.get_setting("FORM_MAX_BYTES")))
     if raw is None:
@@ -274,9 +290,9 @@ def handle_token(handler: Any) -> None:
     g: Callable[[str], str] = lambda k: (form.get(k) or [""])[0]
     grant = g("grant_type")
     if grant == "authorization_code":
-        return handle_grant_code(handler, form, g)
+        return handle_grant_code(handler, form, g, req_origin=resolved)
     if grant == "refresh_token":
-        return handle_grant_refresh(handler, form, g)
+        return handle_grant_refresh(handler, form, g, req_origin=resolved)
     return security._send_json(handler, 400, {"error": "unsupported_grant_type"})
 
 
@@ -284,8 +300,10 @@ def handle_grant_code(
     handler: Any,
     form: Dict[str, List[str]],
     g: Callable[[str], str],
+    req_origin: Optional[origin_mod._RequestOrigin] = None,
 ) -> None:
     """Exchange an authorization_code for access and refresh tokens."""
+    resolved = req_origin if req_origin is not None else origin_mod._resolve_request_context(handler)
     code, verifier, redirect_uri = g("code"), g("code_verifier"), g("redirect_uri")
     raw_resource = g("resource")
     cid, authed = authenticate_client(handler, form)
@@ -293,7 +311,7 @@ def handle_grant_code(
         return security._send_json(handler, 400, {"error": "invalid_request"})
     req_route = None
     if raw_resource:
-        req_route = routing._resolve_target_resource(raw_resource)
+        req_route = routing._resolve_target_resource(raw_resource, origin=resolved)
         if req_route is None:
             return security._send_json(handler, 400, {"error": "invalid_target"})
     with store._lock, store.store_file_lock():
@@ -309,7 +327,7 @@ def handle_grant_code(
         bound_resource = store._record_resource(rec)
         if req_route is not None and req_route.resource != bound_resource:
             return security._send_json(handler, 400, {"error": "invalid_target"})
-        if routing._resolve_target_resource(bound_resource) is None:
+        if routing._resolve_target_resource(bound_resource, origin=resolved) is None:
             return security._send_json(handler, 400, {"error": "invalid_target"})
         chal = rec.get("challenge")
         if chal:
@@ -341,8 +359,10 @@ def handle_grant_refresh(
     handler: Any,
     form: Dict[str, List[str]],
     g: Callable[[str], str],
+    req_origin: Optional[origin_mod._RequestOrigin] = None,
 ) -> None:
     """Exchange a refresh_token for a new access token (and optionally rotate refresh token)."""
+    resolved = req_origin if req_origin is not None else origin_mod._resolve_request_context(handler)
     rt = g("refresh_token")
     raw_resource = g("resource")
     cid, authed = authenticate_client(handler, form)
@@ -350,7 +370,7 @@ def handle_grant_refresh(
         return security._send_json(handler, 400, {"error": "invalid_request"})
     req_route = None
     if raw_resource:
-        req_route = routing._resolve_target_resource(raw_resource)
+        req_route = routing._resolve_target_resource(raw_resource, origin=resolved)
         if req_route is None:
             return security._send_json(handler, 400, {"error": "invalid_target"})
     with store._lock, store.store_file_lock():
@@ -362,7 +382,7 @@ def handle_grant_refresh(
         bound_resource = store._record_resource(rec)
         if req_route is not None and req_route.resource != bound_resource:
             return security._send_json(handler, 400, {"error": "invalid_target"})
-        target_route = routing._resolve_target_resource(bound_resource)
+        target_route = routing._resolve_target_resource(bound_resource, origin=resolved)
         if target_route is None:
             return security._send_json(handler, 400, {"error": "invalid_target"})
         allowed_scopes = target_route.scopes
