@@ -2,6 +2,8 @@
 
 Python 3.9+ standard library only.
 """
+from __future__ import annotations
+
 from typing import Any, Deque, Dict, Iterable, List, Optional, Union
 import collections
 import datetime

@@ -2,6 +2,8 @@
 
 Python 3.9+ standard library only.
 """
+from __future__ import annotations
+
 from typing import Any, Callable, Optional, Tuple
 import json
 import os

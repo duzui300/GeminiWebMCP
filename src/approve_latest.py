@@ -16,6 +16,8 @@ Env: MCP_PROXY_CONF (default ~/.config/mcp-auth-proxy),
      MCP_PROXY_PORT (default 8020),
      MCP_TRUSTED_REDIRECT_HOSTS (comma-separated exact hostnames).
 """
+from __future__ import annotations
+
 import argparse
 import json
 import os
@@ -25,6 +27,7 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+from typing import Any, Collection, Dict, Optional, Sequence
 
 CONF = os.path.expanduser(os.environ.get("MCP_PROXY_CONF",
                                          "~/.config/mcp-auth-proxy"))
@@ -56,7 +59,7 @@ _AUTHORIZE_200_RE = re.compile(
 )
 
 
-def _looks_utf16(chunk):
+def _looks_utf16(chunk: bytes) -> bool:
     """Return True if chunk has a UTF-16 BOM or genuine UTF-16 NUL density."""
     if not chunk:
         return False
@@ -67,7 +70,7 @@ def _looks_utf16(chunk):
     return (chunk.count(b"\x00") / len(chunk)) >= 0.2
 
 
-def _decode_utf16_slice(chunk):
+def _decode_utf16_slice(chunk: bytes) -> str:
     if chunk.startswith((b"\xff\xfe", b"\xfe\xff")):
         return chunk.decode("utf-16", errors="replace")
     if len(chunk) >= 2 and chunk[0::2].count(0) > chunk[1::2].count(0):
@@ -76,7 +79,7 @@ def _decode_utf16_slice(chunk):
     return chunk.decode("utf-16-le", errors="replace")
 
 
-def _read_log_tail(path, max_lines=400, max_bytes=262144):
+def _read_log_tail(path: str, max_lines: int = 400, max_bytes: int = 262144) -> str:
     """Read only the tail of a log file and detect encoding on the tail slice.
 
     Avoids loading huge unrotated logs into RAM and prevents a legacy UTF-16LE
@@ -107,7 +110,7 @@ def _read_log_tail(path, max_lines=400, max_bytes=262144):
     return "".join(text.splitlines(keepends=True)[-max_lines:])
 
 
-def _parse_unique_query_params(query_str):
+def _parse_unique_query_params(query_str: str) -> Optional[Dict[str, str]]:
     """Parse query parameters, returning None if any key appears more than once."""
     params = {}
     for k, v in urllib.parse.parse_qsl(query_str, keep_blank_values=True):
@@ -117,7 +120,10 @@ def _parse_unique_query_params(query_str):
     return params
 
 
-def _is_trusted_redirect(query_str, trusted_hosts=None):
+def _is_trusted_redirect(
+    query_str: str,
+    trusted_hosts: Optional[Collection[str]] = None,
+) -> bool:
     hosts = _TRUSTED_HOSTS if trusted_hosts is None else trusted_hosts
     params = _parse_unique_query_params(query_str)
     if params is None:
@@ -131,7 +137,10 @@ def _is_trusted_redirect(query_str, trusted_hosts=None):
     return u.scheme == "https" and host in hosts
 
 
-def extract_latest_authorize_params(log_text, trusted_hosts=None):
+def extract_latest_authorize_params(
+    log_text: str,
+    trusted_hosts: Optional[Collection[str]] = None,
+) -> Optional[Dict[str, str]]:
     matches = [m.group("query") for m in _AUTHORIZE_200_RE.finditer(log_text)]
     matches = [m for m in matches if _is_trusted_redirect(m, trusted_hosts=trusted_hosts)]
     if not matches:
@@ -140,23 +149,36 @@ def extract_latest_authorize_params(log_text, trusted_hosts=None):
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> None:
         return None
 
 
-def _build_local_opener():
+def _build_local_opener() -> urllib.request.OpenerDirector:
     """Build a urllib opener for loopback requests that bypasses ambient HTTP(S)_PROXY."""
     return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
 
 
-def _default_log_path(platform=None, conf_dir=CONF):
+def _default_log_path(platform: Optional[str] = None, conf_dir: str = CONF) -> str:
     plat = sys.platform if platform is None else platform
     if plat == "darwin":
         return os.path.expanduser("~/Library/Logs/mcp-auth-proxy.log")
     return os.path.join(conf_dir, "proxy.log")
 
 
-def _load_log_text(log_file=None, platform=None, conf_dir=None, unit=None):
+def _load_log_text(
+    log_file: Optional[str] = None,
+    platform: Optional[str] = None,
+    conf_dir: Optional[str] = None,
+    unit: Optional[str] = None,
+) -> str:
     lf = LOG_FILE if log_file is None else log_file
     plat = sys.platform if platform is None else platform
     cdir = CONF if conf_dir is None else conf_dir
@@ -194,7 +216,7 @@ def _load_log_text(log_file=None, platform=None, conf_dir=None, unit=None):
     return out
 
 
-def _build_parser():
+def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="approve_latest.py",
         description="Approve the latest pending OAuth authorize request server-side.",
@@ -227,7 +249,7 @@ def _build_parser():
     return parser
 
 
-def _parse_port_value(raw, label="--port"):
+def _parse_port_value(raw: Any, label: str = "--port") -> int:
     try:
         port = int(str(raw).strip())
     except (TypeError, ValueError):
@@ -238,16 +260,16 @@ def _parse_port_value(raw, label="--port"):
 
 
 def _emit_result(
-    as_json,
+    as_json: bool,
     *,
-    ok,
-    client_id=None,
-    status=None,
-    location=None,
-    error=None,
-    body_preview=None,
-    unexpected_status=False,
-):
+    ok: bool,
+    client_id: Optional[str] = None,
+    status: Optional[int] = None,
+    location: Optional[str] = None,
+    error: Optional[str] = None,
+    body_preview: Optional[str] = None,
+    unexpected_status: bool = False,
+) -> int:
     if as_json:
         print(json.dumps({
             "ok": bool(ok),
@@ -272,7 +294,7 @@ def _emit_result(
     return 0 if ok else 1
 
 
-def main(argv=None):
+def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
 

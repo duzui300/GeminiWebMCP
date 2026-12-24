@@ -1,4 +1,5 @@
 """Shared Python 3.9+ stdlib-only cross-cutting utilities for GeminiWebMCP services."""
+from __future__ import annotations
 
 from . import child_cmd, env, files, http_server, logging, net
 from .child_cmd import (

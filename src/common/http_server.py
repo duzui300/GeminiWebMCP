@@ -2,6 +2,8 @@
 
 Python 3.9+ standard library only.
 """
+from __future__ import annotations
+
 from http.server import ThreadingHTTPServer
 from typing import Any, Tuple, Type
 import threading
