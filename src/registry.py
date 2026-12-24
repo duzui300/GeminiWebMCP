@@ -31,6 +31,43 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
+try:
+    from common.child_cmd import (
+        dc_package_version as _dc_package_version,
+        find_cached_dc_entrypoint as _find_cached_dc_entrypoint,
+        resolve_child_argv as _common_resolve_child_argv,
+        split_child_cmd as _split_child_cmd,
+        which_executable as _which_executable,
+    )
+    from common.env import (
+        env_float as _env_float,
+        env_int as _env_int,
+        env_lookup as _env_lookup,
+        resolve_conf_dir as _common_resolve_conf_dir,
+    )
+    from common.files import (
+        atomic_write_json as _common_atomic_write_json,
+        write_secret_file as _write_secret_file,
+    )
+except ImportError:
+    from .common.child_cmd import (  # type: ignore[no-redef]
+        dc_package_version as _dc_package_version,
+        find_cached_dc_entrypoint as _find_cached_dc_entrypoint,
+        resolve_child_argv as _common_resolve_child_argv,
+        split_child_cmd as _split_child_cmd,
+        which_executable as _which_executable,
+    )
+    from .common.env import (  # type: ignore[no-redef]
+        env_float as _env_float,
+        env_int as _env_int,
+        env_lookup as _env_lookup,
+        resolve_conf_dir as _common_resolve_conf_dir,
+    )
+    from .common.files import (  # type: ignore[no-redef]
+        atomic_write_json as _common_atomic_write_json,
+        write_secret_file as _write_secret_file,
+    )
+
 SCHEMA_VERSION = 1
 DEFAULT_SERVER_ID = "default"
 DEFAULT_CONF_DIR = "~/.config/mcp-auth-proxy"
@@ -233,62 +270,9 @@ class ImportResult:
     written: bool
 
 
-def _env_lookup(env: Optional[Mapping[str, str]] = None) -> Mapping[str, str]:
-    return os.environ if env is None else env
-
-
-def _env_int(
-    name: str,
-    default: int,
-    *,
-    minimum: Optional[int] = None,
-    maximum: Optional[int] = None,
-    env: Optional[Mapping[str, str]] = None,
-) -> int:
-    raw = _env_lookup(env).get(name)
-    if raw is None or not str(raw).strip():
-        val = int(default)
-    else:
-        try:
-            val = int(str(raw).strip())
-        except ValueError as exc:
-            raise ValueError(f"Invalid integer for {name}: {raw!r}") from exc
-    if minimum is not None and val < minimum:
-        val = minimum
-    if maximum is not None and val > maximum:
-        val = maximum
-    return val
-
-
-def _env_float(
-    name: str,
-    default: float,
-    *,
-    minimum: Optional[float] = None,
-    maximum: Optional[float] = None,
-    env: Optional[Mapping[str, str]] = None,
-) -> float:
-    raw = _env_lookup(env).get(name)
-    if raw is None or not str(raw).strip():
-        val = float(default)
-    else:
-        try:
-            val = float(str(raw).strip())
-        except ValueError as exc:
-            raise ValueError(f"Invalid float for {name}: {raw!r}") from exc
-    if not math.isfinite(val):
-        raise ValueError(f"Non-finite float for {name}: {raw!r}")
-    if minimum is not None and val < minimum:
-        val = minimum
-    if maximum is not None and val > maximum:
-        val = maximum
-    return val
-
-
 def get_conf_dir(env: Optional[Mapping[str, str]] = None) -> str:
     """Resolve ``MCP_PROXY_CONF`` directory path."""
-    raw = _env_lookup(env).get("MCP_PROXY_CONF", "").strip()
-    return os.path.expanduser(raw or DEFAULT_CONF_DIR)
+    return _common_resolve_conf_dir(env=env, default=DEFAULT_CONF_DIR)
 
 
 def get_registry_path(
@@ -603,163 +587,21 @@ def validate_registry_data(
 
 
 # ---------------------------------------------------------------------------
-# Backwards-compatible fallback resolution (matches src/bridge.py)
+# Backwards-compatible fallback resolution (shared via src/common/child_cmd.py)
 # ---------------------------------------------------------------------------
-
-def _split_child_cmd(cmd_str: str) -> List[str]:
-    """Split MCP_CHILD_CMD into argv safely on both Windows and POSIX."""
-    if os.name == "nt":
-        try:
-            import ctypes
-            from ctypes import wintypes
-
-            shell32 = ctypes.windll.shell32
-            kernel32 = ctypes.windll.kernel32
-            shell32.CommandLineToArgvW.argtypes = [
-                wintypes.LPCWSTR,
-                ctypes.POINTER(ctypes.c_int),
-            ]
-            shell32.CommandLineToArgvW.restype = ctypes.POINTER(wintypes.LPWSTR)
-            kernel32.LocalFree.argtypes = [wintypes.HLOCAL]
-            argc = ctypes.c_int(0)
-            argv_p = shell32.CommandLineToArgvW(cmd_str, ctypes.byref(argc))
-            if argv_p:
-                try:
-                    return [argv_p[i] for i in range(argc.value)]
-                finally:
-                    kernel32.LocalFree(argv_p)
-        except Exception:
-            pass
-        parts = shlex.split(cmd_str, posix=False)
-        return [
-            p[1:-1] if len(p) >= 2 and p[0] == '"' and p[-1] == '"' else p
-            for p in parts
-        ]
-    return shlex.split(cmd_str, posix=True)
-
-
-def _which_executable(name: str) -> Optional[str]:
-    """Locate a launchable executable/shim, preferring .cmd and skipping .ps1 on Windows."""
-    if os.name == "nt":
-        for candidate in (f"{name}.cmd", f"{name}.exe", name):
-            found = shutil.which(candidate)
-            if found and not found.lower().endswith(".ps1"):
-                return found
-        return None
-    return shutil.which(name)
-
-
-def _dc_package_version(entrypoint_path: str) -> str:
-    pkg_path = os.path.join(os.path.dirname(os.path.dirname(entrypoint_path)), "package.json")
-    try:
-        with open(pkg_path, "r", encoding="utf-8") as f:
-            ver = json.load(f).get("version")
-            return str(ver).strip() if ver else ""
-    except (OSError, ValueError):
-        return ""
-
-
-def _find_cached_dc_entrypoint(
-    dc_version: str,
-    env: Optional[Mapping[str, str]] = None,
-) -> Optional[str]:
-    """Locate cached @wonderwhy-er/desktop-commander dist/index.js matching dc_version."""
-    env_map = _env_lookup(env)
-    candidates: List[str] = []
-    if os.name == "nt":
-        local_app = env_map.get("LOCALAPPDATA", "")
-        app_data = env_map.get("APPDATA", "")
-        if app_data:
-            candidates.append(
-                os.path.join(
-                    app_data,
-                    "npm",
-                    "node_modules",
-                    "@wonderwhy-er",
-                    "desktop-commander",
-                    "dist",
-                    "index.js",
-                )
-            )
-        if local_app:
-            candidates.extend(
-                glob.glob(
-                    os.path.join(
-                        local_app,
-                        "npm-cache",
-                        "_npx",
-                        "*",
-                        "node_modules",
-                        "@wonderwhy-er",
-                        "desktop-commander",
-                        "dist",
-                        "index.js",
-                    )
-                )
-            )
-    else:
-        home = os.path.expanduser("~")
-        candidates.extend(
-            glob.glob(
-                os.path.join(
-                    home,
-                    ".npm",
-                    "_npx",
-                    "*",
-                    "node_modules",
-                    "@wonderwhy-er",
-                    "desktop-commander",
-                    "dist",
-                    "index.js",
-                )
-            )
-        )
-        for prefix in ("/usr/local/lib", "/opt/homebrew/lib", os.path.join(home, ".local/lib")):
-            candidates.append(
-                os.path.join(
-                    prefix,
-                    "node_modules",
-                    "@wonderwhy-er",
-                    "desktop-commander",
-                    "dist",
-                    "index.js",
-                )
-            )
-    existing = [
-        p for p in candidates if os.path.isfile(p) and _dc_package_version(p) == dc_version
-    ]
-    if not existing:
-        return None
-    existing.sort(key=lambda p: os.path.getmtime(p), reverse=True)
-    return existing[0]
-
 
 def resolve_fallback_argv(env: Optional[Mapping[str, str]] = None) -> Tuple[str, ...]:
     """Resolve fallback stdio MCP command from MCP_CHILD_CMD or Desktop Commander."""
-    env_map = _env_lookup(env)
-    override = env_map.get("MCP_CHILD_CMD", "").strip()
-    if override:
-        parts = _split_child_cmd(override)
-        if not parts:
-            raise RegistryValidationError("MCP_CHILD_CMD parsed to an empty command")
-        return tuple(parts)
-
-    dc_version = env_map.get("MCP_DC_VERSION", DEFAULT_DC_VERSION).strip() or DEFAULT_DC_VERSION
-    node_bin = shutil.which("node")
-    dc_js = _find_cached_dc_entrypoint(dc_version, env=env_map)
-    if node_bin and dc_js:
-        return (node_bin, dc_js)
-
-    npx_bin = _which_executable("npx")
-    if npx_bin:
-        return (npx_bin, "-y", f"@wonderwhy-er/desktop-commander@{dc_version}")
-
-    dc_bin = _which_executable("desktop-commander")
-    if dc_bin:
-        return (dc_bin,)
-
-    # Keep metadata-only consumers working even when node/npx is not on PATH.
-    return ("npx", "-y", f"@wonderwhy-er/desktop-commander@{dc_version}")
+    try:
+        argv = _common_resolve_child_argv(
+            env=env,
+            allow_unverified_npx_fallback=True,
+            find_cached_fn=_find_cached_dc_entrypoint,
+            which_fn=_which_executable,
+        )
+    except ValueError as exc:
+        raise RegistryValidationError(str(exc)) from exc
+    return tuple(argv)
 
 
 def synthesize_default_snapshot(
@@ -798,60 +640,18 @@ def synthesize_default_snapshot(
 
 
 # ---------------------------------------------------------------------------
-# Atomic 0600 file persistence (matches src/server.py)
+# Atomic 0600 file persistence (shared via src/common/files.py)
 # ---------------------------------------------------------------------------
 
-def _write_secret_file(path: str, text: str) -> None:
-    parent = os.path.dirname(os.path.abspath(path))
-    if parent:
-        os.makedirs(parent, mode=0o700, exist_ok=True)
-        try:
-            os.chmod(parent, 0o700)
-        except OSError:
-            pass
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.write(text)
-        f.flush()
-        try:
-            os.fsync(f.fileno())
-        except OSError:
-            pass
-    try:
-        os.chmod(path, 0o600)
-    except OSError:
-        pass
-
-
 def _atomic_write_json(path: str, payload: Mapping[str, Any]) -> None:
-    abs_path = os.path.abspath(path)
-    tmp = f"{abs_path}.tmp.{os.getpid()}.{threading.get_ident()}"
-    serialized = json.dumps(payload, indent=2) + "\n"
-    _write_secret_file(tmp, serialized)
-    last_exc: Optional[OSError] = None
-    try:
-        for attempt in range(3):
-            try:
-                os.replace(tmp, abs_path)
-                break
-            except OSError as exc:
-                last_exc = exc
-                if attempt < 2:
-                    time.sleep(0.05)
-        else:
-            assert last_exc is not None
-            raise last_exc
-    except BaseException:
-        try:
-            if os.path.exists(tmp):
-                os.unlink(tmp)
-        except OSError:
-            pass
-        raise
-    try:
-        os.chmod(abs_path, 0o600)
-    except OSError:
-        pass
+    _common_atomic_write_json(
+        path,
+        payload,
+        indent=2,
+        trailing_newline=True,
+        retries=5,
+        writer=_write_secret_file,
+    )
 
 
 # ---------------------------------------------------------------------------

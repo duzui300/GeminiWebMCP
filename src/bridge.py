@@ -67,6 +67,69 @@ except ImportError:
     except ImportError:
         mcp_registry = None
 
+try:
+    from common.child_cmd import (
+        dc_package_version as _dc_package_version,
+        find_cached_dc_entrypoint as _common_find_cached_dc_entrypoint,
+        resolve_child_argv as _common_resolve_child_argv,
+        split_child_cmd as _split_child_cmd,
+        which_executable as _which_executable,
+    )
+    from common.env import (
+        env_float as _env_float,
+        env_int as _env_int,
+        resolve_conf_dir as _common_resolve_conf_dir,
+    )
+    from common.files import (
+        ensure_secret_file as _common_ensure_secret_file,
+        write_secret_file as _write_secret_file,
+    )
+    from common.http_server import BoundedThreadingHTTPServer
+    from common.logging import (
+        LogRingBuffer,
+        _RotatingLogStream,
+        escape_control_chars as _escape_control_chars,
+        redact_log_secrets as _redact_log_secrets,
+        sanitize_log_message as _common_sanitize_log_message,
+    )
+    from common.net import (
+        ct_eq as _ct_eq,
+        is_loopback_host as _is_loopback_bind,
+        is_loopback_host_header as _common_is_loopback_host_header,
+        validate_bind_host as _common_validate_bind_host,
+    )
+except ImportError:
+    from .common.child_cmd import (  # type: ignore[no-redef]
+        dc_package_version as _dc_package_version,
+        find_cached_dc_entrypoint as _common_find_cached_dc_entrypoint,
+        resolve_child_argv as _common_resolve_child_argv,
+        split_child_cmd as _split_child_cmd,
+        which_executable as _which_executable,
+    )
+    from .common.env import (  # type: ignore[no-redef]
+        env_float as _env_float,
+        env_int as _env_int,
+        resolve_conf_dir as _common_resolve_conf_dir,
+    )
+    from .common.files import (  # type: ignore[no-redef]
+        ensure_secret_file as _common_ensure_secret_file,
+        write_secret_file as _write_secret_file,
+    )
+    from .common.http_server import BoundedThreadingHTTPServer  # type: ignore[no-redef]
+    from .common.logging import (  # type: ignore[no-redef]
+        LogRingBuffer,
+        _RotatingLogStream,
+        escape_control_chars as _escape_control_chars,
+        redact_log_secrets as _redact_log_secrets,
+        sanitize_log_message as _common_sanitize_log_message,
+    )
+    from .common.net import (  # type: ignore[no-redef]
+        ct_eq as _ct_eq,
+        is_loopback_host as _is_loopback_bind,
+        is_loopback_host_header as _common_is_loopback_host_header,
+        validate_bind_host as _common_validate_bind_host,
+    )
+
 _FALLBACK_SERVER_ID_RE = re.compile(r"\A[a-z0-9][a-z0-9_-]{0,63}\Z")
 _FALLBACK_RESERVED_SERVER_IDS = frozenset({
     ".",
@@ -101,40 +164,6 @@ def _is_valid_server_id(server_id):
     return bool(_FALLBACK_SERVER_ID_RE.match(server_id))
 
 
-def _env_int(name, default, minimum=None, maximum=None):
-    raw = os.environ.get(name)
-    if raw is None or not raw.strip():
-        val = int(default)
-    else:
-        try:
-            val = int(raw.strip())
-        except ValueError as e:
-            raise ValueError(f"Invalid integer for {name}: {raw!r}") from e
-    if minimum is not None and val < minimum:
-        val = minimum
-    if maximum is not None and val > maximum:
-        val = maximum
-    return val
-
-
-def _env_float(name, default, minimum=None, maximum=None):
-    raw = os.environ.get(name)
-    if raw is None or not raw.strip():
-        val = float(default)
-    else:
-        try:
-            val = float(raw.strip())
-        except ValueError as e:
-            raise ValueError(f"Invalid float for {name}: {raw!r}") from e
-    if not math.isfinite(val):
-        raise ValueError(f"Non-finite float for {name}: {raw!r}")
-    if minimum is not None and val < minimum:
-        val = minimum
-    if maximum is not None and val > maximum:
-        val = maximum
-    return val
-
-
 LISTEN_HOST = os.environ.get("MCP_BRIDGE_HOST", "127.0.0.1").strip() or "127.0.0.1"
 LISTEN_PORT = _env_int("MCP_BRIDGE_PORT", 8010, minimum=1, maximum=65535)
 MCP_PATH = os.environ.get("MCP_BRIDGE_PATH", "/mcp").strip() or "/mcp"
@@ -146,7 +175,7 @@ BRIDGE_ALLOWED_HOSTS = {
     if h.strip()
 }
 DC_VERSION = os.environ.get("MCP_DC_VERSION", "0.3.6").strip() or "0.3.6"
-CONF_DIR = os.path.expanduser(os.environ.get("MCP_PROXY_CONF", "~/.config/mcp-auth-proxy"))
+CONF_DIR = _common_resolve_conf_dir()
 BRIDGE_TOKEN_FILE = (
     os.environ.get("MCP_BRIDGE_TOKEN_FILE", "").strip()
     or os.path.join(CONF_DIR, "bridge_token")
@@ -304,124 +333,24 @@ def _iter_bounded_lines(stream, max_bytes, chunk_size=65536):
                     break
 
 
-def _ct_eq(a, b):
-    if not isinstance(a, (str, bytes)) or not isinstance(b, (str, bytes)):
-        return False
-    if isinstance(a, str):
-        a = a.encode("utf-8", "surrogatepass")
-    if isinstance(b, str):
-        b = b.encode("utf-8", "surrogatepass")
-    return hmac.compare_digest(a, b)
-
-
-def _is_loopback_bind(host):
-    h = (host or "").strip().lower()
-    if h in ("localhost", "127.0.0.1", "::1"):
-        return True
-    if h.startswith("[") and h.endswith("]"):
-        h = h[1:-1]
-    try:
-        return ipaddress.ip_address(h).is_loopback
-    except ValueError:
-        return False
-
-
 def _validate_bind_host(host, allow_remote=None):
     allow = ALLOW_REMOTE if allow_remote is None else allow_remote
-    if not allow and not _is_loopback_bind(host):
-        raise SystemExit(
-            f"Refusing to bind bridge to non-loopback host {host!r}; "
-            "set MCP_ALLOW_REMOTE=1 to override."
-        )
+    _common_validate_bind_host(host, allow_remote=allow, service_name="bridge", exc_cls=SystemExit)
 
 
 def _is_loopback_host_header(host_header, expected_port=None):
-    if not host_header or not isinstance(host_header, str):
-        return False
-    raw = host_header.strip()
-    if not raw or any(c.isspace() for c in raw):
-        return False
-    try:
-        parsed = urllib.parse.urlsplit(f"http://{raw}")
-        hostname = (parsed.hostname or "").lower().rstrip(".")
-        port = parsed.port
-    except ValueError:
-        return False
-    if parsed.path or parsed.query or parsed.fragment or parsed.username is not None:
-        return False
-    if not _is_loopback_bind(hostname):
-        if not (ALLOW_REMOTE and hostname in BRIDGE_ALLOWED_HOSTS):
-            return False
-    if expected_port is not None and port is not None and port != expected_port:
-        return False
-    return True
-
-
-def _write_secret_file(path, text):
-    parent = os.path.dirname(os.path.abspath(path))
-    if parent:
-        os.makedirs(parent, mode=0o700, exist_ok=True)
-        try:
-            os.chmod(parent, 0o700)
-        except OSError:
-            pass
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.write(text)
-        f.flush()
-        try:
-            os.fsync(f.fileno())
-        except OSError:
-            pass
-    try:
-        os.chmod(path, 0o600)
-    except OSError:
-        pass
+    return _common_is_loopback_host_header(
+        host_header,
+        expected_port=expected_port,
+        allow_remote=ALLOW_REMOTE,
+        allowed_hosts=BRIDGE_ALLOWED_HOSTS,
+    )
 
 
 def _ensure_secret_file(path, factory=None):
     """Atomically create a 0600 secret file with O_EXCL or read the winner's value."""
-    parent = os.path.dirname(os.path.abspath(path))
-    if parent:
-        os.makedirs(parent, mode=0o700, exist_ok=True)
-        try:
-            os.chmod(parent, 0o700)
-        except OSError:
-            pass
-    gen = factory or (lambda: secrets.token_urlsafe(32))
-    for _ in range(40):
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                existing = f.read().strip()
-            if existing:
-                return existing
-        except FileNotFoundError:
-            pass
-        tok = gen()
-        try:
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        except FileExistsError:
-            time.sleep(0.025)
-            continue
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(tok)
-            f.flush()
-            try:
-                os.fsync(f.fileno())
-            except OSError:
-                pass
-        try:
-            os.chmod(path, 0o600)
-        except OSError:
-            pass
-        return tok
-    # File existed but remained empty after waiting; populate atomically via temp + replace.
-    tok = gen()
-    tmp = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
-    _write_secret_file(tmp, tok)
-    os.replace(tmp, path)
-    with open(path, "r", encoding="utf-8") as f:
-        return f.read().strip() or tok
+    val, _ = _common_ensure_secret_file(path, factory=factory, writer=_write_secret_file)
+    return val
 
 
 def _ensure_bridge_token(path=None):
@@ -432,187 +361,9 @@ def _ensure_bridge_token(path=None):
     return _ensure_secret_file(tok_path)
 
 
-class _RotatingLogStream:
-    """Thread-safe size-bounded log file stream (rotates 1 backup at max_bytes)."""
-
-    def __init__(self, path, max_bytes=LOG_MAX_BYTES):
-        self.path = os.path.abspath(path)
-        self.max_bytes = max(1024, int(max_bytes))
-        self.encoding = "utf-8"
-        self._lock = threading.Lock()
-        self._rotate_retry_after = 0.0
-        os.makedirs(os.path.dirname(self.path), exist_ok=True)
-        self._fh = self._open_append()
-        try:
-            self._size = os.path.getsize(self.path)
-        except OSError:
-            self._size = 0
-
-    def _open_append(self):
-        fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-        try:
-            os.chmod(self.path, 0o600)
-        except OSError:
-            pass
-        return os.fdopen(fd, "a", encoding="utf-8", buffering=1)
-
-    def _rotate_locked(self):
-        try:
-            self._fh.flush()
-            self._fh.close()
-        except OSError:
-            pass
-        backup = self.path + ".1"
-        rotated = False
-        try:
-            os.replace(self.path, backup)
-            rotated = True
-        except OSError:
-            rotated = False
-        self._fh = self._open_append()
-        if rotated:
-            self._size = 0
-            self._rotate_retry_after = 0.0
-        else:
-            try:
-                self._size = os.path.getsize(self.path)
-            except OSError:
-                pass
-            self._rotate_retry_after = time.monotonic() + 5.0
-
-    def write(self, data):
-        if not data:
-            return 0
-        if isinstance(data, bytes):
-            data = data.decode("utf-8", errors="replace")
-        nbytes = len(data.encode("utf-8"))
-        with self._lock:
-            if (
-                self._size > 0
-                and self._size + nbytes > self.max_bytes
-                and time.monotonic() >= self._rotate_retry_after
-            ):
-                self._rotate_locked()
-            self._fh.write(data)
-            self._fh.flush()
-            self._size += nbytes
-        return len(data)
-
-    def flush(self):
-        with self._lock:
-            self._fh.flush()
-
-    def isatty(self):
-        return False
-
-    def close(self):
-        with self._lock:
-            try:
-                self._fh.close()
-            except OSError:
-                pass
-
-
-_LOG_HEADER_SECRET_RE = re.compile(
-    r"(?i)\b(authorization|x-bridge-token)\s*([:=])\s*(?:(?:bearer|basic)\s+)?[^\s,;]+"
-)
-_LOG_COOKIE_SECRET_RE = re.compile(
-    r"(?i)\b((?:set-)?cookie)\s*([:=])\s*[^,\r\n]+"
-)
-_LOG_BEARER_SECRET_RE = re.compile(
-    r"(?i)\b(bearer)\s+([^\s,;\"'<>]+)"
-)
-_LOG_KV_SECRET_RE = re.compile(
-    r"(?i)\b([a-z0-9_.-]*(?:token|secret|password|passwd|api[_-]?key)|code|code_verifier)\s*(=|%3d)\s*(?:\"[^\"]*\"|'[^']*'|[^\s&;,\"'<>)}\]]+)"
-)
-_LOG_JSON_SECRET_RE = re.compile(
-    r"(?i)([\"'](?:[a-z0-9_.-]*(?:token|secret|password|passwd|api[_-]?key)|authorization|x-bridge-token|cookie|code|code_verifier)[\"']\s*:\s*)([\"'])([^\"']*)(?:\2|$)"
-)
-
-
-def _redact_log_secrets(text):
-    """Redact common bearer tokens, auth headers, cookies, and query/JSON secrets."""
-    s = _LOG_HEADER_SECRET_RE.sub(r"\1\2 [REDACTED]", text)
-    s = _LOG_COOKIE_SECRET_RE.sub(r"\1\2 [REDACTED]", s)
-    s = _LOG_BEARER_SECRET_RE.sub(r"\1 [REDACTED]", s)
-    s = _LOG_KV_SECRET_RE.sub(r"\1\2[REDACTED]", s)
-    s = _LOG_JSON_SECRET_RE.sub(r"\1\2[REDACTED]\2", s)
-    return s
-
-
-def _escape_control_chars(text):
-    """Escape newlines, carriage returns, tabs, ANSI/control chars, and Unicode line separators."""
-    out = []
-    for ch in text:
-        if ch == "\n":
-            out.append("\\n")
-        elif ch == "\r":
-            out.append("\\r")
-        elif ch == "\t":
-            out.append("\\t")
-        else:
-            code = ord(ch)
-            if code < 0x20 or 0x7F <= code <= 0x9F:
-                out.append(f"\\x{code:02x}")
-            elif ch in ("\u2028", "\u2029"):
-                out.append(f"\\u{code:04x}")
-            else:
-                out.append(ch)
-    return "".join(out)
-
-
 def _sanitize_log_message(msg, max_chars=LOG_RING_MAX_CHARS):
     """Redact secrets, escape control characters, and cap line length."""
-    text = msg if isinstance(msg, str) else str(msg)
-    redacted = _redact_log_secrets(text)
-    escaped = _escape_control_chars(redacted)
-    limit = max(32, int(max_chars))
-    if len(escaped) > limit:
-        suffix = "...[truncated]"
-        escaped = escaped[: max(0, limit - len(suffix))] + suffix
-    return escaped
-
-
-class LogRingBuffer:
-    """Thread-safe bounded in-memory log ring buffer with monotonic sequence numbers."""
-
-    def __init__(self, max_entries=LOG_RING_MAX_ENTRIES, max_chars=LOG_RING_MAX_CHARS, service="bridge"):
-        self._max_entries = max(1, int(max_entries))
-        self._max_chars = max(32, int(max_chars))
-        self._service = str(service)
-        self._lock = threading.Lock()
-        self._entries = collections.deque(maxlen=self._max_entries)
-        self._next_seq = 1
-
-    def append(self, message, level="INFO", service=None):
-        clean_msg = _sanitize_log_message(message, max_chars=self._max_chars)
-        ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
-        lvl = str(level or "INFO").upper()
-        svc = self._service if service is None else str(service)
-        with self._lock:
-            seq = self._next_seq
-            self._next_seq += 1
-            entry = {
-                "seq": seq,
-                "ts": ts,
-                "service": svc,
-                "level": lvl,
-                "message": clean_msg,
-            }
-            self._entries.append(entry)
-        return dict(entry)
-
-    def query(self, after=0, limit=LOG_QUERY_MAX_LIMIT):
-        after_seq = max(0, int(after))
-        max_items = max(1, min(int(limit), LOG_QUERY_MAX_LIMIT))
-        with self._lock:
-            matched = [dict(e) for e in self._entries if e["seq"] > after_seq][:max_items]
-            next_seq = matched[-1]["seq"] if matched else (self._next_seq - 1)
-        return {"entries": matched, "next_seq": next_seq}
-
-    def clear(self):
-        with self._lock:
-            self._entries.clear()
+    return _common_sanitize_log_message(msg, max_chars=max_chars)
 
 
 _LOG_BUFFER = LogRingBuffer(
@@ -628,103 +379,20 @@ def _log(msg, level="INFO"):
     print(f"[bridge {ts}] {entry['message']}", flush=True)
 
 
-def _dc_package_version(entrypoint_path):
-    """Read package.json next to dist/index.js; return version string or ''."""
-    pkg_path = os.path.join(os.path.dirname(os.path.dirname(entrypoint_path)), "package.json")
-    try:
-        with open(pkg_path, "r", encoding="utf-8") as f:
-            ver = json.load(f).get("version")
-            return str(ver).strip() if ver else ""
-    except (OSError, ValueError):
-        return ""
-
-
-def _find_cached_dc_entrypoint():
+def _find_cached_dc_entrypoint(dc_version=None, env=None):
     """Locate @wonderwhy-er/desktop-commander dist/index.js matching DC_VERSION if cached."""
-    candidates = []
-    if os.name == "nt":
-        local_app = os.environ.get("LOCALAPPDATA", "")
-        app_data = os.environ.get("APPDATA", "")
-        if app_data:
-            candidates.append(
-                os.path.join(app_data, "npm", "node_modules",
-                             "@wonderwhy-er", "desktop-commander", "dist", "index.js")
-            )
-        if local_app:
-            candidates.extend(glob.glob(
-                os.path.join(local_app, "npm-cache", "_npx", "*", "node_modules",
-                             "@wonderwhy-er", "desktop-commander", "dist", "index.js")
-            ))
-    else:
-        home = os.path.expanduser("~")
-        candidates.extend(glob.glob(
-            os.path.join(home, ".npm", "_npx", "*", "node_modules",
-                         "@wonderwhy-er", "desktop-commander", "dist", "index.js")
-        ))
-        for prefix in ("/usr/local/lib", "/opt/homebrew/lib", os.path.join(home, ".local/lib")):
-            candidates.append(
-                os.path.join(prefix, "node_modules",
-                             "@wonderwhy-er", "desktop-commander", "dist", "index.js")
-            )
-    existing = [p for p in candidates if os.path.isfile(p) and _dc_package_version(p) == DC_VERSION]
-    if not existing:
-        return None
-    existing.sort(key=lambda p: os.path.getmtime(p), reverse=True)
-    return existing[0]
-
-
-def _split_child_cmd(cmd_str):
-    """Split MCP_CHILD_CMD into argv safely on both Windows and POSIX."""
-    if os.name == "nt":
-        try:
-            import ctypes
-            from ctypes import wintypes
-            shell32 = ctypes.windll.shell32
-            kernel32 = ctypes.windll.kernel32
-            shell32.CommandLineToArgvW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_int)]
-            shell32.CommandLineToArgvW.restype = ctypes.POINTER(wintypes.LPWSTR)
-            kernel32.LocalFree.argtypes = [wintypes.HLOCAL]
-            argc = ctypes.c_int(0)
-            argv_p = shell32.CommandLineToArgvW(cmd_str, ctypes.byref(argc))
-            if argv_p:
-                try:
-                    return [argv_p[i] for i in range(argc.value)]
-                finally:
-                    kernel32.LocalFree(argv_p)
-        except Exception:
-            pass
-        parts = shlex.split(cmd_str, posix=False)
-        return [p[1:-1] if len(p) >= 2 and p[0] == '"' and p[-1] == '"' else p for p in parts]
-    return shlex.split(cmd_str, posix=True)
-
-
-def _which_executable(name):
-    """Locate a launchable executable/shim, preferring .cmd and skipping .ps1 on Windows."""
-    if os.name == "nt":
-        for candidate in (f"{name}.cmd", f"{name}.exe", name):
-            found = shutil.which(candidate)
-            if found and not found.lower().endswith(".ps1"):
-                return found
-        return None
-    return shutil.which(name)
+    ver = DC_VERSION if dc_version is None else dc_version
+    return _common_find_cached_dc_entrypoint(ver, env=env)
 
 
 def resolve_child_cmd():
     """Return argv list to launch the single stdio MCP server process."""
-    override = os.environ.get("MCP_CHILD_CMD", "").strip()
-    if override:
-        return _split_child_cmd(override)
-    node_bin = shutil.which("node")
-    dc_js = _find_cached_dc_entrypoint()
-    if node_bin and dc_js:
-        return [node_bin, dc_js]
-    npx_bin = _which_executable("npx")
-    if npx_bin:
-        return [npx_bin, "-y", f"@wonderwhy-er/desktop-commander@{DC_VERSION}"]
-    dc_bin = _which_executable("desktop-commander")
-    if dc_bin:
-        return [dc_bin]
-    raise RuntimeError("Neither node/desktop-commander nor npx was found in PATH")
+    return _common_resolve_child_argv(
+        dc_version=DC_VERSION,
+        allow_unverified_npx_fallback=False,
+        find_cached_fn=lambda ver, env=None: _find_cached_dc_entrypoint(),
+        which_fn=_which_executable,
+    )
 
 
 def _close_proc_pipes(proc):
@@ -2086,10 +1754,7 @@ class PoolRegistry:
                 pool.stop()
 
 
-class BridgeServer(ThreadingHTTPServer):
-    daemon_threads = True
-    allow_reuse_address = True
-
+class BridgeServer(BoundedThreadingHTTPServer):
     def __init__(
         self,
         server_address,
@@ -2116,7 +1781,6 @@ class BridgeServer(ThreadingHTTPServer):
         self.log_buffer = _LOG_BUFFER if log_buffer is None else log_buffer
         self.bridge_token = _ensure_bridge_token() if bridge_token is None else bridge_token
         cap = MAX_CONNECTIONS if max_connections is None else max(1, int(max_connections))
-        self._conn_sem = threading.BoundedSemaphore(cap)
         sse_limit = max(1, cap - 1)
         sse_cap = (
             min(MAX_SSE_STREAMS, sse_limit)
@@ -2125,23 +1789,7 @@ class BridgeServer(ThreadingHTTPServer):
         )
         self._max_sse_streams = sse_cap
         self._sse_sem = threading.BoundedSemaphore(sse_cap)
-        super().__init__(server_address, handler_cls)
-
-    def process_request(self, request, client_address):
-        if not self._conn_sem.acquire(blocking=False):
-            self.shutdown_request(request)
-            return
-        try:
-            super().process_request(request, client_address)
-        except Exception:
-            self._conn_sem.release()
-            raise
-
-    def process_request_thread(self, request, client_address):
-        try:
-            super().process_request_thread(request, client_address)
-        finally:
-            self._conn_sem.release()
+        super().__init__(server_address, handler_cls, max_connections=cap)
 
 
 class BridgeHandler(BaseHTTPRequestHandler):
