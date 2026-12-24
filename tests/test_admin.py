@@ -552,6 +552,57 @@ class TestAdminServer(unittest.TestCase):
         self.assertNotIn("cdn.", html)
         self.assertNotIn("cdn.", css)
 
+    def test_astrolabe_polish_layout_svg_and_csp_contracts(self):
+        static_dir = os.path.join(_SRC_DIR, "admin_static")
+        with open(os.path.join(static_dir, "index.html"), "r", encoding="utf-8") as f:
+            html = f.read()
+        with open(os.path.join(static_dir, "app.css"), "r", encoding="utf-8") as f:
+            css = f.read()
+        with open(os.path.join(static_dir, "js", "overview.js"), "r", encoding="utf-8") as f:
+            overview_js = f.read()
+
+        # 1. Decoupled left Astrolabe pane height & sticky positioning
+        self.assertRegex(css, r"\.workspace\s*\{[^}]*align-items:\s*start;")
+        self.assertRegex(css, r"\.pane-left\s*\{[^}]*position:\s*sticky;")
+
+        # 2. Upgraded inline SVG defs & astronomical/alchemical layers
+        for token in (
+            'id="dial-plate-bg"',
+            'id="core-medallion-bg"',
+            'id="brass-bevel"',
+            'id="brass-aged"',
+            'id="core-shadow"',
+            'id="svg-degree-ticks"',
+            'id="ring-outer-filigree"',
+            'id="ring-orbit-track"',
+            'id="ring-sacred-reticle"',
+            'id="core-medallion"',
+            'id="ring-core-pulse"',
+        ):
+            self.assertIn(token, html)
+
+        # 3. Keyed worker rune enhancements in overview.js
+        for token in (
+            "ensureAstrolabeTicks",
+            "worker-rune-filament",
+            "worker-rune-socket",
+            "worker-rune-core",
+        ):
+            self.assertIn(token, overview_js)
+
+        # 4. Counter-rotating animations and reduced-motion guards
+        self.assertIn("@keyframes astrolabe-orbit-ccw", css)
+        self.assertIn("@keyframes astrolabe-core-breathe", css)
+        self.assertIn("#ring-outer-filigree.is-online", css)
+        self.assertIn("#ring-sacred-reticle.is-online", css)
+
+        # 5. Strict CSP: zero data: URIs in CSS/HTML and zero inline style= in JS/HTML
+        self.assertNotIn("data:", css.lower())
+        self.assertNotIn("data:image", html.lower())
+        self.assertIsNone(re.search(r'\bstyle\s*=', html, re.I))
+        self.assertNotIn('setAttribute("style"', overview_js)
+        self.assertNotIn("setAttribute('style'", overview_js)
+
     def test_static_asset_allowlist_and_traversal_rejected(self):
         for bad_path in (
             "/static/js/../admin.py",

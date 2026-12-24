@@ -275,6 +275,61 @@ export function selectWorkerSlot(slot, { scrollIntoView = true } = {}) {
   }
 }
 
+function ensureAstrolabeTicks() {
+  const ticksGroup = $("svg-degree-ticks");
+  if (!ticksGroup || ticksGroup.dataset.initialized === "1") return;
+  ticksGroup.dataset.initialized = "1";
+
+  const cx = 200;
+  const cy = 200;
+  const outerR = 177;
+
+  for (let deg = 0; deg < 360; deg += 5) {
+    const rad = ((deg - 90) * Math.PI) / 180;
+    const isCardinal = deg % 90 === 0;
+    const isMajor = deg % 30 === 0;
+    const innerR = isCardinal ? 168 : (isMajor ? 171 : 174);
+
+    const x1 = cx + innerR * Math.cos(rad);
+    const y1 = cy + innerR * Math.sin(rad);
+    const x2 = cx + outerR * Math.cos(rad);
+    const y2 = cy + outerR * Math.sin(rad);
+
+    const line = document.createElementNS(SVG_NS, "line");
+    line.setAttribute("x1", x1.toFixed(1));
+    line.setAttribute("y1", y1.toFixed(1));
+    line.setAttribute("x2", x2.toFixed(1));
+    line.setAttribute("y2", y2.toFixed(1));
+    line.setAttribute("stroke", isCardinal ? "#D4AF37" : (isMajor ? "#4A4228" : "#272A34"));
+    line.setAttribute("stroke-width", isCardinal ? "1.25" : (isMajor ? "0.9" : "0.65"));
+    if (!isCardinal && !isMajor) {
+      line.setAttribute("opacity", "0.75");
+    }
+    ticksGroup.appendChild(line);
+  }
+
+  // Subtle ordinal degree markings (45/135/225/315) tucked clear of top/bottom labels
+  [
+    [45, "045°"],
+    [135, "135°"],
+    [225, "225°"],
+    [315, "315°"],
+  ].forEach(([deg, text]) => {
+    const rad = ((deg - 90) * Math.PI) / 180;
+    const r = 189;
+    const tx = cx + r * Math.cos(rad);
+    const ty = cy + r * Math.sin(rad) + 3;
+    const el = document.createElementNS(SVG_NS, "text");
+    el.setAttribute("x", tx.toFixed(1));
+    el.setAttribute("y", ty.toFixed(1));
+    el.setAttribute("text-anchor", "middle");
+    el.setAttribute("fill", "#4A4228");
+    el.setAttribute("class", "svg-degree-mark");
+    el.textContent = text;
+    ticksGroup.appendChild(el);
+  });
+}
+
 function createWorkerRuneElement(slot) {
   const g = document.createElementNS(SVG_NS, "g");
   g.setAttribute("class", "worker-rune");
@@ -285,20 +340,45 @@ function createWorkerRuneElement(slot) {
   const titleEl = document.createElementNS(SVG_NS, "title");
   g.appendChild(titleEl);
 
+  const filament = document.createElementNS(SVG_NS, "line");
+  filament.setAttribute("class", "worker-rune-filament");
+  filament.setAttribute("stroke", "#4A4228");
+  filament.setAttribute("stroke-width", "1");
+  filament.setAttribute("stroke-dasharray", "2 2");
+  g.appendChild(filament);
+
   const ring = document.createElementNS(SVG_NS, "circle");
   ring.setAttribute("class", "worker-rune-ring");
   ring.setAttribute("cx", "0");
   ring.setAttribute("cy", "0");
-  ring.setAttribute("r", "14");
+  ring.setAttribute("r", "15");
   ring.setAttribute("fill", "rgba(212, 175, 55, 0.12)");
   ring.setAttribute("stroke", "#F2CA50");
-  ring.setAttribute("stroke-width", "1.2");
+  ring.setAttribute("stroke-width", "1.1");
   ring.setAttribute("stroke-dasharray", "3 2");
   g.appendChild(ring);
+
+  const socket = document.createElementNS(SVG_NS, "circle");
+  socket.setAttribute("class", "worker-rune-socket");
+  socket.setAttribute("cx", "0");
+  socket.setAttribute("cy", "0");
+  socket.setAttribute("r", "11");
+  socket.setAttribute("fill", "#0C0D12");
+  socket.setAttribute("stroke", "#272A34");
+  socket.setAttribute("stroke-width", "1");
+  g.appendChild(socket);
 
   const poly = document.createElementNS(SVG_NS, "polygon");
   poly.setAttribute("class", "worker-rune-poly");
   g.appendChild(poly);
+
+  const corePip = document.createElementNS(SVG_NS, "circle");
+  corePip.setAttribute("class", "worker-rune-core");
+  corePip.setAttribute("cx", "0");
+  corePip.setAttribute("cy", "0");
+  corePip.setAttribute("r", "1.8");
+  corePip.setAttribute("fill", "#4A4228");
+  g.appendChild(corePip);
 
   const label = document.createElementNS(SVG_NS, "text");
   label.setAttribute("x", "0");
@@ -329,6 +409,7 @@ function createWorkerRuneElement(slot) {
 }
 
 export function renderAstrolabe(ov) {
+  ensureAstrolabeTicks();
   $("telemetry-epoch").textContent = `EPOCH ${ov.epoch || "—"}`;
   const iso = ov.isolation || {};
   const oauth = ov.oauth || {};
@@ -339,6 +420,12 @@ export function renderAstrolabe(ov) {
   $("svg-outer-label").textContent = `${proxyPort} · OAUTH GATEWAY`;
 
   updateOuterOAuthArc(ov);
+
+  // Outer celestial filigree ring tracks proxy reachability
+  const outerFiligree = $("ring-outer-filigree");
+  if (outerFiligree) {
+    outerFiligree.classList.toggle("is-online", Boolean(iso.proxy_reachable));
+  }
 
   // Highlight handshake nodes proportionally to clients/pending
   const nodes = $("svg-handshake-nodes").querySelectorAll("circle");
@@ -364,18 +451,32 @@ export function renderAstrolabe(ov) {
   // Inner ring (Bridge)
   const innerRing = $("ring-inner-base");
   const innerGuide = $("ring-inner-guide");
+  const sacredReticle = $("ring-sacred-reticle");
+  const corePulse = $("ring-core-pulse");
   $("svg-core-addr").textContent = bridgeAddr;
   const coreState = $("svg-core-state");
   if (iso.bridge_reachable) {
-    innerRing.setAttribute("stroke", "#D4AF37");
+    innerRing.setAttribute("stroke", "url(#brass-bevel)");
     innerRing.classList.remove("is-offline");
     if (innerGuide) innerGuide.classList.add("is-online");
+    if (sacredReticle) sacredReticle.classList.add("is-online");
+    if (corePulse) {
+      corePulse.setAttribute("stroke", "#4A4228");
+      corePulse.classList.add("is-online");
+      corePulse.classList.remove("is-offline");
+    }
     coreState.setAttribute("fill", "#D4AF37");
     coreState.textContent = "LOOPBACK SEALED";
   } else {
-    innerRing.setAttribute("stroke", "#DC2626");
+    innerRing.setAttribute("stroke", "url(#eclipse-bevel)");
     innerRing.classList.add("is-offline");
     if (innerGuide) innerGuide.classList.remove("is-online");
+    if (sacredReticle) sacredReticle.classList.remove("is-online");
+    if (corePulse) {
+      corePulse.setAttribute("stroke", "#DC2626");
+      corePulse.classList.remove("is-online");
+      corePulse.classList.add("is-offline");
+    }
     coreState.setAttribute("fill", "#DC2626");
     coreState.textContent = "ECLIPSE · OFFLINE";
   }
@@ -395,7 +496,9 @@ export function renderAstrolabe(ov) {
   const count = Math.max(poolSize, workers.length);
 
   let busyCount = 0;
-  const orbitRadius = 128;
+  const orbitRadius = 126;
+  const innerRingRadius = 96;
+  const socketRadius = 11;
   const activeSlotKeys = new Set();
 
   for (let i = 0; i < count; i++) {
@@ -409,8 +512,10 @@ export function renderAstrolabe(ov) {
     if (isBusy) busyCount += 1;
 
     const angle = -Math.PI / 2 + (2 * Math.PI * i) / Math.max(count, 1);
-    const x = 200 + orbitRadius * Math.cos(angle);
-    const y = 200 + orbitRadius * Math.sin(angle);
+    const cosA = Math.cos(angle);
+    const sinA = Math.sin(angle);
+    const x = 200 + orbitRadius * cosA;
+    const y = 200 + orbitRadius * sinA;
 
     let g = existingRunes.get(slotKey);
     if (!g) {
@@ -419,7 +524,7 @@ export function renderAstrolabe(ov) {
     }
 
     g.setAttribute("transform", `translate(${x.toFixed(1)}, ${y.toFixed(1)})`);
-    if (isBusy) {
+    if (isBusy && iso.bridge_reachable && !isFault) {
       g.setAttribute("filter", "url(#brass-glow)");
     } else {
       g.removeAttribute("filter");
@@ -431,29 +536,67 @@ export function renderAstrolabe(ov) {
     g.dataset.fault = isFault ? "1" : "0";
     g.dataset.pid = w.pid ? String(w.pid) : "";
 
+    // Radial connection filament from socket rim inward to inner bridge ring (r=96)
+    const filament = g.querySelector(".worker-rune-filament");
+    if (filament) {
+      const radialSpan = orbitRadius - innerRingRadius;
+      filament.setAttribute("x1", (-socketRadius * cosA).toFixed(1));
+      filament.setAttribute("y1", (-socketRadius * sinA).toFixed(1));
+      filament.setAttribute("x2", (-radialSpan * cosA).toFixed(1));
+      filament.setAttribute("y2", (-radialSpan * sinA).toFixed(1));
+      if (isFault || !iso.bridge_reachable) {
+        filament.setAttribute("stroke", "#DC2626");
+        filament.setAttribute("stroke-dasharray", "2 2");
+        filament.setAttribute("opacity", "0.75");
+      } else if (isBusy) {
+        filament.setAttribute("stroke", "#D4AF37");
+        filament.removeAttribute("stroke-dasharray");
+        filament.setAttribute("opacity", "0.95");
+      } else if (w.alive && w.initialized) {
+        filament.setAttribute("stroke", "#4A4228");
+        filament.setAttribute("stroke-dasharray", "3 2");
+        filament.setAttribute("opacity", "0.85");
+      } else {
+        filament.setAttribute("stroke", "#272A34");
+        filament.setAttribute("stroke-dasharray", "2 3");
+        filament.setAttribute("opacity", "0.65");
+      }
+    }
+
+    const socket = g.querySelector(".worker-rune-socket");
+    const corePip = g.querySelector(".worker-rune-core");
     const poly = g.querySelector(".worker-rune-poly");
-    const size = isBusy ? 10 : 8;
+    const size = isBusy ? 8.2 : 6.8;
     poly.setAttribute("points", `0,-${size} ${size},0 0,${size} -${size},0`);
+
     if (isFault || !iso.bridge_reachable) {
+      if (socket) socket.setAttribute("stroke", "#DC2626");
       poly.setAttribute("fill", "#2A0F12");
       poly.setAttribute("stroke", "#DC2626");
-      poly.setAttribute("stroke-width", "1.4");
+      poly.setAttribute("stroke-width", "1.35");
+      if (corePip) corePip.setAttribute("fill", "#EF4444");
     } else if (isBusy) {
-      poly.setAttribute("fill", "#D4AF37");
+      if (socket) socket.setAttribute("stroke", "#D4AF37");
+      poly.setAttribute("fill", "url(#brass-bevel)");
       poly.setAttribute("stroke", "#F2CA50");
-      poly.setAttribute("stroke-width", "1.5");
+      poly.setAttribute("stroke-width", "1.35");
+      if (corePip) corePip.setAttribute("fill", "#0A0B0E");
     } else if (w.alive && w.initialized) {
+      if (socket) socket.setAttribute("stroke", "#4A4228");
       poly.setAttribute("fill", "#12141A");
       poly.setAttribute("stroke", "#D4AF37");
-      poly.setAttribute("stroke-width", "1.2");
+      poly.setAttribute("stroke-width", "1.15");
+      if (corePip) corePip.setAttribute("fill", "#D4AF37");
     } else {
+      if (socket) socket.setAttribute("stroke", "#272A34");
       poly.setAttribute("fill", "#12141A");
       poly.setAttribute("stroke", "#4A4228");
-      poly.setAttribute("stroke-width", "1.1");
+      poly.setAttribute("stroke-width", "1.05");
+      if (corePip) corePip.setAttribute("fill", "#4A4228");
     }
 
     const label = g.querySelector(".svg-rune-label");
-    label.setAttribute("y", y < 200 ? "-14" : "20");
+    label.setAttribute("y", y < 200 ? "-15" : "21");
     let statusLabel = "STANDBY";
     if (!iso.bridge_reachable) {
       statusLabel = "OFF";
