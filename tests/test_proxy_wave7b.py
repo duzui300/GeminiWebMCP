@@ -628,6 +628,76 @@ class Wave7BProxyTests(unittest.TestCase):
         # Handler.log_message recorded forwarded client IP from _client_ip
         self.assertIn("203.0.113.42", joined)
 
+    def test_send_overload_503_half_closes_and_drains_unread_request(self):
+        events = []
+
+        class _FakeSock:
+            def __init__(self, chunks):
+                self._chunks = list(chunks)
+                self.sent = b""
+
+            def settimeout(self, timeout):
+                events.append(("timeout", timeout))
+
+            def sendall(self, data):
+                self.sent += data
+                events.append(("sendall", len(data)))
+
+            def shutdown(self, how):
+                events.append(("shutdown", how))
+
+            def recv(self, bufsize):
+                events.append(("recv", bufsize))
+                return self._chunks.pop(0) if self._chunks else b""
+
+        sock = _FakeSock([b"GET / HTTP/1.1\r\nHost: x\r\n\r\n", b""])
+        errors.send_overload_503(sock, retry_after=7, drain_timeout=0.2)
+
+        self.assertIn(b"HTTP/1.1 503 Service Unavailable\r\n", sock.sent)
+        self.assertIn(b"Retry-After: 7\r\n", sock.sent)
+        self.assertIn(("shutdown", socket.SHUT_WR), events)
+        shutdown_idx = events.index(("shutdown", socket.SHUT_WR))
+        sendall_idx = next(i for i, e in enumerate(events) if e[0] == "sendall")
+        recv_indices = [i for i, e in enumerate(events) if e[0] == "recv"]
+        self.assertLess(sendall_idx, shutdown_idx)
+        self.assertEqual(len(recv_indices), 2)
+        self.assertGreater(recv_indices[0], shutdown_idx)
+
+        # Verify max_drain_bytes cap prevents unbounded draining
+        flood_sock = _FakeSock([b"x" * 4096] * 32)
+        errors._drain_overload_socket(flood_sock, drain_timeout=1.0, max_drain_bytes=8192)
+        self.assertEqual(len(flood_sock._chunks), 30)
+
+        # Stress-test real loopback socketpair with unread request bytes before close
+        for _ in range(20):
+            client_sock, server_sock = socket.socketpair()
+            try:
+                client_sock.settimeout(2.0)
+                client_sock.sendall(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+
+                def _serve(s=server_sock):
+                    try:
+                        errors.send_overload_503(s, retry_after=5, drain_timeout=0.5)
+                    finally:
+                        s.close()
+
+                t = threading.Thread(target=_serve, daemon=True)
+                t.start()
+                raw = b""
+                while True:
+                    part = client_sock.recv(4096)
+                    if not part:
+                        break
+                    raw += part
+                client_sock.close()
+                t.join(timeout=2.0)
+                self.assertIn(b"503 Service Unavailable", raw)
+                _, _, body = raw.partition(b"\r\n\r\n")
+                self.assertEqual(json.loads(body.decode("utf-8"))["error"], "server_busy")
+            finally:
+                client_sock.close()
+                server_sock.close()
+
 
 if __name__ == "__main__":
     unittest.main()

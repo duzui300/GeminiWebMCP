@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import http
 import json
+import socket
+import time
 from typing import Any, Dict, Mapping, Optional, Tuple
 
 JSONRPC_INVALID_REQUEST: int = -32600
@@ -384,7 +386,37 @@ def mcp_scope_error_payload(missing_scope: str) -> Dict[str, Any]:
     )
 
 
-def send_overload_503(request: Any, retry_after: int = 5) -> None:
+def _drain_overload_socket(
+    request: Any,
+    drain_timeout: float = 0.2,
+    max_drain_bytes: int = 65536,
+) -> None:
+    """Half-close write side and drain unread peer bytes/EOF to avoid TCP RST."""
+    try:
+        request.shutdown(socket.SHUT_WR)
+    except (AttributeError, OSError):
+        pass
+    deadline = time.monotonic() + max(0.0, drain_timeout)
+    drained = 0
+    while drained < max_drain_bytes:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            request.settimeout(remaining)
+            chunk = request.recv(min(4096, max_drain_bytes - drained))
+        except (AttributeError, OSError):
+            break
+        if not chunk:
+            break
+        drained += len(chunk)
+
+
+def send_overload_503(
+    request: Any,
+    retry_after: int = 5,
+    drain_timeout: float = 0.2,
+) -> None:
     """Write a bounded non-blocking HTTP 503 JSON response when _conn_sem is exhausted."""
     payload = http_error_payload(
         "server_busy",
@@ -407,4 +439,5 @@ def send_overload_503(request: Any, retry_after: int = 5) -> None:
         request.settimeout(0.5)
         request.sendall(raw_resp)
     except OSError:
-        pass
+        return
+    _drain_overload_socket(request, drain_timeout=drain_timeout)
