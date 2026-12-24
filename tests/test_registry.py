@@ -823,6 +823,113 @@ class Wave8BPreflightAndSnippetsTests(unittest.TestCase):
         self.assertEqual(unconfigured["primary_url"], unconfigured["local_url"])
         self.assertIn("MCP_PUBLIC_HOST is not set", unconfigured["snippets"]["gemini_web"])
 
+    def test_cli_snippets_default_explicit_json_env_fallback_and_errors(self):
+        secret_tok = "ghp_SnippetsCliSecretValue1234567890"
+        reg_path = os.path.join(self.tmpdir.name, "mcp_servers.json")
+        with open(reg_path, "w", encoding="utf-8") as fh:
+            json.dump(
+                {
+                    "version": 1,
+                    "default_server": "alpha",
+                    "servers": {
+                        "alpha": {
+                            "command": "python3",
+                            "args": ["-m", "alpha"],
+                            "env": {"ALPHA_TOKEN": secret_tok},
+                        },
+                        "beta": {
+                            "command": "python3",
+                            "args": ["-m", "beta"],
+                            "host_alias": "beta-alias",
+                        },
+                    },
+                },
+                fh,
+            )
+
+        # Write a <MCP_PROXY_CONF>/env file with public host/port + a fake secret that must never leak
+        env_file = os.path.join(self.tmpdir.name, "env")
+        with open(env_file, "w", encoding="utf-8") as fh:
+            fh.write(
+                "MCP_PUBLIC_HOST=my-host.tailnet.ts.net\n"
+                "MCP_PROXY_PORT=8120\n"
+                "BRIDGE_TOKEN=SHOULD_NEVER_BE_READ_OR_PRINTED\n"
+            )
+
+        # 1. Default server (no server_id arg) reads public host from <MCP_PROXY_CONF>/env
+        out_buf, err_buf = io.StringIO(), io.StringIO()
+        saved_env = {
+            k: os.environ.get(k)
+            for k in ("MCP_PROXY_CONF", "MCP_PUBLIC_HOST", "MCP_PUBLIC_BASE_DOMAIN", "MCP_PROXY_PORT")
+        }
+        try:
+            os.environ["MCP_PROXY_CONF"] = self.tmpdir.name
+            for k in ("MCP_PUBLIC_HOST", "MCP_PUBLIC_BASE_DOMAIN", "MCP_PROXY_PORT"):
+                os.environ.pop(k, None)
+            with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                rc = registry.main(["snippets", "--file", reg_path])
+        finally:
+            for k, v in saved_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+        self.assertEqual(rc, 0, err_buf.getvalue())
+        out_text = out_buf.getvalue()
+        self.assertIn("Client snippets for server: alpha (default)", out_text)
+        self.assertIn("https://my-host.tailnet.ts.net/mcp/alpha", out_text)
+        self.assertIn("https://my-host.tailnet.ts.net/mcp", out_text)
+        self.assertIn("Gemini Web & ChatGPT", out_text)
+        self.assertIn("Claude Desktop", out_text)
+        self.assertIn("Cursor", out_text)
+        self.assertIn("MCP Inspector", out_text)
+        self.assertIn("curl Smoke Test", out_text)
+        self.assertNotIn(secret_tok, out_text)
+        self.assertNotIn("SHOULD_NEVER_BE_READ_OR_PRINTED", out_text)
+
+        # 2. Explicit server_id + --json + explicit flags
+        out_buf, err_buf = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+            rc = registry.main(
+                [
+                    "snippets",
+                    "beta",
+                    "--file",
+                    reg_path,
+                    "--public-host",
+                    "mcp.example.com",
+                    "--public-base-domain",
+                    "mcp.example.com",
+                    "--proxy-port",
+                    "9020",
+                    "--json",
+                ]
+            )
+        self.assertEqual(rc, 0, err_buf.getvalue())
+        parsed = json.loads(out_buf.getvalue())
+        self.assertEqual(parsed["server_id"], "beta")
+        self.assertFalse(parsed["is_default"])
+        self.assertEqual(parsed["primary_url"], "https://beta-alias.mcp.example.com/mcp")
+        self.assertEqual(parsed["local_url"], "http://127.0.0.1:9020/mcp/beta")
+        self.assertEqual(parsed["cli_command"], "python3 src/registry.py snippets beta")
+        self.assertNotIn(secret_tok, out_buf.getvalue())
+
+        # 3. Unknown server_id returns exit code 1 with helpful stderr
+        out_buf, err_buf = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+            rc = registry.main(["snippets", "does-not-exist", "--file", reg_path])
+        self.assertEqual(rc, 1)
+        self.assertIn("does-not-exist", err_buf.getvalue())
+        self.assertIn("alpha", err_buf.getvalue())
+
+        # 4. Invalid --proxy-port returns exit code 1
+        out_buf, err_buf = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+            rc = registry.main(["snippets", "--file", reg_path, "--proxy-port", "70000"])
+        self.assertEqual(rc, 1)
+        self.assertIn("--proxy-port", err_buf.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

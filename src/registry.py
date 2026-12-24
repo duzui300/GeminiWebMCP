@@ -1668,7 +1668,7 @@ def resolve_snippet_endpoint_settings(
     port_label = "MCP_PROXY_PORT"
     if port is not None and str(port).strip() != "":
         raw_port = port
-        port_label = "--port"
+        port_label = "--port / --proxy-port"
     elif str(env_map.get("MCP_PROXY_PORT", "")).strip():
         raw_port = env_map["MCP_PROXY_PORT"]
         port_label = "MCP_PROXY_PORT"
@@ -2019,8 +2019,15 @@ def build_aggregated_snippets(
 def _format_snippet_target_text(target: Mapping[str, Any]) -> str:
     kind = target.get("kind", "server")
     tid = target.get("server_id", "")
-    lines: List[str] = [f"=== [{kind}] {tid} ==="]
+    lines: List[str] = []
+    if kind == "server":
+        default_tag = " (default)" if target.get("is_default") else ""
+        lines.append(f"Client snippets for server: {tid}{default_tag}")
+    else:
+        lines.append(f"=== [{kind}] {tid} ===")
     lines.append(f"Primary URL: {target.get('primary_url', '')}")
+    if target.get("aggregated_url"):
+        lines.append(f"Aggregated URL: {target['aggregated_url']}")
     if target.get("subdomain_url"):
         lines.append(f"Subdomain URL: {target['subdomain_url']}")
     if target.get("public_url"):
@@ -2148,16 +2155,22 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     p_snippets.add_argument(
         "--host",
+        "--public-host",
+        dest="host",
         default=None,
         help="Override MCP_PUBLIC_HOST for generated URLs.",
     )
     p_snippets.add_argument(
         "--base-domain",
+        "--public-base-domain",
+        dest="base_domain",
         default=None,
         help="Override MCP_PUBLIC_BASE_DOMAIN for subdomain URLs.",
     )
     p_snippets.add_argument(
         "--port",
+        "--proxy-port",
+        dest="port",
         default=None,
         help="Override MCP_PROXY_PORT for local URLs (default: env or 8020).",
     )
@@ -2270,7 +2283,11 @@ def _handle_snippets_cli(args: argparse.Namespace, *, as_json: bool) -> int:
                     )
                 )
             else:
-                raise RegistryError(f"Unknown server or bundle ID: {req_id!r}")
+                available_ids = sorted(set(snapshot.servers.keys()) | set(snapshot.bundles.keys()))
+                available = ", ".join(available_ids)
+                raise RegistryError(
+                    f"Unknown server or bundle ID: {req_id!r} (available: {available})"
+                )
     else:
         enabled_specs = snapshot.list_enabled_servers()
         if len(enabled_specs) >= 2 or (snapshot.aggregate_mode or "").lower() == "aggregated":
@@ -2318,8 +2335,12 @@ def _handle_snippets_cli(args: argparse.Namespace, *, as_json: bool) -> int:
             "client_filter": canonical_client,
             "targets": targets,
         }
-        if len(targets) == 1 and req_id is not None and req_id != "all":
-            payload["target"] = targets[0]
+        if len(targets) == 1:
+            single_target = targets[0]
+            for key, val in single_target.items():
+                if key not in payload:
+                    payload[key] = val
+            payload["target"] = single_target
         print(json.dumps(payload, indent=2))
     else:
         print("\n\n".join(_format_snippet_target_text(t) for t in targets))
