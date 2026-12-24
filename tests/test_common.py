@@ -255,14 +255,23 @@ class CommonHttpServerTests(unittest.TestCase):
             self.assertEqual(r1.read(), b"ok")
             c1.close()
 
-            # Error path in process_request releases semaphore
-            with mock.patch("http.server.ThreadingHTTPServer.process_request", side_effect=RuntimeError("boom")):
-                with self.assertRaises(RuntimeError):
-                    srv.process_request(object(), ("127.0.0.1", 12345))
-            # Semaphore is still acquirable after error
-            self.assertTrue(srv._conn_sem.acquire(blocking=False))
+            # Wait for the handler thread to release the semaphore slot
+            self.assertTrue(srv._conn_sem.acquire(timeout=3))
             srv._conn_sem.release()
+
+            # Error path in process_request releases semaphore
+            srv_err = http_server.BoundedThreadingHTTPServer(("127.0.0.1", 0), BlockingHandler, max_connections=1)
+            try:
+                with mock.patch("http.server.ThreadingHTTPServer.process_request", side_effect=RuntimeError("boom")):
+                    with self.assertRaises(RuntimeError):
+                        srv_err.process_request(object(), ("127.0.0.1", 12345))
+                # Semaphore is still acquirable after error
+                self.assertTrue(srv_err._conn_sem.acquire(blocking=False))
+                srv_err._conn_sem.release()
+            finally:
+                srv_err.server_close()
         finally:
+            release.set()
             srv.shutdown()
             srv.server_close()
 
