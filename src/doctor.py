@@ -47,6 +47,17 @@ except ImportError:
     except ImportError:
         mcp_registry = None  # type: ignore[assignment]
 
+try:
+    from common.child_cmd import which_executable as _which_executable  # noqa: E402
+    from common.env import resolve_conf_dir as _common_resolve_conf_dir  # noqa: E402
+    from common.logging import redact_text as _common_redact_text  # noqa: E402
+    from common.net import is_loopback_host  # noqa: E402
+except ImportError:
+    from .common.child_cmd import which_executable as _which_executable  # type: ignore[no-redef]
+    from .common.env import resolve_conf_dir as _common_resolve_conf_dir  # type: ignore[no-redef]
+    from .common.logging import redact_text as _common_redact_text  # type: ignore[no-redef]
+    from .common.net import is_loopback_host  # type: ignore[no-redef]
+
 DEFAULT_CONF_DIR = "~/.config/mcp-auth-proxy"
 DEFAULT_BRIDGE_HOST = "127.0.0.1"
 DEFAULT_BRIDGE_PORT = 8010
@@ -121,16 +132,6 @@ _NODE_SCRIPT_EXTENSIONS = (".js", ".mjs", ".cjs")
 
 _NODE_VERSION_RE = re.compile(r"v?(\d+)\.(\d+)\.(\d+)")
 
-_SECRET_REDACT_PATTERNS = (
-    re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]+"),
-    re.compile(r"(?i)(basic\s+)[A-Za-z0-9._~+/=-]+"),
-    re.compile(
-        r"(?i)((?:access_token|refresh_token|client_secret|owner_code|"
-        r"cookie_secret|bridge_token|master_bearer|code_verifier|api_key|"
-        r"password|secret|token)\s*[=:]\s*)([^\s&,\"'\]}]+)"
-    ),
-)
-
 
 @dataclass(frozen=True)
 class CheckResult:
@@ -155,23 +156,6 @@ class CheckResult:
 # ---------------------------------------------------------------------------
 # Helpers: loopback, parsing, env loading, redaction, HTTP probes
 # ---------------------------------------------------------------------------
-
-def is_loopback_host(host: str) -> bool:
-    """Return True strictly for loopback addresses (127.0.0.1, ::1, localhost)."""
-    if not isinstance(host, str):
-        return False
-    h = host.strip().lower()
-    if not h:
-        return False
-    if h.startswith("[") and h.endswith("]"):
-        h = h[1:-1]
-    if h in ("127.0.0.1", "::1", "localhost"):
-        return True
-    try:
-        return ipaddress.ip_address(h).is_loopback
-    except ValueError:
-        return False
-
 
 def _format_http_host(host: str) -> str:
     h = host.strip()
@@ -276,32 +260,8 @@ def _collect_store_secrets(data: Any, out: Set[str]) -> None:
 
 
 def redact_text(text: str, known_secrets: Iterable[str] = ()) -> str:
-    """Scrub any known secrets and token-like patterns from output text."""
-    if not isinstance(text, str):
-        text = str(text)
-    out = text
-    # Sort longest-first so substrings cannot leave fragments behind.
-    ordered = sorted(
-        {s for s in known_secrets if isinstance(s, str) and len(s) >= 4},
-        key=len,
-        reverse=True,
-    )
-    for sec in ordered:
-        out = out.replace(sec, "[REDACTED]")
-    for pat in _SECRET_REDACT_PATTERNS:
-        out = pat.sub(r"\1[REDACTED]", out)
-    return out
-
-
-def _which_executable(name: str) -> Optional[str]:
-    """Cross-OS executable lookup, preferring .cmd/.exe and skipping .ps1 on Windows."""
-    if os.name == "nt":
-        for candidate in (f"{name}.cmd", f"{name}.exe", name):
-            found = shutil.which(candidate)
-            if found and not found.lower().endswith(".ps1"):
-                return found
-        return None
-    return shutil.which(name)
+    """Scrub any known secrets, token-like patterns, and control characters from output text."""
+    return _common_redact_text(text, extra_secrets=known_secrets, preserve_newlines_tabs=True)
 
 
 def _http_get_local(
@@ -357,10 +317,7 @@ def _resolve_conf_dir(
     conf_dir: Optional[str],
     env: Mapping[str, str],
 ) -> str:
-    if conf_dir is not None and str(conf_dir).strip():
-        return os.path.expanduser(str(conf_dir).strip())
-    raw = env.get("MCP_PROXY_CONF", "").strip()
-    return os.path.expanduser(raw or DEFAULT_CONF_DIR)
+    return _common_resolve_conf_dir(conf_dir, env=env, default=DEFAULT_CONF_DIR)
 
 
 def _resolve_public_host(

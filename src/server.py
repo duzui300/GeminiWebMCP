@@ -74,39 +74,52 @@ except ImportError:
     except ImportError:
         _registry_mod = None
 
-
-def _env_int(name, default, minimum=None, maximum=None):
-    raw = os.environ.get(name)
-    if raw is None or not raw.strip():
-        val = int(default)
-    else:
-        try:
-            val = int(raw.strip())
-        except ValueError as e:
-            raise ValueError(f"Invalid integer for {name}: {raw!r}") from e
-    if minimum is not None and val < minimum:
-        val = minimum
-    if maximum is not None and val > maximum:
-        val = maximum
-    return val
-
-
-def _env_float(name, default, minimum=None, maximum=None):
-    raw = os.environ.get(name)
-    if raw is None or not raw.strip():
-        val = float(default)
-    else:
-        try:
-            val = float(raw.strip())
-        except ValueError as e:
-            raise ValueError(f"Invalid float for {name}: {raw!r}") from e
-    if not math.isfinite(val):
-        raise ValueError(f"Non-finite float for {name}: {raw!r}")
-    if minimum is not None and val < minimum:
-        val = minimum
-    if maximum is not None and val > maximum:
-        val = maximum
-    return val
+try:
+    from common.env import (
+        env_float as _env_float,
+        env_int as _env_int,
+        resolve_conf_dir as _common_resolve_conf_dir,
+    )
+    from common.files import (
+        atomic_write_json as _common_atomic_write_json,
+        ensure_secret_file as _common_ensure_secret_file,
+        write_secret_file as _write_secret_file,
+    )
+    from common.http_server import BoundedThreadingHTTPServer
+    from common.logging import (
+        LogRingBuffer,
+        _RotatingLogStream,
+        sanitize_log_message as _common_sanitize_log_message,
+    )
+    from common.net import (
+        ct_eq as _ct_eq,
+        host_header_hostname as _host_header_hostname,
+        is_loopback_host as _is_loopback_bind,
+        validate_bind_host as _common_validate_bind_host,
+    )
+except ImportError:
+    from .common.env import (  # type: ignore[no-redef]
+        env_float as _env_float,
+        env_int as _env_int,
+        resolve_conf_dir as _common_resolve_conf_dir,
+    )
+    from .common.files import (  # type: ignore[no-redef]
+        atomic_write_json as _common_atomic_write_json,
+        ensure_secret_file as _common_ensure_secret_file,
+        write_secret_file as _write_secret_file,
+    )
+    from .common.http_server import BoundedThreadingHTTPServer  # type: ignore[no-redef]
+    from .common.logging import (  # type: ignore[no-redef]
+        LogRingBuffer,
+        _RotatingLogStream,
+        sanitize_log_message as _common_sanitize_log_message,
+    )
+    from .common.net import (  # type: ignore[no-redef]
+        ct_eq as _ct_eq,
+        host_header_hostname as _host_header_hostname,
+        is_loopback_host as _is_loopback_bind,
+        validate_bind_host as _common_validate_bind_host,
+    )
 
 
 LISTEN_HOST = os.environ.get("MCP_PROXY_HOST", "127.0.0.1").strip() or "127.0.0.1"
@@ -119,8 +132,7 @@ ALLOW_REMOTE = os.environ.get("MCP_ALLOW_REMOTE", "0") == "1"
 LOG_FILE = os.environ.get("MCP_LOG_FILE", "").strip()
 LOG_MAX_BYTES = _env_int("MCP_LOG_MAX_BYTES", 10 * 1024 * 1024, minimum=1024)
 
-CONF_DIR = os.path.expanduser(os.environ.get(
-    "MCP_PROXY_CONF", "~/.config/mcp-auth-proxy"))
+CONF_DIR = _common_resolve_conf_dir()
 MASTER_BEARER_FILE = os.path.join(CONF_DIR, "master_bearer")
 OWNER_CODE_FILE = os.path.join(CONF_DIR, "owner_code")
 COOKIE_SECRET_FILE = os.path.join(CONF_DIR, "cookie_secret")
@@ -205,41 +217,9 @@ _dcr_times_by_ip = {}   # source_ip -> [monotonic timestamps]
 _dcr_times_global = []  # monotonic timestamps across all sources
 
 
-def _is_loopback_bind(host):
-    h = (host or "").strip().lower()
-    if h in ("localhost", "127.0.0.1", "::1"):
-        return True
-    if h.startswith("[") and h.endswith("]"):
-        h = h[1:-1]
-    try:
-        return ipaddress.ip_address(h).is_loopback
-    except ValueError:
-        return False
-
-
 def _validate_bind_host(host, allow_remote=None):
     allow = ALLOW_REMOTE if allow_remote is None else allow_remote
-    if not allow and not _is_loopback_bind(host):
-        raise SystemExit(
-            f"Refusing to bind proxy to non-loopback host {host!r}; "
-            "set MCP_ALLOW_REMOTE=1 to override."
-        )
-
-
-def _host_header_hostname(host_header):
-    if not host_header or not isinstance(host_header, str):
-        return ""
-    raw = host_header.strip()
-    if not raw or any(c.isspace() for c in raw):
-        return ""
-    try:
-        parsed = urllib.parse.urlsplit(f"http://{raw}")
-        _ = parsed.port
-    except ValueError:
-        return ""
-    if parsed.path or parsed.query or parsed.fragment or parsed.username is not None:
-        return ""
-    return (parsed.hostname or "").lower().rstrip(".")
+    _common_validate_bind_host(host, allow_remote=allow, service_name="proxy", exc_cls=SystemExit)
 
 
 def _valid_host(handler):
@@ -327,100 +307,6 @@ def _get_bridge_token():
         return _read_secret(BRIDGE_TOKEN_FILE)
     except FileNotFoundError:
         return ""
-
-
-class _RotatingLogStream:
-    """Thread-safe size-bounded log file stream (rotates 1 backup at max_bytes)."""
-
-    def __init__(self, path, max_bytes=LOG_MAX_BYTES):
-        self.path = os.path.abspath(path)
-        self.max_bytes = max(1024, int(max_bytes))
-        self.encoding = "utf-8"
-        self._lock = threading.Lock()
-        self._rotate_retry_after = 0.0
-        os.makedirs(os.path.dirname(self.path), exist_ok=True)
-        self._fh = self._open_append()
-        try:
-            self._size = os.path.getsize(self.path)
-        except OSError:
-            self._size = 0
-
-    def _open_append(self):
-        fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-        try:
-            os.chmod(self.path, 0o600)
-        except OSError:
-            pass
-        return os.fdopen(fd, "a", encoding="utf-8", buffering=1)
-
-    def _rotate_locked(self):
-        try:
-            self._fh.flush()
-            self._fh.close()
-        except OSError:
-            pass
-        backup = self.path + ".1"
-        rotated = False
-        try:
-            os.replace(self.path, backup)
-            rotated = True
-        except OSError:
-            rotated = False
-        self._fh = self._open_append()
-        if rotated:
-            self._size = 0
-            self._rotate_retry_after = 0.0
-        else:
-            try:
-                self._size = os.path.getsize(self.path)
-            except OSError:
-                pass
-            self._rotate_retry_after = time.monotonic() + 5.0
-
-    def write(self, data):
-        if not data:
-            return 0
-        if isinstance(data, bytes):
-            data = data.decode("utf-8", errors="replace")
-        nbytes = len(data.encode("utf-8"))
-        with self._lock:
-            if (
-                self._size > 0
-                and self._size + nbytes > self.max_bytes
-                and time.monotonic() >= self._rotate_retry_after
-            ):
-                self._rotate_locked()
-            self._fh.write(data)
-            self._fh.flush()
-            self._size += nbytes
-        return len(data)
-
-    def flush(self):
-        with self._lock:
-            self._fh.flush()
-
-    def isatty(self):
-        return False
-
-    def close(self):
-        with self._lock:
-            try:
-                self._fh.close()
-            except OSError:
-                pass
-
-
-def _ct_eq(a, b):
-    """Constant-time equality for str/bytes. hmac.compare_digest() raises
-    TypeError on non-ASCII str, which would crash the handler (and make a
-    non-ASCII owner_code unusable), so compare UTF-8 bytes instead."""
-    if not isinstance(a, (str, bytes)) or not isinstance(b, (str, bytes)):
-        return False
-    if isinstance(a, str):
-        a = a.encode("utf-8", "surrogatepass")
-    if isinstance(b, str):
-        b = b.encode("utf-8", "surrogatepass")
-    return hmac.compare_digest(a, b)
 
 
 def _csrf_binding(cookie_val):
@@ -611,8 +497,13 @@ _store_lock_tls = threading.local()
 
 LOG_RING_MAX_ENTRIES = 500
 LOG_RING_MAX_LINE_LEN = 2048
-_log_ring_lock = threading.Lock()
-_log_ring = collections.deque(maxlen=LOG_RING_MAX_ENTRIES)
+_LOG_BUFFER = LogRingBuffer(
+    max_entries=LOG_RING_MAX_ENTRIES,
+    max_chars=LOG_RING_MAX_LINE_LEN,
+    service="proxy",
+)
+_log_ring_lock = _LOG_BUFFER._lock
+_log_ring = _LOG_BUFFER._entries
 _log_seq = 0
 _LOG_REDACT_TOKENS = (
     "bearer",
@@ -957,99 +848,21 @@ def _load_store():
     return copy.deepcopy(_load_store_readonly())
 
 
-def _write_secret_file(path, text):
-    parent = os.path.dirname(os.path.abspath(path))
-    if parent:
-        os.makedirs(parent, mode=0o700, exist_ok=True)
-        try:
-            os.chmod(parent, 0o700)
-        except OSError:
-            pass
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.write(text)
-        f.flush()
-        try:
-            os.fsync(f.fileno())
-        except OSError:
-            pass
-    try:
-        os.chmod(path, 0o600)
-    except OSError:
-        pass
-
-
 def _ensure_secret_file(path, factory=None):
     """Atomically create a 0600 secret file with O_EXCL or read the winner's value."""
-    parent = os.path.dirname(os.path.abspath(path))
-    if parent:
-        os.makedirs(parent, mode=0o700, exist_ok=True)
-        try:
-            os.chmod(parent, 0o700)
-        except OSError:
-            pass
-    gen = factory or (lambda: secrets.token_urlsafe(32))
-    for _ in range(40):
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                existing = f.read().strip()
-            if existing:
-                return existing, False
-        except FileNotFoundError:
-            pass
-        tok = gen()
-        try:
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        except FileExistsError:
-            time.sleep(0.025)
-            continue
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(tok)
-            f.flush()
-            try:
-                os.fsync(f.fileno())
-            except OSError:
-                pass
-        try:
-            os.chmod(path, 0o600)
-        except OSError:
-            pass
-        return tok, True
-    tok = gen()
-    tmp = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
-    _write_secret_file(tmp, tok)
-    os.replace(tmp, path)
-    with open(path, "r", encoding="utf-8") as f:
-        return (f.read().strip() or tok), True
+    return _common_ensure_secret_file(path, factory=factory, writer=_write_secret_file)
 
 
 def _save_store(data):
     global _store_cache, _store_sig
     store_dir = os.path.dirname(os.path.abspath(STORE_FILE))
     with store_file_lock(store_dir):
-        tmp = (
-            f"{STORE_FILE}.{os.getpid()}.{threading.get_ident()}"
-            f".{secrets.token_hex(6)}.tmp"
+        _common_atomic_write_json(
+            STORE_FILE,
+            data,
+            retries=5,
+            writer=_write_secret_file,
         )
-        try:
-            _write_secret_file(tmp, json.dumps(data))
-            last_exc = None
-            for attempt in range(5):
-                try:
-                    os.replace(tmp, STORE_FILE)
-                    break
-                except OSError as e:
-                    last_exc = e
-                    if attempt < 4:
-                        time.sleep(0.05)
-            else:
-                raise last_exc
-        except Exception:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-            raise
         _store_cache = copy.deepcopy(data)
         try:
             st = os.stat(STORE_FILE)
@@ -1242,43 +1055,24 @@ def _mcp_scope_error(method, body_bytes, scopes, headers=None, allowed_scopes=No
 
 
 def _sanitize_log_message(raw_msg, max_len=LOG_RING_MAX_LINE_LEN):
-    text = str(raw_msg)
-    escaped = "".join(
-        f"\\x{ord(c):02x}" if (ord(c) < 0x20 or 0x7f <= ord(c) <= 0x9f)
-        else (f"\\u{ord(c):04x}" if c in "\u2028\u2029" else c)
-        for c in text
+    return _common_sanitize_log_message(
+        raw_msg,
+        max_chars=max_len,
+        whole_line_redact_tokens=_LOG_REDACT_TOKENS,
+        hex_whitespace=True,
+        truncate_suffix="",
     )
-    low = escaped.lower()
-    if any(tok in low for tok in _LOG_REDACT_TOKENS):
-        escaped = "[redacted]"
-    if len(escaped) > max_len:
-        escaped = escaped[:max_len]
-    return escaped
 
 
 def _append_log_ring(message, level="INFO"):
     global _log_seq
-    ts_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-    with _log_ring_lock:
-        _log_seq += 1
-        entry = {
-            "seq": _log_seq,
-            "ts": ts_iso,
-            "service": "proxy",
-            "level": str(level or "INFO").upper(),
-            "message": message,
-        }
-        _log_ring.append(entry)
-        return entry
+    entry = _LOG_BUFFER.append(message, level=level, service="proxy", sanitize=False)
+    _log_seq = entry["seq"]
+    return entry
 
 
 def _get_log_entries(after=0, limit=100):
-    with _log_ring_lock:
-        entries = [e for e in _log_ring if e["seq"] > after]
-        if limit is not None:
-            entries = entries[:limit]
-        next_seq = entries[-1]["seq"] if entries else _log_seq
-        return {"entries": entries, "next_seq": next_seq}
+    return _LOG_BUFFER.query(after=after, limit=limit, max_limit=LOG_RING_MAX_ENTRIES)
 
 
 def _log(msg, level="INFO", record_ring=True):
@@ -2605,30 +2399,10 @@ class Handler(BaseHTTPRequestHandler):
             conn.close()
 
 
-class ProxyServer(ThreadingHTTPServer):
-    daemon_threads = True
-    allow_reuse_address = True
-
+class ProxyServer(BoundedThreadingHTTPServer):
     def __init__(self, server_address, handler_cls, max_connections=None):
         cap = MAX_CONNECTIONS if max_connections is None else max(1, int(max_connections))
-        self._conn_sem = threading.BoundedSemaphore(cap)
-        super().__init__(server_address, handler_cls)
-
-    def process_request(self, request, client_address):
-        if not self._conn_sem.acquire(blocking=False):
-            self.shutdown_request(request)
-            return
-        try:
-            super().process_request(request, client_address)
-        except Exception:
-            self._conn_sem.release()
-            raise
-
-    def process_request_thread(self, request, client_address):
-        try:
-            super().process_request_thread(request, client_address)
-        finally:
-            self._conn_sem.release()
+        super().__init__(server_address, handler_cls, max_connections=cap)
 
 
 def main():

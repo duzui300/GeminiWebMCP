@@ -38,6 +38,39 @@ if _SRC_DIR not in sys.path:
 import registry as mcp_registry  # noqa: E402
 import server as proxy_server  # noqa: E402
 
+try:
+    from common.env import (
+        env_int as _common_env_int,
+        resolve_conf_dir as _common_resolve_conf_dir,
+    )
+    from common.files import (
+        atomic_write_json as _common_atomic_write_json,
+        write_secret_file as _write_file_0600,
+    )
+    from common.http_server import BoundedThreadingHTTPServer
+    from common.logging import redact_text as _common_redact_text
+    from common.net import (
+        ct_eq as _ct_eq,
+        is_loopback_host,
+        validate_bind_host as _common_validate_bind_host,
+    )
+except ImportError:
+    from .common.env import (  # type: ignore[no-redef]
+        env_int as _common_env_int,
+        resolve_conf_dir as _common_resolve_conf_dir,
+    )
+    from .common.files import (  # type: ignore[no-redef]
+        atomic_write_json as _common_atomic_write_json,
+        write_secret_file as _write_file_0600,
+    )
+    from .common.http_server import BoundedThreadingHTTPServer  # type: ignore[no-redef]
+    from .common.logging import redact_text as _common_redact_text  # type: ignore[no-redef]
+    from .common.net import (  # type: ignore[no-redef]
+        ct_eq as _ct_eq,
+        is_loopback_host,
+        validate_bind_host as _common_validate_bind_host,
+    )
+
 DEFAULT_ADMIN_HOST = "127.0.0.1"
 DEFAULT_ADMIN_PORT = 8030
 DEFAULT_BRIDGE_PORT = 8010
@@ -88,69 +121,36 @@ _STATIC_FILES: Mapping[str, Tuple[str, str]] = {
     "/static/app.js": ("app.js", "application/javascript; charset=utf-8"),
 }
 
-_SECRET_REDACT_PATTERNS = (
-    re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]+"),
-    re.compile(r"(?i)(basic\s+)[A-Za-z0-9._~+/=-]+"),
-    re.compile(r"(?i)((?:access_token|refresh_token|client_secret|owner_code|cookie_secret|bridge_token|master_bearer|code_verifier|token|secret|code)\s*[=:]\s*)([^\s&,\"'\]}]+)"),
-)
-
-
 # ---------------------------------------------------------------------------
 # Helpers: config, loopback validation, redaction, atomic writes
 # ---------------------------------------------------------------------------
 
 def _env_int(name: str, default: int, minimum: int = 1, maximum: int = 65535) -> int:
-    raw = os.environ.get(name, "").strip()
-    if not raw:
-        return default
-    try:
-        val = int(raw)
-    except ValueError as exc:
-        raise ValueError(f"Invalid integer for {name}: {raw!r}") from exc
-    if val < minimum or val > maximum:
-        raise ValueError(f"{name} must be between {minimum} and {maximum}, got {val}")
-    return val
+    return _common_env_int(
+        name,
+        default,
+        minimum=minimum,
+        maximum=maximum,
+        strict_bounds=True,
+    )
 
 
 def resolve_conf_dir(conf_dir: Optional[str] = None) -> str:
-    if conf_dir and str(conf_dir).strip():
-        return os.path.expanduser(str(conf_dir).strip())
-    for key in ("MCP_CONF_DIR", "MCP_PROXY_CONF"):
-        val = os.environ.get(key, "").strip()
-        if val:
-            return os.path.expanduser(val)
-    return os.path.expanduser(DEFAULT_CONF_DIR)
-
-
-def is_loopback_host(host: str) -> bool:
-    """Return True strictly for loopback addresses (127.0.0.1, ::1, localhost)."""
-    if not isinstance(host, str):
-        return False
-    h = host.strip().lower()
-    if not h:
-        return False
-    if h.startswith("[") and h.endswith("]"):
-        h = h[1:-1]
-    if h in _LOOPBACK_HOSTS:
-        return True
-    try:
-        ip = ipaddress.ip_address(h)
-        return ip.is_loopback
-    except ValueError:
-        return False
+    return _common_resolve_conf_dir(
+        conf_dir,
+        env_keys=("MCP_CONF_DIR", "MCP_PROXY_CONF"),
+        default=DEFAULT_CONF_DIR,
+    )
 
 
 def validate_bind_host(host: str) -> str:
     """Enforce hard loopback-only bind regardless of MCP_ALLOW_REMOTE."""
-    if not is_loopback_host(host):
-        raise ValueError(
-            f"Refusing to bind admin server to non-loopback host {host!r}. "
-            "Admin server is strictly restricted to loopback (127.0.0.1 / ::1 / localhost)."
-        )
-    h = host.strip()
-    if h.startswith("[") and h.endswith("]"):
-        h = h[1:-1]
-    return h
+    return _common_validate_bind_host(
+        host,
+        allow_remote=False,
+        service_name="admin server",
+        exc_cls=ValueError,
+    )
 
 
 def _read_secret_file(path: str) -> str:
@@ -161,48 +161,9 @@ def _read_secret_file(path: str) -> str:
         return ""
 
 
-def _write_file_0600(path: str, content: str) -> None:
-    parent = os.path.dirname(os.path.abspath(path))
-    if parent:
-        os.makedirs(parent, mode=0o700, exist_ok=True)
-        try:
-            os.chmod(parent, 0o700)
-        except OSError:
-            pass
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.write(content)
-        f.flush()
-        try:
-            os.fsync(f.fileno())
-        except OSError:
-            pass
-    try:
-        os.chmod(path, 0o600)
-    except OSError:
-        pass
-
-
-def _ct_eq(a: str, b: str) -> bool:
-    return hmac.compare_digest(str(a).encode("utf-8"), str(b).encode("utf-8"))
-
-
 def redact_text(text: str, extra_secrets: Sequence[str] = ()) -> str:
     """Redact known secrets and token patterns from text."""
-    if not isinstance(text, str):
-        return str(text)
-    out = text
-    for sec in extra_secrets:
-        if sec and len(sec) >= 4:
-            out = out.replace(sec, "[REDACTED]")
-    for pat in _SECRET_REDACT_PATTERNS:
-        out = pat.sub(r"\1[REDACTED]", out)
-    # Strip/escape control characters other than tab/newline
-    out = "".join(
-        ch if (ord(ch) >= 32 or ch in ("\n", "\t")) else f"\\x{ord(ch):02x}"
-        for ch in out
-    )
-    return out
+    return _common_redact_text(text, extra_secrets=extra_secrets, preserve_newlines_tabs=True)
 
 
 def redact_headers(
@@ -372,10 +333,7 @@ def _parse_json_or_sse(raw: bytes, content_type: str) -> Any:
 # Admin Server
 # ---------------------------------------------------------------------------
 
-class AdminServer(http.server.ThreadingHTTPServer):
-    allow_reuse_address = True
-    daemon_threads = True
-
+class AdminServer(BoundedThreadingHTTPServer):
     def __init__(
         self,
         server_address: Tuple[str, int] = (DEFAULT_ADMIN_HOST, DEFAULT_ADMIN_PORT),
@@ -386,6 +344,7 @@ class AdminServer(http.server.ThreadingHTTPServer):
         registry_path: Optional[str] = None,
         bridge_token_file: Optional[str] = None,
         public_host: Optional[str] = None,
+        max_connections: int = 64,
     ) -> None:
         host = validate_bind_host(server_address[0])
         port = int(server_address[1])
@@ -422,7 +381,7 @@ class AdminServer(http.server.ThreadingHTTPServer):
         self.public_host_override = public_host
         self._ephemeral_cookie_secret = secrets.token_urlsafe(32)
         self._registry_lock = threading.RLock()
-        super().__init__((host, port), AdminRequestHandler)
+        super().__init__((host, port), AdminRequestHandler, max_connections=max_connections)
         self.bound_port = int(self.server_address[1])
 
     def get_owner_code(self) -> str:
@@ -964,22 +923,12 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
         return data
 
     def _write_offline_store_locked(self, data: Mapping[str, Any]) -> None:
-        path = self.server.store_path()
-        tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(6)}.tmp"
-        try:
-            _write_file_0600(tmp, json.dumps(data))
-            os.replace(tmp, path)
-            try:
-                os.chmod(path, 0o600)
-            except OSError:
-                pass
-        except Exception:
-            try:
-                if os.path.exists(tmp):
-                    os.unlink(tmp)
-            except OSError:
-                pass
-            raise
+        _common_atomic_write_json(
+            self.server.store_path(),
+            data,
+            retries=5,
+            writer=_write_file_0600,
+        )
 
     def _build_sanitized_oauth_state_from_store(self) -> Dict[str, Any]:
         now = time.time()

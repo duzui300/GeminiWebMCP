@@ -25,48 +25,29 @@ import secrets
 import sys
 import threading
 import urllib.parse
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
+
+try:
+    from common.env import env_int as _common_env_int
+    from common.http_server import BoundedThreadingHTTPServer
+except ImportError:
+    from .common.env import env_int as _common_env_int  # type: ignore[no-redef]
+    from .common.http_server import BoundedThreadingHTTPServer  # type: ignore[no-redef]
 
 CLIENT_SOCKET_TIMEOUT = float(os.environ.get("MCP_CLIENT_TIMEOUT", "30"))
 
 
 def _env_int(name, default, minimum=1):
-    raw = os.environ.get(name)
-    if raw is None or not raw.strip():
-        return default
-    try:
-        return max(minimum, int(raw))
-    except ValueError:
-        return default
+    return _common_env_int(name, default, minimum=minimum, on_invalid="default")
 
 
 MAX_CONNECTIONS = _env_int("MCP_MAX_CONNECTIONS", 32, minimum=1)
 
 
-class BoundedRedirectServer(ThreadingHTTPServer):
-    daemon_threads = True
-    allow_reuse_address = True
-
+class BoundedRedirectServer(BoundedThreadingHTTPServer):
     def __init__(self, server_address, handler_cls, max_connections=None):
         cap = MAX_CONNECTIONS if max_connections is None else max(1, int(max_connections))
-        self._conn_sem = threading.BoundedSemaphore(cap)
-        super().__init__(server_address, handler_cls)
-
-    def process_request(self, request, client_address):
-        if not self._conn_sem.acquire(blocking=False):
-            self.shutdown_request(request)
-            return
-        try:
-            super().process_request(request, client_address)
-        except Exception:
-            self._conn_sem.release()
-            raise
-
-    def process_request_thread(self, request, client_address):
-        try:
-            super().process_request_thread(request, client_address)
-        finally:
-            self._conn_sem.release()
+        super().__init__(server_address, handler_cls, max_connections=cap)
 
 
 def validate_location(location):
