@@ -27,7 +27,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass `
 
 This verifies Python 3.9+ (and Node.js 20+ when needed), copies the runtime files and Windows launchers into `%USERPROFILE%\services\mcp-auth-proxy`, updates `%USERPROFILE%\.config\mcp-auth-proxy\public_host` and `%USERPROFILE%\.config\mcp-auth-proxy\env` (preserving existing custom keys and `mcp_servers.json`), registers three logon tasks (`DesktopCommanderBridge`, `McpAuthProxy`, and `McpAdminGui`) using `pythonw.exe` + `run-service.pyw` (no console window, automatic process-tree cleanup on stop), starts them, and verifies local health.
 
-Optional flags: `-NoStart` (register tasks without starting), `-SkipAcl` (skip `icacls` tightening).
+Optional flags: `-ConfDir <path>`, `-BridgePort <port>`, `-ProxyPort <port>`, `-AdminPort <port>`, `-ChildCmd <cmd>`, `-NoStart` (register tasks without starting), `-SkipAcl` (skip `icacls` tightening), `-Help` (print usage and exit).
 
 To stop and remove the tasks later (secrets, `env`, and `mcp_servers.json` are preserved):
 
@@ -44,7 +44,7 @@ chmod +x deploy/launchd/install.sh deploy/launchd/uninstall.sh
 ./deploy/launchd/install.sh your-host.your-tailnet.ts.net
 ```
 
-Supported options: `--no-start`, `--conf-dir <path>`, `-h` / `--help`.
+Supported options: `--no-start`, `--conf-dir <path>`, `--bridge-port <port>`, `--proxy-port <port>`, `--admin-port <port>`, `--child-cmd <cmd>`, `-h` / `--help`.
 
 This generates `com.mcp.desktop-commander-bridge`, `com.mcp.auth-proxy`, and `com.mcp.admin-gui` in `~/Library/LaunchAgents` with `Umask` `63` (`0077` octal), separate `*.launchd.log` stdout/stderr files (preventing log rotation conflicts with `MCP_LOG_FILE`), and polls local health endpoints after `launchctl bootstrap`.
 

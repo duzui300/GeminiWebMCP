@@ -1,6 +1,12 @@
+param(
+    [string]$ConfDir
+)
+
 $ErrorActionPreference = "Stop"
 
-$ConfDir = if ($env:MCP_PROXY_CONF) { $env:MCP_PROXY_CONF } else { Join-Path $HOME ".config\mcp-auth-proxy" }
+if ([string]::IsNullOrWhiteSpace($ConfDir)) {
+    $ConfDir = if ($env:MCP_PROXY_CONF) { $env:MCP_PROXY_CONF } else { Join-Path $HOME ".config\mcp-auth-proxy" }
+}
 New-Item -ItemType Directory -Force -Path $ConfDir | Out-Null
 
 # Load <MCP_PROXY_CONF>\env without overriding explicit process environment variables
@@ -17,7 +23,7 @@ if (Test-Path $EnvFile) {
         if ($v.Length -ge 2 -and (($v.StartsWith('"') -and $v.EndsWith('"')) -or ($v.StartsWith("'") -and $v.EndsWith("'")))) {
             $q = $v[0]
             $v = $v.Substring(1, $v.Length - 2)
-            if ($q -eq '"') { $v = $v.Replace('\"', '"').Replace('\\', '\') }
+            if ($q -eq '"') { $v = [Regex]::Replace($v, '\\(["\\])', '$1') }
         }
         if ($k -and -not (Test-Path "Env:$k")) {
             Set-Item -Path "Env:$k" -Value $v
@@ -39,7 +45,9 @@ $env:PYTHONUNBUFFERED = "1"
 $env:PYTHONUTF8 = "1"
 $env:MCP_PROXY_CONF = $ConfDir
 if (-not $env:MCP_PROXY_PORT) { $env:MCP_PROXY_PORT = "8020" }
-if (-not $env:MCP_UPSTREAM_PORT) { $env:MCP_UPSTREAM_PORT = "8010" }
+if ([string]::IsNullOrWhiteSpace($env:MCP_UPSTREAM_PORT)) {
+    $env:MCP_UPSTREAM_PORT = if (-not [string]::IsNullOrWhiteSpace($env:MCP_BRIDGE_PORT)) { $env:MCP_BRIDGE_PORT.Trim() } else { "8010" }
+}
 
 $ServerPy = Join-Path $PSScriptRoot "server.py"
 $LogFile = Join-Path $ConfDir "proxy.log"

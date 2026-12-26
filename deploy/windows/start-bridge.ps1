@@ -1,7 +1,13 @@
+param(
+    [string]$ConfDir
+)
+
 $ErrorActionPreference = "Stop"
 # Expose Desktop Commander MCP on localhost only (127.0.0.1:8010) via the
 # bounded-pool bridge (slot 0 warm, scales up on demand to MCP_CHILD_POOL_SIZE).
-$ConfDir = if ($env:MCP_PROXY_CONF) { $env:MCP_PROXY_CONF } else { Join-Path $HOME ".config\mcp-auth-proxy" }
+if ([string]::IsNullOrWhiteSpace($ConfDir)) {
+    $ConfDir = if ($env:MCP_PROXY_CONF) { $env:MCP_PROXY_CONF } else { Join-Path $HOME ".config\mcp-auth-proxy" }
+}
 New-Item -ItemType Directory -Force -Path $ConfDir | Out-Null
 
 # Load <MCP_PROXY_CONF>\env without overriding explicit process environment variables
@@ -18,7 +24,7 @@ if (Test-Path $EnvFile) {
         if ($v.Length -ge 2 -and (($v.StartsWith('"') -and $v.EndsWith('"')) -or ($v.StartsWith("'") -and $v.EndsWith("'")))) {
             $q = $v[0]
             $v = $v.Substring(1, $v.Length - 2)
-            if ($q -eq '"') { $v = $v.Replace('\"', '"').Replace('\\', '\') }
+            if ($q -eq '"') { $v = [Regex]::Replace($v, '\\(["\\])', '$1') }
         }
         if ($k -and -not (Test-Path "Env:$k")) {
             Set-Item -Path "Env:$k" -Value $v

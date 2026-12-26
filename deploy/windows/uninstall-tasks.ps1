@@ -24,7 +24,7 @@ $roots = @(
     $allProcs | Where-Object {
         -not $protected.Contains([int]$_.ProcessId) -and
         $_.Name -in @("pythonw.exe", "python.exe", "powershell.exe", "wscript.exe") -and
-        $_.CommandLine -match "$escapedSvc\\(run-service\.pyw|bridge\.py|server\.py|admin\.py|start-(bridge|proxy)\.ps1|run-hidden\.vbs)"
+        $_.CommandLine -match "$escapedSvc\\(run-service\.pyw|bridge\.py|server\.py|admin\.py|start-(bridge|proxy|admin)\.ps1|run-hidden\.vbs)"
     }
 )
 $toKill = New-Object 'System.Collections.Generic.HashSet[int]'

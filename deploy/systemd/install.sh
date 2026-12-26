@@ -134,34 +134,91 @@ fi
 
 DEFAULT_CONF_DIR="$HOME/.config/mcp-auth-proxy"
 CONF_DIR="${CONF_DIR_ARG:-${MCP_PROXY_CONF:-$DEFAULT_CONF_DIR}}"
+if printf '%s' "$CONF_DIR" | "$PYTHON_BIN" -c 'import sys; s = sys.stdin.read(); raise SystemExit(1 if ("\n" in s or "\r" in s) else 0)'; then
+  :
+else
+  echo "Error: --conf-dir must not contain newline characters." >&2
+  exit 1
+fi
 SERVICE_DIR="$HOME/services/mcp-auth-proxy"
 UNIT_DIR="$HOME/.config/systemd/user"
 ENV_FILE="$CONF_DIR/env"
 REGISTRY_FILE="$CONF_DIR/mcp_servers.json"
 
-# 2. Auto-detect Node/npx (PATH, nvm, fnm, volta)
+# 2. Auto-detect Node 20+/npx (PATH, Homebrew, nvm, fnm, volta)
+check_node_version() {
+  local node_bin="$1"
+  local npx_bin="$2"
+  if [ -z "$node_bin" ] || [ ! -x "$node_bin" ] || [ -z "$npx_bin" ] || [ ! -x "$npx_bin" ]; then
+    return 1
+  fi
+  local ver major
+  ver="$("$node_bin" -v 2>/dev/null || true)"
+  major="$(printf '%s' "$ver" | sed -n 's/^v\([0-9][0-9]*\).*/\1/p')"
+  if [ -z "$major" ] || [ "$major" -lt 20 ]; then
+    return 2
+  fi
+  return 0
+}
+
+list_versioned_node_bins() {
+  local base_dir="$1"
+  local rel_bin="$2"
+  [ -d "$base_dir" ] || return 0
+  "$PYTHON_BIN" - "$base_dir" "$rel_bin" <<'PY'
+import os
+import re
+import sys
+
+base_dir, rel_bin = sys.argv[1], sys.argv[2]
+
+def semver_key(name):
+    m = re.match(r'^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?', name)
+    if m:
+        nums = tuple(int(g) if g is not None else 0 for g in m.groups())
+        return (1, nums, name)
+    return (0, (0, 0, 0), name)
+
+try:
+    entries = os.listdir(base_dir)
+except OSError:
+    entries = []
+
+for name in sorted(entries, key=semver_key, reverse=True):
+    bin_dir = os.path.join(base_dir, name, rel_bin)
+    npx_path = os.path.join(bin_dir, "npx")
+    if os.path.isfile(npx_path) and os.access(npx_path, os.X_OK):
+        print(bin_dir)
+PY
+}
+
 detect_node_dir() {
+  local candidates=()
   local npx_in_path
   npx_in_path="$(command -v npx || true)"
   if [ -n "$npx_in_path" ] && [ -x "$npx_in_path" ]; then
-    dirname "$npx_in_path"
-    return 0
+    candidates+=("$(dirname "$npx_in_path")")
   fi
 
-  local candidates=()
+  local std_dir
+  for std_dir in /home/linuxbrew/.linuxbrew/bin /opt/homebrew/bin /usr/local/bin; do
+    [ -x "$std_dir/npx" ] && candidates+=("$std_dir")
+  done
+
   local nvm_root="${NVM_DIR:-$HOME/.nvm}"
   if [ -d "$nvm_root/versions/node" ]; then
     while IFS= read -r d; do
-      [ -x "$d/npx" ] && candidates+=("$d")
-    done < <(ls -1d "$nvm_root"/versions/node/*/bin 2>/dev/null | sort -rV)
+      [ -n "$d" ] && candidates+=("$d")
+    done < <(list_versioned_node_bins "$nvm_root/versions/node" "bin")
   fi
 
   local fnm_roots=("${FNM_DIR:-$HOME/.local/share/fnm}" "$HOME/.fnm")
+  local fnm_root
   for fnm_root in "${fnm_roots[@]}"; do
     if [ -d "$fnm_root/node-versions" ]; then
       while IFS= read -r d; do
-        [ -x "$d/npx" ] && candidates+=("$d")
-      done < <(ls -1d "$fnm_root"/node-versions/*/installation/bin 2>/dev/null | sort -rV)
+        [ -n "$d" ] && candidates+=("$d")
+      done < <(list_versioned_node_bins "$fnm_root/node-versions" "installation/bin")
     fi
   done
 
@@ -169,6 +226,14 @@ detect_node_dir() {
   if [ -x "$volta_bin/npx" ]; then
     candidates+=("$volta_bin")
   fi
+
+  local dir
+  for dir in "${candidates[@]}"; do
+    if check_node_version "${dir}/node" "${dir}/npx"; then
+      printf '%s' "$dir"
+      return 0
+    fi
+  done
 
   if [ ${#candidates[@]} -gt 0 ]; then
     printf '%s' "${candidates[0]}"
@@ -196,6 +261,7 @@ elif [ -n "${MCP_CHILD_CMD:-}" ]; then
   EFFECTIVE_CHILD_CMD="$MCP_CHILD_CMD"
 elif [ -f "$ENV_FILE" ]; then
   EFFECTIVE_CHILD_CMD="$("$PYTHON_BIN" - "$ENV_FILE" <<'PY'
+import re
 import sys
 
 def read_key(path, target):
@@ -214,7 +280,10 @@ def read_key(path, target):
                 k = k.strip()
                 v = v.strip()
                 if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+                    quote = v[0]
                     v = v[1:-1]
+                    if quote == '"':
+                        v = re.sub(r'\\(["\\])', r'\1', v)
                 if k == target:
                     val = v
     except OSError:
@@ -274,27 +343,12 @@ print("require")
 PY
 )"
 
-check_node_version() {
-  local node_bin="$1"
-  local npx_bin="$2"
-  if [ -z "$node_bin" ] || [ ! -x "$node_bin" ] || [ -z "$npx_bin" ] || [ ! -x "$npx_bin" ]; then
-    return 1
-  fi
-  local ver major
-  ver="$("$node_bin" -v 2>/dev/null || true)"
-  major="$(printf '%s' "$ver" | sed -n 's/^v\([0-9][0-9]*\).*/\1/p')"
-  if [ -z "$major" ] || [ "$major" -lt 20 ]; then
-    return 2
-  fi
-  return 0
-}
-
 if [ "$NODE_REQUIREMENT" = "require" ] || [ "$NODE_REQUIREMENT" = "warn_registry" ]; then
   node_rc=0
   check_node_version "$NODE_BIN" "$NPX_BIN" || node_rc=$?
   if [ "$node_rc" -ne 0 ]; then
     if [ "$node_rc" -eq 1 ]; then
-      msg="Node.js 20+ and npx were not found in PATH, nvm, fnm, or volta."
+      msg="Node.js 20+ and npx were not found in PATH, Homebrew, nvm, fnm, or volta."
     else
       found_v="$("$NODE_BIN" -v 2>/dev/null || echo "unknown")"
       msg="Node.js 20+ is required for Desktop Commander (found ${found_v} at ${NODE_BIN})."
@@ -457,6 +511,7 @@ PY
 
 # Read effective ports from env file for health checks and summary
 read -r EFF_BRIDGE_PORT EFF_PROXY_PORT EFF_ADMIN_PORT < <("$PYTHON_BIN" - "$ENV_FILE" <<'PY'
+import re
 import sys
 
 vals = {}
@@ -474,7 +529,10 @@ try:
             k = k.strip()
             v = v.strip()
             if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+                quote = v[0]
                 v = v[1:-1]
+                if quote == '"':
+                    v = re.sub(r'\\(["\\])', r'\1', v)
             vals[k] = v
 except OSError:
     pass
@@ -487,44 +545,93 @@ print(
 PY
 )
 
-# 5. Generate systemd user unit files
-if [ "$CONF_DIR" = "$DEFAULT_CONF_DIR" ]; then
-  CONF_DIR_UNIT="%h/.config/mcp-auth-proxy"
-else
-  CONF_DIR_UNIT="$CONF_DIR"
-fi
-
+# 5. Generate systemd user unit files (with newline validation, specifier escaping, and quoting)
 BRIDGE_UNIT="$UNIT_DIR/gemini-web-mcp-bridge.service"
 PROXY_UNIT="$UNIT_DIR/gemini-web-mcp-proxy.service"
 ADMIN_UNIT="$UNIT_DIR/gemini-web-mcp-admin.service"
 
-cat > "$BRIDGE_UNIT" <<EOF
-[Unit]
+"$PYTHON_BIN" - \
+  "$CONF_DIR" "$DEFAULT_CONF_DIR" "$SERVICE_PATH" "$PYTHON_BIN" "$PUBLIC_HOST" \
+  "$EFF_BRIDGE_PORT" "$EFF_PROXY_PORT" "$EFF_ADMIN_PORT" \
+  "$BRIDGE_UNIT" "$PROXY_UNIT" "$ADMIN_UNIT" <<'PY'
+import os
+import sys
+
+(
+    conf_dir,
+    default_conf_dir,
+    service_path,
+    python_bin,
+    public_host,
+    eff_bridge_port,
+    eff_proxy_port,
+    eff_admin_port,
+    bridge_unit,
+    proxy_unit,
+    admin_unit,
+) = sys.argv[1:12]
+
+def reject_newlines(label, val):
+    if "\n" in val or "\r" in val:
+        raise SystemExit(f"Error: {label} must not contain newline characters.")
+
+reject_newlines("--conf-dir", conf_dir)
+reject_newlines("PATH", service_path)
+reject_newlines("python3 path", python_bin)
+reject_newlines("public-host", public_host)
+
+def esc_specifier(val):
+    return val.replace("%", "%%")
+
+def quote_systemd(val, *, escape_percent=True):
+    s = esc_specifier(val) if escape_percent else val
+    s = s.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{s}"'
+
+is_default_conf = (
+    os.path.abspath(os.path.expanduser(conf_dir))
+    == os.path.abspath(os.path.expanduser(default_conf_dir))
+)
+if is_default_conf:
+    conf_dir_unit = "%h/.config/mcp-auth-proxy"
+    conf_dir_env_quoted = quote_systemd(conf_dir_unit, escape_percent=False)
+else:
+    conf_dir_unit = esc_specifier(conf_dir)
+    conf_dir_env_quoted = quote_systemd(conf_dir, escape_percent=True)
+
+env_path_line = f"Environment={quote_systemd(f'PATH={service_path}', escape_percent=True)}"
+env_conf_line = f"Environment={quote_systemd('MCP_PROXY_CONF=' + (conf_dir_unit if is_default_conf else conf_dir), escape_percent=not is_default_conf)}"
+env_host_line = f"Environment={quote_systemd(f'MCP_PUBLIC_HOST={public_host}', escape_percent=True)}"
+# Keep EnvironmentFile unquoted (systemd rejects quoted EnvironmentFile paths as non-absolute)
+env_file_line = f"EnvironmentFile=-{conf_dir_unit}/env"
+python_exec = quote_systemd(python_bin, escape_percent=True)
+
+bridge_content = f"""[Unit]
 Description=GeminiWebMCP bounded-pool MCP bridge (stdio -> Streamable HTTP, localhost only)
 After=network.target
 
 [Service]
 Type=simple
 UMask=0077
+NoNewPrivileges=yes
 Environment=PYTHONUNBUFFERED=1
 Environment=PYTHONUTF8=1
-Environment=PATH=${SERVICE_PATH}
+{env_path_line}
 Environment=MCP_BRIDGE_HOST=127.0.0.1
-Environment=MCP_BRIDGE_PORT=${EFF_BRIDGE_PORT}
-Environment=MCP_PROXY_CONF=${CONF_DIR_UNIT}
+Environment=MCP_BRIDGE_PORT={eff_bridge_port}
+{env_conf_line}
 Environment=MCP_CHILD_POOL_SIZE=8
 Environment=MCP_CHILD_IDLE_TTL=300
-EnvironmentFile=-${CONF_DIR_UNIT}/env
-ExecStart=${PYTHON_BIN} %h/services/mcp-auth-proxy/bridge.py
+{env_file_line}
+ExecStart={python_exec} "%h/services/mcp-auth-proxy/bridge.py"
 Restart=on-failure
 RestartSec=3
 
 [Install]
 WantedBy=default.target
-EOF
+"""
 
-cat > "$PROXY_UNIT" <<EOF
-[Unit]
+proxy_content = f"""[Unit]
 Description=GeminiWebMCP OAuth 2.0 auth proxy
 After=network.target gemini-web-mcp-bridge.service
 Wants=gemini-web-mcp-bridge.service
@@ -532,23 +639,23 @@ Wants=gemini-web-mcp-bridge.service
 [Service]
 Type=simple
 UMask=0077
+NoNewPrivileges=yes
 Environment=PYTHONUNBUFFERED=1
 Environment=PYTHONUTF8=1
-Environment=MCP_PROXY_PORT=${EFF_PROXY_PORT}
-Environment=MCP_UPSTREAM_PORT=${EFF_BRIDGE_PORT}
-Environment=MCP_PROXY_CONF=${CONF_DIR_UNIT}
-Environment=MCP_PUBLIC_HOST=${PUBLIC_HOST}
-EnvironmentFile=-${CONF_DIR_UNIT}/env
-ExecStart=${PYTHON_BIN} %h/services/mcp-auth-proxy/server.py
+Environment=MCP_PROXY_PORT={eff_proxy_port}
+Environment=MCP_UPSTREAM_PORT={eff_bridge_port}
+{env_conf_line}
+{env_host_line}
+{env_file_line}
+ExecStart={python_exec} "%h/services/mcp-auth-proxy/server.py"
 Restart=on-failure
 RestartSec=3
 
 [Install]
 WantedBy=default.target
-EOF
+"""
 
-cat > "$ADMIN_UNIT" <<EOF
-[Unit]
+admin_content = f"""[Unit]
 Description=GeminiWebMCP Local Admin GUI (loopback only)
 After=network.target gemini-web-mcp-bridge.service gemini-web-mcp-proxy.service
 Wants=gemini-web-mcp-bridge.service gemini-web-mcp-proxy.service
@@ -556,21 +663,32 @@ Wants=gemini-web-mcp-bridge.service gemini-web-mcp-proxy.service
 [Service]
 Type=simple
 UMask=0077
+NoNewPrivileges=yes
 Environment=PYTHONUNBUFFERED=1
 Environment=PYTHONUTF8=1
+{env_path_line}
 Environment=MCP_ADMIN_HOST=127.0.0.1
-Environment=MCP_ADMIN_PORT=${EFF_ADMIN_PORT}
-Environment=MCP_BRIDGE_PORT=${EFF_BRIDGE_PORT}
-Environment=MCP_PROXY_PORT=${EFF_PROXY_PORT}
-Environment=MCP_PROXY_CONF=${CONF_DIR_UNIT}
-EnvironmentFile=-${CONF_DIR_UNIT}/env
-ExecStart=${PYTHON_BIN} %h/services/mcp-auth-proxy/admin.py
+Environment=MCP_ADMIN_PORT={eff_admin_port}
+Environment=MCP_BRIDGE_PORT={eff_bridge_port}
+Environment=MCP_PROXY_PORT={eff_proxy_port}
+{env_conf_line}
+{env_file_line}
+ExecStart={python_exec} "%h/services/mcp-auth-proxy/admin.py"
 Restart=on-failure
 RestartSec=3
 
 [Install]
 WantedBy=default.target
-EOF
+"""
+
+for unit_path, content in (
+    (bridge_unit, bridge_content),
+    (proxy_unit, proxy_content),
+    (admin_unit, admin_content),
+):
+    with open(unit_path, "w", encoding="utf-8") as fh:
+        fh.write(content)
+PY
 
 # 6. Reload, enable, restart, and health-check (unless --no-start)
 if [ "$NO_START" -eq 0 ]; then
@@ -641,6 +759,17 @@ echo "Logs: journalctl --user -u gemini-web-mcp-proxy -n 50 --no-pager"
 
 PUBLIC_HOST_DISPLAY="${PUBLIC_HOST:-<your-tailscale-host>}"
 OWNER_CODE_FILE="${CONF_DIR}/owner_code"
+SNIPPETS_CONF_ARG="$("$PYTHON_BIN" - "$CONF_DIR" "$DEFAULT_CONF_DIR" <<'PY'
+import os
+import shlex
+import sys
+
+conf_dir = os.path.abspath(os.path.expanduser(sys.argv[1]))
+default_dir = os.path.abspath(os.path.expanduser(sys.argv[2]))
+if conf_dir != default_dir:
+    print(f" --conf-dir {shlex.quote(sys.argv[1])}")
+PY
+)"
 echo ""
 echo "Next Steps:"
 echo "  1. Expose the proxy over HTTPS with Tailscale Funnel:"
@@ -651,4 +780,4 @@ echo "  3. Open the local Admin GUI to manage servers and OAuth:"
 echo "       http://127.0.0.1:${EFF_ADMIN_PORT}"
 echo "     Sign in using the owner_code stored in: ${OWNER_CODE_FILE}"
 echo "  4. Generate ready-to-paste client configs and smoke tests:"
-echo "       ${PYTHON_BIN} \"${SERVICE_DIR}/registry.py\" snippets"
+echo "       ${PYTHON_BIN} \"${SERVICE_DIR}/registry.py\" snippets${SNIPPETS_CONF_ARG}"
