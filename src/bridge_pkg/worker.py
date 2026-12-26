@@ -17,11 +17,18 @@ from .config import BridgeConfig, _log, resolve_cfg_value
 from .sessions import SessionManager
 from .stdio_transport import (
     _close_proc_pipes,
+    _expand_user_path,
     _iter_bounded_lines,
     _kill_proc_tree,
+    _prepare_child_argv,
     _sanitized_child_env,
     resolve_child_cmd,
 )
+
+try:
+    from common.logging import redact_cli_argv as _redact_cli_argv
+except ImportError:
+    from ..common.logging import redact_cli_argv as _redact_cli_argv  # type: ignore[no-redef]
 
 PendingEntry = Tuple[threading.Event, Dict[str, Any], Any, Optional[str]]
 
@@ -524,7 +531,8 @@ class MCPChildWorker:
             cmd = list(resolve_child_cmd(config=self._config))
         else:
             cmd = list(self._cmd_resolver())
-        _log(f"{self._log_prefix} starting MCP child: {' '.join(cmd)}")
+        cmd = _prepare_child_argv(cmd)
+        _log(f"{self._log_prefix} starting MCP child: {_redact_cli_argv(cmd)}")
         popen_kw: Dict[str, Any] = dict(
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -533,7 +541,7 @@ class MCPChildWorker:
             env=_sanitized_child_env(extra_env=self._env),
         )
         if self._cwd is not None:
-            popen_kw["cwd"] = self._cwd
+            popen_kw["cwd"] = _expand_user_path(self._cwd)
         if os.name == "nt":
             popen_kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         else:
@@ -687,6 +695,8 @@ class MCPChildWorker:
         with self._lifecycle_lock:
             with self._pending_lock:
                 if self._stopping or self._proc is None:
+                    return False
+                if self._leased_session_id is not None:
                     return False
                 if self._in_flight > 0 or self._pending_inits > 0 or self._active_streams > 0:
                     return False

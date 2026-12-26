@@ -5,6 +5,7 @@ Python 3.9+ standard library only.
 from __future__ import annotations
 
 import os
+import re
 import signal
 import subprocess
 from typing import Any, Callable, Dict, FrozenSet, Iterator, List, Mapping, Optional, Tuple
@@ -14,7 +15,9 @@ from .config import BridgeConfig, get_facade_attr, resolve_cfg_value
 try:
     from common.child_cmd import (
         dc_package_version as _dc_package_version,
+        expand_user_path as _expand_user_path,
         find_cached_dc_entrypoint as _common_find_cached_dc_entrypoint,
+        prepare_child_argv as _prepare_child_argv,
         resolve_child_argv as _common_resolve_child_argv,
         split_child_cmd as _split_child_cmd,
         which_executable as _which_executable,
@@ -22,7 +25,9 @@ try:
 except ImportError:
     from ..common.child_cmd import (  # type: ignore[no-redef]
         dc_package_version as _dc_package_version,
+        expand_user_path as _expand_user_path,
         find_cached_dc_entrypoint as _common_find_cached_dc_entrypoint,
+        prepare_child_argv as _prepare_child_argv,
         resolve_child_argv as _common_resolve_child_argv,
         split_child_cmd as _split_child_cmd,
         which_executable as _which_executable,
@@ -67,26 +72,61 @@ _CHILD_ENV_STRIP_EXACT: FrozenSet[str] = frozenset({
 })
 
 
+_SENSITIVE_HOST_ENV_EXACT: FrozenSet[str] = frozenset({
+    "DATABASE_URL",
+    "REDIS_URL",
+    "MONGODB_URI",
+    "MONGO_URI",
+    "MYSQL_PWD",
+    "PGPASSWORD",
+    "PGPASSFILE",
+    "SSH_AUTH_SOCK",
+    "GPG_AGENT_INFO",
+    "DOCKER_AUTH_CONFIG",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "PIP_INDEX_URL",
+    "PIP_EXTRA_INDEX_URL",
+    "NPM_CONFIG__AUTHTOKEN",
+    "NETRC",
+    "KUBECONFIG",
+})
+_SENSITIVE_HOST_ENV_RE = re.compile(
+    r"(?:^|_)(?:SECRET|TOKEN|PASSWORD|PASSWD|API_?KEY|ACCESS_KEY|PRIVATE_KEY|"
+    r"CREDENTIAL|CREDENTIALS|AUTH_?TOKEN|CLIENT_SECRET|BEARER|COOKIE|PAT|"
+    r"SIGNING_KEY|ENCRYPTION_KEY|MASTER_KEY|SESSION_KEY)(?:_|$)|"
+    r"(?:SECRET|TOKEN|PASSWORD|PASSWD|API_?KEY|PRIVATE_KEY|CREDENTIAL)\Z",
+    re.IGNORECASE,
+)
+
+
 def _is_stripped_child_env_key(key: str) -> bool:
     upper = key.upper()
-    return upper.startswith(_CHILD_ENV_STRIP_PREFIXES) or upper in _CHILD_ENV_STRIP_EXACT
+    return (
+        upper.startswith("MCP_")
+        or upper.startswith(_CHILD_ENV_STRIP_PREFIXES)
+        or upper in _CHILD_ENV_STRIP_EXACT
+    )
+
+
+def _is_sensitive_host_env_key(key: str) -> bool:
+    upper = key.upper()
+    return upper in _SENSITIVE_HOST_ENV_EXACT or bool(_SENSITIVE_HOST_ENV_RE.search(upper))
 
 
 def _sanitized_child_env(
     base_env: Optional[Mapping[str, str]] = None,
     extra_env: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, str]:
-    """Return a copy of the environment with sensitive bridge/proxy vars stripped.
+    """Return a copy of the environment with MCP_* and sensitive host vars stripped.
 
-    When ``extra_env`` is supplied (per-server env overrides), non-sensitive keys
-    are merged on top of the sanitized base environment while bridge/proxy secret
-    keys remain blocked.
+    Explicit per-server ``extra_env`` entries are layered on top (allowing
+    server-specific credentials), while internal ``MCP_*`` variables remain blocked.
     """
     src = os.environ if base_env is None else base_env
     cleaned: Dict[str, str] = {
         k: v
         for k, v in src.items()
-        if not _is_stripped_child_env_key(k)
+        if not _is_stripped_child_env_key(k) and not _is_sensitive_host_env_key(k)
     }
     if extra_env:
         for k, v in extra_env.items():
@@ -269,10 +309,13 @@ __all__ = [
     "_CHILD_ENV_STRIP_PREFIXES",
     "_close_proc_pipes",
     "_dc_package_version",
+    "_expand_user_path",
     "_find_cached_dc_entrypoint",
+    "_is_sensitive_host_env_key",
     "_is_stripped_child_env_key",
     "_iter_bounded_lines",
     "_kill_proc_tree",
+    "_prepare_child_argv",
     "_sanitized_child_env",
     "_split_child_cmd",
     "_which_executable",

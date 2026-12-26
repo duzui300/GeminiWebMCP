@@ -4,7 +4,7 @@ Python 3.9+ standard library only.
 """
 from __future__ import annotations
 
-from typing import Any, Deque, Dict, Iterable, List, Optional, Union
+from typing import Any, Deque, Dict, Iterable, List, Optional, Sequence, Union
 import collections
 import datetime
 import os
@@ -37,6 +37,23 @@ _LOG_JSON_SECRET_RE = re.compile(
 )
 _LOG_PREFIX_TOKEN_RE = re.compile(
     r"\b(?:mcp_(?:at|rt|code)_[A-Za-z0-9._~+/=-]+)"
+)
+_LOG_URL_CRED_RE = re.compile(
+    r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^\s/@:?#]+):([^\s/@?#]+)@"
+)
+_LOG_CLI_FLAG_SECRET_RE = re.compile(
+    r"(?i)(?:^|(?<=\s))("
+    r"--[a-z0-9_-]*(?:token|secret|password|passwd|api[-_]?key|apikey|auth[-_]?key|"
+    r"access[-_]?key|private[-_]?key|bearer|credential|pat|auth)"
+    r"|-k"
+    r")(\s+)(?:\"[^\"]*\"|'[^']*'|[^\s,;]+)"
+)
+_CLI_SECRET_FLAG_RE = re.compile(
+    r"(?i)\A(?:"
+    r"--[a-z0-9_-]*(?:token|secret|password|passwd|api[-_]?key|apikey|auth[-_]?key|"
+    r"access[-_]?key|private[-_]?key|bearer|credential|pat|auth)"
+    r"|-k"
+    r")\Z"
 )
 
 
@@ -137,13 +154,33 @@ def redact_log_secrets(text: str, *, extra_secrets: Iterable[str] = ()) -> str:
         )
         for sec in ordered:
             s = s.replace(sec, "[REDACTED]")
+    s = _LOG_URL_CRED_RE.sub(r"\1[REDACTED]@", s)
     s = _LOG_HEADER_SECRET_RE.sub(r"\1\2 [REDACTED]", s)
     s = _LOG_COOKIE_SECRET_RE.sub(r"\1\2 [REDACTED]", s)
     s = _LOG_BEARER_SECRET_RE.sub(r"\1 [REDACTED]", s)
+    s = _LOG_CLI_FLAG_SECRET_RE.sub(r"\1\2[REDACTED]", s)
     s = _LOG_KV_SECRET_RE.sub(r"\1\2[REDACTED]", s)
     s = _LOG_JSON_SECRET_RE.sub(r"\1\2[REDACTED]\2", s)
     s = _LOG_PREFIX_TOKEN_RE.sub("[REDACTED]", s)
     return s
+
+
+def redact_cli_argv(argv: Sequence[str]) -> str:
+    """Format a child command argv sequence with CLI secret flags and URL creds redacted."""
+    out: List[str] = []
+    redact_next = False
+    for raw_arg in argv:
+        arg = str(raw_arg)
+        if redact_next:
+            out.append("[REDACTED]")
+            redact_next = False
+            continue
+        if _CLI_SECRET_FLAG_RE.match(arg):
+            out.append(arg)
+            redact_next = True
+            continue
+        out.append(redact_log_secrets(arg))
+    return redact_log_secrets(" ".join(out))
 
 
 def escape_control_chars(
@@ -300,6 +337,7 @@ __all__ = [
     "RotatingLogStream",
     "redact_log_secrets",
     "_redact_log_secrets",
+    "redact_cli_argv",
     "escape_control_chars",
     "_escape_control_chars",
     "redact_text",

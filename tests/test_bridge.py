@@ -1016,7 +1016,10 @@ class PoolRegistryMultiServerTests(unittest.TestCase):
                 req_body = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}} if method == "POST" else None
                 st, _, body = self._req(port, method, bad_path, body=req_body, headers={"Mcp-Session-Id": sid_default})
                 self.assertEqual(st, 404, f"{method} {bad_path} expected 404, got {st}")
-                self.assertEqual(json.loads(body), {"error": "not_found"})
+                parsed_err = json.loads(body)
+                self.assertEqual(parsed_err["error"], "not_found")
+                self.assertIn("detail", parsed_err)
+                self.assertIn("hint", parsed_err)
 
     def test_lazy_instantiation_and_prewarm_behavior(self):
         configs = {
@@ -1442,7 +1445,10 @@ class PoolRegistryMultiServerTests(unittest.TestCase):
         for bad in ("/healthz/unknown", "/healthz/BAD_ID", "/healthz/../etc", "/healthz/a/b"):
             st, _, body = self._req(port, "GET", bad, include_token=False)
             self.assertEqual(st, 404)
-            self.assertEqual(json.loads(body), {"error": "not_found"})
+            parsed_err = json.loads(body)
+            self.assertEqual(parsed_err["error"], "not_found")
+            self.assertIn("detail", parsed_err)
+            self.assertIn("hint", parsed_err)
 
     def test_reload_removes_deleted_restarts_modified_keeps_unchanged(self):
         configs_v1 = {
@@ -1511,7 +1517,10 @@ class PoolRegistryMultiServerTests(unittest.TestCase):
             headers={"Mcp-Session-Id": sid_rem},
         )
         self.assertEqual(st, 404)
-        self.assertEqual(json.loads(body), {"error": "not_found"})
+        parsed_err = json.loads(body)
+        self.assertEqual(parsed_err["error"], "not_found")
+        self.assertIn("detail", parsed_err)
+        self.assertIn("hint", parsed_err)
 
         # Newly added server instantiates lazily
         self.assertFalse(pool_reg.server_health_stats("added-srv")["instantiated"])

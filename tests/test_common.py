@@ -242,11 +242,20 @@ class CommonHttpServerTests(unittest.TestCase):
             c1.request("GET", "/one")
             self.assertTrue(entered.wait(timeout=3))
 
-            # Second concurrent request is dropped while slot 1 is busy
+            # Second concurrent request receives HTTP 503 JSON with Retry-After and Connection: close
             c2 = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
-            with self.assertRaises((http.client.RemoteDisconnected, ConnectionError, OSError)):
-                c2.request("GET", "/two")
-                c2.getresponse()
+            c2.request("GET", "/two")
+            r2 = c2.getresponse()
+            body2 = r2.read()
+            self.assertEqual(r2.status, 503)
+            self.assertEqual(r2.getheader("Connection"), "close")
+            self.assertTrue(r2.getheader("Retry-After"))
+            self.assertIn("application/json", (r2.getheader("Content-Type") or "").lower())
+            parsed2 = json.loads(body2.decode("utf-8"))
+            self.assertEqual(parsed2["error"], "server_busy")
+            self.assertIn("detail", parsed2)
+            self.assertIn("hint", parsed2)
+            self.assertTrue(parsed2["retryable"])
             c2.close()
 
             release.set()

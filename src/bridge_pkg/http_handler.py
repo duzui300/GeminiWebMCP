@@ -4,6 +4,7 @@ Python 3.9+ standard library only.
 """
 from __future__ import annotations
 
+import http
 from http.server import BaseHTTPRequestHandler
 import json
 import queue
@@ -45,6 +46,102 @@ except ImportError:
     from ..common.http_server import BoundedThreadingHTTPServer  # type: ignore[no-redef]
 
 _HEX_CHUNK_RE = re.compile(rb"^[0-9a-fA-F]{1,8}$")
+
+_BRIDGE_HTTP_ERROR_META: Dict[str, Tuple[str, str, bool]] = {
+    "forbidden_host": (
+        "Request Host header is not an allowed loopback or configured bridge host.",
+        "Send requests with a loopback Host header (127.0.0.1 or localhost) matching the bridge port.",
+        False,
+    ),
+    "forbidden_origin": (
+        "Browser Origin headers are rejected by the local MCP bridge.",
+        "Omit the Origin header and connect via the OAuth proxy rather than directly from a browser.",
+        False,
+    ),
+    "unauthorized": (
+        "Missing or invalid X-Bridge-Token header.",
+        "Provide the bridge token from <MCP_PROXY_CONF>/bridge_token in X-Bridge-Token.",
+        True,
+    ),
+    "not_found": (
+        "Requested bridge route, server ID, or bundle was not found.",
+        "Verify the URL path and check GET /healthz for enabled servers.",
+        False,
+    ),
+    "invalid_request": (
+        "HTTP request is malformed or missing required parameters.",
+        "Verify the request URL, HTTP headers, and JSON body.",
+        False,
+    ),
+    "invalid_query": (
+        "Query parameters are invalid or out of bounds.",
+        "Provide non-negative integer 'after' and positive integer 'limit' parameters.",
+        False,
+    ),
+    "invalid_request_body": (
+        "HTTP request body framing is invalid or exceeds MAX_BODY_BYTES.",
+        "Send a valid Content-Length or chunked body within the configured size limit.",
+        False,
+    ),
+}
+
+_BRIDGE_STATUS_ERROR_META: Dict[int, Tuple[str, str, str, bool]] = {
+    400: ("invalid_request", "Malformed HTTP request.", "Check the request syntax and headers.", False),
+    401: ("unauthorized", "Authentication required.", "Provide a valid X-Bridge-Token header.", True),
+    403: ("forbidden", "Request is forbidden.", "Verify Host and Origin headers.", False),
+    404: ("not_found", "Endpoint not found.", "Check the request path against /healthz.", False),
+    405: ("method_not_allowed", "HTTP method is not supported.", "Use GET, POST, DELETE, or OPTIONS.", False),
+    413: ("payload_too_large", "Request body exceeds MAX_BODY_BYTES.", "Reduce the payload size and retry.", False),
+    500: ("internal_error", "Internal bridge error.", "Inspect bridge logs for details.", True),
+    501: ("method_not_implemented", "HTTP method is not implemented.", "Use GET, POST, DELETE, or OPTIONS.", False),
+    502: ("upstream_error", "MCP child worker error.", "Retry or inspect child stderr in bridge logs.", True),
+    503: ("service_unavailable", "Bridge capacity or target server unavailable.", "Wait for Retry-After and retry.", True),
+}
+
+_JSONRPC_CODE_HINTS: Dict[int, Tuple[str, str, bool]] = {
+    -32700: ("parse_error", "Send valid UTF-8 JSON within MAX_BODY_BYTES.", False),
+    -32600: ("invalid_request", "Send a valid JSON-RPC 2.0 request object or non-empty batch.", False),
+    -32601: ("method_not_found", "Verify the JSON-RPC method name against MCP capabilities.", False),
+    -32602: ("invalid_params", "Check required parameters and permitted tool/resource/prompt names.", False),
+    -32000: ("missing_session", "Send initialize first and pass the returned Mcp-Session-Id header.", False),
+    -32001: ("session_not_found", "Session expired or unknown; send a fresh initialize request.", True),
+    -32002: ("upstream_error", "Verify the target MCP server is enabled and healthy via /healthz.", True),
+    -32003: ("timeout", "The MCP child worker timed out; retry or increase rpc_timeout.", True),
+    -32004: ("capacity_exhausted", "Wait for Retry-After or close an existing session (DELETE).", True),
+}
+
+
+def _enrich_bridge_error(status: int, obj: Any) -> Any:
+    if status < 400 or not isinstance(obj, dict):
+        return obj
+    if obj.get("jsonrpc") == "2.0" and isinstance(obj.get("error"), dict):
+        err = dict(obj["error"])
+        code = err.get("code")
+        reason, hint, retryable = _JSONRPC_CODE_HINTS.get(
+            int(code) if isinstance(code, int) else 0,
+            ("rpc_error", "Check the JSON-RPC request and bridge logs.", False),
+        )
+        data = dict(err["data"]) if isinstance(err.get("data"), dict) else {}
+        data.setdefault("reason", reason)
+        data.setdefault("detail", str(err.get("message") or reason))
+        data.setdefault("hint", hint)
+        data.setdefault("retryable", retryable)
+        err["data"] = data
+        out = dict(obj)
+        out["error"] = err
+        return out
+    if isinstance(obj.get("error"), str):
+        err_code = obj["error"]
+        default_detail, default_hint, default_retry = _BRIDGE_HTTP_ERROR_META.get(
+            err_code,
+            (err_code.replace("_", " "), "Check the request parameters and bridge logs.", status >= 500),
+        )
+        out = dict(obj)
+        out.setdefault("detail", default_detail)
+        out.setdefault("hint", default_hint)
+        out.setdefault("retryable", default_retry)
+        return out
+    return obj
 
 
 class BridgeServer(BoundedThreadingHTTPServer):
@@ -151,13 +248,47 @@ class BridgeHandler(BaseHTTPRequestHandler):
         # Keep bridge logs concise; avoid noisy per-request dumps.
         pass
 
+    def send_error(
+        self,
+        code: int,
+        message: Optional[str] = None,
+        explain: Optional[str] = None,
+    ) -> None:
+        """Emit structured JSON instead of stdlib HTML error pages."""
+        try:
+            short_msg = message or http.HTTPStatus(code).phrase
+        except ValueError:
+            short_msg = "Error"
+        err_key, default_detail, default_hint, retryable = _BRIDGE_STATUS_ERROR_META.get(
+            code,
+            ("http_error", short_msg, "Check the HTTP request and retry.", code >= 500),
+        )
+        payload = {
+            "error": err_key,
+            "detail": explain or message or default_detail,
+            "hint": default_hint,
+            "retryable": retryable,
+        }
+        body = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        self.close_connection = True
+        self.send_response(code, short_msg)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        if getattr(self, "command", "") != "HEAD" and code >= 200 and code not in (204, 304):
+            self.wfile.write(body)
+
     def _send_json(
         self,
         status: int,
         obj: Any,
         extra_headers: Optional[Dict[str, str]] = None,
     ) -> None:
-        body = json.dumps(obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        payload = _enrich_bridge_error(status, obj)
+        body = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -433,7 +564,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
         q = _SSEStream(maxsize=64)
         t0 = time.monotonic()
         try:
-            if not mux.add_sse_queue(sid, route.target_id, q):
+            if not mux.add_sse_queue(sid, route.target_id, q, registry=self.server.registry):
                 self._send_json(404, {
                     "jsonrpc": "2.0", "id": None,
                     "error": {"code": -32001, "message": "Session not found"},
@@ -812,7 +943,19 @@ class BridgeHandler(BaseHTTPRequestHandler):
     ) -> None:
         router = self.server.registry.aggregated_router
         mux = self.server.registry.multiplex_sessions
+        existing_sid = (self.headers.get("Mcp-Session-Id") or "").strip()
         if (not is_batch) and messages[0].get("method") == "initialize" and ("id" in messages[0]):
+            if existing_sid:
+                self._send_json(400, {
+                    "jsonrpc": "2.0",
+                    "id": messages[0].get("id"),
+                    "error": {
+                        "code": -32600,
+                        "message": "Invalid Request: initialize cannot be called on an existing session",
+                    },
+                })
+                self._log_post_summary(route.target_id, worker="mux", sid=existing_sid, messages=messages, is_batch=False, status=400, rpc_err=-32600, t0=t0)
+                return
             init_params = messages[0].get("params")
             if init_params is not None and not isinstance(init_params, dict):
                 self._send_json(400, {"jsonrpc": "2.0", "id": messages[0].get("id"), "error": {"code": -32602, "message": "Invalid params: expected object"}})
@@ -822,7 +965,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
             self._log_post_summary(route.target_id, worker="mux", sid=sid, messages=messages, is_batch=False, status=200, t0=t0)
             self._send_mcp_payload({"jsonrpc": "2.0", "id": messages[0]["id"], "result": init_result}, extra_headers={"Mcp-Session-Id": sid})
             return
-        sid = (self.headers.get("Mcp-Session-Id") or "").strip()
+        sid = existing_sid
         if not sid:
             self._send_json(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32000, "message": "Missing Mcp-Session-Id header"}})
             return
