@@ -4,24 +4,20 @@ Python 3.9+ standard library only.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 import os
 import re
 import sys
 from types import ModuleType
 from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Set, Tuple, TypeVar
 
-try:
-    from common.env import (
-        env_float as _env_float,
-        env_int as _env_int,
-        resolve_conf_dir as _common_resolve_conf_dir,
-    )
-except ImportError:
-    from ..common.env import (  # type: ignore[no-redef]
-        env_float as _env_float,
-        env_int as _env_int,
-        resolve_conf_dir as _common_resolve_conf_dir,
-    )
+from common.env import (
+    DEFAULT_PUBLIC_HOST,
+    env_float as _env_float,
+    env_int as _env_int,
+    parse_trusted_redirect_hosts as _parse_trusted_redirect_hosts,
+    resolve_conf_dir as _common_resolve_conf_dir,
+)
 
 _T = TypeVar("_T")
 _SENTINEL: Any = object()
@@ -176,7 +172,7 @@ def _parse_network_and_paths(env_map: Mapping[str, str]) -> Dict[str, Any]:
         or os.path.join(conf_dir, "mcp_servers.json")
     )
     pub_host = (
-        env_map.get("MCP_PUBLIC_HOST", "mcp.example.com").strip() or "mcp.example.com"
+        env_map.get("MCP_PUBLIC_HOST", DEFAULT_PUBLIC_HOST).strip() or DEFAULT_PUBLIC_HOST
     ).lower().rstrip(".")
     pub_base = f"https://{pub_host}"
     pub_base_domain = (
@@ -214,11 +210,7 @@ def _parse_oauth_and_limits(env_map: Mapping[str, str]) -> Dict[str, Any]:
     auth_fail_max = _env_int("MCP_AUTH_FAIL_MAX", 5, minimum=1, env=env_map)
     dcr_per = _env_int("MCP_DCR_MAX_PER_WINDOW", 30, minimum=1, env=env_map)
     client_timeout = _env_float("MCP_CLIENT_TIMEOUT", 30.0, minimum=0.0, env=env_map)
-    trusted_raw = env_map.get(
-        "MCP_TRUSTED_REDIRECT_HOSTS",
-        "oauth-redirect.googleusercontent.com,gemini.google.com,chatgpt.com",
-    )
-    trusted = {h.strip().lower() for h in trusted_raw.split(",") if h.strip()}
+    trusted = _parse_trusted_redirect_hosts(env_map.get("MCP_TRUSTED_REDIRECT_HOSTS"))
     return {
         "ACCESS_TTL": _env_int("MCP_ACCESS_TTL", 30 * 86400, minimum=60, env=env_map),
         "REFRESH_TTL": _env_int("MCP_REFRESH_TTL", 0, minimum=0, env=env_map),
@@ -266,6 +258,62 @@ def reload_config(env: Optional[Mapping[str, str]] = None) -> Dict[str, Any]:
         if _facade_mod is not None:
             setattr(_facade_mod, name, val)
     return values
+
+
+@dataclass(frozen=True)
+class ProxyConfig:
+    """Immutable typed snapshot of the current proxy runtime configuration."""
+
+    listen_host: str
+    listen_port: int
+    upstream_host: str
+    upstream_port: int
+    upstream_path: str
+    allow_remote: bool
+    conf_dir: str
+    store_file: str
+    registry_file: str
+    public_host: str
+    public_base: str
+    resource_url: str
+    public_base_domain: str
+    trust_forwarded_host: bool
+    aggregate_mode: str
+    max_body_bytes: int
+    form_max_bytes: int
+    max_connections: int
+    client_socket_timeout: float
+    body_read_timeout: float
+    upstream_timeout: float
+    upstream_sse_timeout: float
+
+
+def get_config() -> ProxyConfig:
+    """Return a typed ProxyConfig snapshot reflecting active settings (and facade patches)."""
+    return ProxyConfig(
+        listen_host=str(get_setting("LISTEN_HOST")),
+        listen_port=int(get_setting("LISTEN_PORT")),
+        upstream_host=str(get_setting("UPSTREAM_HOST")),
+        upstream_port=int(get_setting("UPSTREAM_PORT")),
+        upstream_path=str(get_setting("UPSTREAM_PATH")),
+        allow_remote=bool(get_setting("ALLOW_REMOTE")),
+        conf_dir=str(get_setting("CONF_DIR")),
+        store_file=str(get_setting("STORE_FILE")),
+        registry_file=str(get_setting("REGISTRY_FILE")),
+        public_host=str(get_setting("PUBLIC_HOST")),
+        public_base=str(get_setting("PUBLIC_BASE")),
+        resource_url=str(get_setting("RESOURCE_URL")),
+        public_base_domain=str(get_setting("PUBLIC_BASE_DOMAIN")),
+        trust_forwarded_host=bool(get_setting("TRUST_FORWARDED_HOST")),
+        aggregate_mode=str(get_setting("AGGREGATE_MODE")),
+        max_body_bytes=int(get_setting("MAX_BODY_BYTES")),
+        form_max_bytes=int(get_setting("FORM_MAX_BYTES")),
+        max_connections=int(get_setting("MAX_CONNECTIONS")),
+        client_socket_timeout=float(get_setting("CLIENT_SOCKET_TIMEOUT")),
+        body_read_timeout=float(get_setting("BODY_READ_TIMEOUT")),
+        upstream_timeout=float(get_setting("UPSTREAM_TIMEOUT")),
+        upstream_sse_timeout=float(get_setting("UPSTREAM_SSE_TIMEOUT")),
+    )
 
 
 def current_config() -> Dict[str, Any]:

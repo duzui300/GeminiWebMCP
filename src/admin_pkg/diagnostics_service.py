@@ -16,34 +16,9 @@ DEFAULT_CACHE_TTL_SECONDS = 10.0
 DEFAULT_LOCAL_PROBE_TIMEOUT = 2.0
 DEFAULT_REMOTE_PROBE_TIMEOUT = 3.5
 
-_CHECK_METADATA: Dict[str, Tuple[str, str]] = {
-    "python_version": ("runtime_registry", "Python Runtime"),
-    "registry_validity": ("runtime_registry", "MCP Registry Manifest"),
-    "node_npx": ("runtime_registry", "Node.js & npx Runtime"),
-    "node_npx_prerequisite": ("runtime_registry", "Node.js & npx Runtime"),
-    "config_dir_hygiene": ("config_secrets", "Config Directory Hygiene"),
-    "secret_files_presence": ("config_secrets", "Secret Files & Store"),
-    "bridge_token_alignment": ("config_secrets", "Bridge Token Alignment"),
-    "config_parity": ("config_secrets", "Port & Config Parity"),
-    "bridge_health": ("service_health", "Bridge Loopback"),
-    "proxy_health": ("service_health", "OAuth Proxy Gateway"),
-    "admin_health": ("service_health", "Local Admin Console"),
-    "service_manager_status": ("service_health", "OS Service Manager"),
-    "public_host_config": ("public_exposure", "Public Host Configuration"),
-    "client_ip_header": ("public_exposure", "Client IP Header"),
-    "public_https_reachability": ("public_exposure", "Public HTTPS Reachability"),
-    "tailscale_funnel": ("public_exposure", "Tailscale Funnel"),
-    "virtual_bundles": ("runtime_registry", "Virtual Bundles"),
-    "gemini_multi_mcp_readiness": ("public_exposure", "Gemini Web Multi-MCP Readiness"),
-    "subdomain_oauth_metadata": ("public_exposure", "Subdomain OAuth Metadata"),
-}
-
-_CATEGORY_ORDER: Tuple[Tuple[str, str], ...] = (
-    ("runtime_registry", "Runtime & Registry"),
-    ("config_secrets", "Config & Secrets"),
-    ("service_health", "Service Health"),
-    ("public_exposure", "Public Exposure"),
-)
+# Canonical check metadata & category ordering live in doctor_pkg.metadata.
+_CHECK_METADATA = doctor_mod.CHECK_METADATA
+_CATEGORY_ORDER = doctor_mod.CATEGORY_ORDER
 
 
 def _parse_bool_param(values: Sequence[str], default: bool = False) -> bool:
@@ -77,7 +52,7 @@ def _build_inprocess_local_getter(
     base_getter: Optional[Callable[[str, float], Tuple[Optional[int], bytes, Optional[str]]]] = None,
 ) -> Callable[[str, float], Tuple[Optional[int], bytes, Optional[str]]]:
     """Short-circuit self-probes to AdminServer /api/health to prevent deadlocks."""
-    delegate = base_getter or doctor_mod._http_get_local
+    delegate = base_getter or doctor_mod.http_get_local
     formatted = _format_host_for_url(admin_host)
     self_health_urls = {
         f"http://{formatted}:{int(admin_port)}/api/health",
@@ -219,7 +194,7 @@ def get_diagnostics(
             if not isinstance(item, dict):
                 continue
             cid = str(item.get("id") or "unknown")
-            category, label = _CHECK_METADATA.get(cid, ("runtime_registry", cid.replace("_", " ").title()))
+            category, label = doctor_mod.get_check_metadata(cid)
             entry: Dict[str, Any] = {
                 "id": cid,
                 "category": category,
@@ -238,7 +213,7 @@ def get_diagnostics(
         registry_synthetic, registry_error = _collect_registry_context(registry_path, known_secrets)
         clean_public_host = redact_text(str(public_host or "").strip(), extra_secrets=known_secrets)
         clean_base_domain = redact_text(str(public_base_domain or "").strip(), extra_secrets=known_secrets)
-        placeholder = getattr(doctor_mod, "PLACEHOLDER_PUBLIC_HOST", "your-machine.your-tailnet.ts.net")
+        placeholder = doctor_mod.PLACEHOLDER_PUBLIC_HOST
         public_host_configured = bool(clean_public_host and clean_public_host != placeholder)
 
         payload: Dict[str, Any] = {

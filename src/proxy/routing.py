@@ -11,42 +11,20 @@ import time
 import urllib.parse
 from typing import Any, List, Optional, Sequence, Set, Tuple, Type
 
-try:
-    import registry as _registry_mod
-except ImportError:
-    try:
-        from .. import registry as _registry_mod  # type: ignore[no-redef]
-    except ImportError:
-        _registry_mod = None  # type: ignore[assignment]
-
-try:
-    from common.net import ct_eq as _ct_eq
-except ImportError:
-    from ..common.net import ct_eq as _ct_eq  # type: ignore[no-redef]
+from common.net import ct_eq as _ct_eq
 
 from . import config, origin as origin_mod, store, target_binding
-
-_RegistryError: Type[Exception] = (
-    _registry_mod.RegistryError if _registry_mod is not None else RuntimeError
+from .registry_loader import (
+    _FallbackAuthConfig,
+    _FallbackRegistrySnapshot,
+    _FallbackServerSpec,
+    _RESERVED_SERVER_IDS,
+    _RegistryError,
+    _SERVER_ID_RE,
+    _is_valid_server_id,
+    _load_registry_readonly,
+    _registry_mod,
 )
-_SERVER_ID_RE: re.Pattern[str] = (
-    _registry_mod.SERVER_ID_RE
-    if _registry_mod is not None
-    else re.compile(r"\A[a-z0-9][a-z0-9_-]{0,63}\Z")
-)
-_RESERVED_SERVER_IDS: frozenset[str] = (
-    _registry_mod.RESERVED_SERVER_IDS
-    if _registry_mod is not None
-    else frozenset({
-        ".", "..", ".well-known", "well-known", "healthz", "oauth", "mcp",
-        "approve", "register", "authorize", "token", "admin", "metrics", "status",
-    })
-)
-
-
-_FallbackAuthConfig = origin_mod._FallbackAuthConfig
-_FallbackServerSpec = origin_mod._FallbackServerSpec
-_FallbackRegistrySnapshot = origin_mod._FallbackRegistrySnapshot
 
 
 class _McpRoute:
@@ -79,21 +57,6 @@ class _McpRoute:
             self.target_members = (server_id,)
         else:
             self.target_members = ()
-
-
-def _is_valid_server_id(server_id: Any) -> bool:
-    if not isinstance(server_id, str) or not server_id:
-        return False
-    if server_id in _RESERVED_SERVER_IDS or server_id.lower() in _RESERVED_SERVER_IDS:
-        return False
-    return bool(_SERVER_ID_RE.match(server_id))
-
-
-def _load_registry_readonly() -> Any:
-    reg_mod = config.resolve_attr("_registry_mod", _registry_mod)
-    if reg_mod is not None:
-        return reg_mod.load_registry(path=str(config.get_setting("REGISTRY_FILE")))
-    return _FallbackRegistrySnapshot()
 
 
 def _resolve_primary_mcp_route(

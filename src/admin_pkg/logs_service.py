@@ -76,7 +76,7 @@ def _resolve_overview_oauth(
     pending_count = 0
     clients_count = 0
     tokens_count = 0
-    earliest_exp: Optional[float] = None
+    earliest_exp = None
     pending_ttl = DEFAULT_PENDING_TTL_SECONDS
     try:
         offline = build_sanitized_oauth_state_from_store(conf_dir, store_path)
@@ -351,8 +351,10 @@ def get_logs(
 ) -> Tuple[int, Dict[str, Any]]:
     """Fetch, redact, chronologically merge, and filter bridge & proxy logs."""
     params, err = _parse_logs_query(query)
-    if err is not None or params is None:
+    if err is not None:
         return err[0], {"error": err[1]}
+    if params is None:
+        return 400, {"error": "invalid_query"}
 
     merged: List[Dict[str, Any]] = []
     bridge_next_seq = params["bridge_after"]

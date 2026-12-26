@@ -509,7 +509,7 @@ def run_mcp_test(
     """Execute full MCP lifecycle diagnostic with guaranteed DELETE cleanup."""
     req, req_err = validate_mcp_test_request(body)
     if req_err is not None or req is None:
-        return req_err
+        return req_err if req_err is not None else (400, {"error": "invalid_request"})
 
     target_info, hdr_err = build_target_headers(
         req["target"], req["accept"],
@@ -517,7 +517,7 @@ def run_mcp_test(
         bridge_token=bridge_token, master_bearer=master_bearer,
     )
     if hdr_err is not None or target_info is None:
-        return hdr_err
+        return hdr_err if hdr_err is not None else (400, {"error": "invalid_target"})
     target_port, base_headers = target_info
 
     steps: List[Dict[str, Any]] = []

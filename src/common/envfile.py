@@ -10,6 +10,8 @@ from typing import Collection, Dict, FrozenSet, Mapping, Optional, Set, Tuple
 import os
 import re
 
+from .files import read_single_line_file
+
 # Non-secret GeminiWebMCP configuration keys that may be merged from <conf_dir>/env.
 SAFE_ENV_FILE_KEYS: FrozenSet[str] = frozenset({
     "MCP_PUBLIC_HOST",
@@ -185,9 +187,101 @@ def load_merged_env(
     return effective, parsed
 
 
+def read_env_file_secret_value(path: str, key: str) -> str:
+    """Read a specific key (including secret keys) from a dotenv file without mutating env."""
+    if not key or not os.path.isfile(path):
+        return ""
+    parsed = parse_env_file(path, safe_keys=(key,))
+    return str(parsed.values.get(key, "")).strip()
+
+
+def resolve_public_host(
+    conf_dir: str,
+    *,
+    explicit: Optional[str] = None,
+    env: Optional[Mapping[str, str]] = None,
+    env_file_values: Optional[Mapping[str, str]] = None,
+    prefer_file: bool = False,
+    file_source_label: str = "public_host_file",
+    default: str = "",
+) -> Tuple[str, str]:
+    """Resolve ``MCP_PUBLIC_HOST`` from explicit flag, process env, ``<conf_dir>/env``, and ``<conf_dir>/public_host``.
+
+    Returns ``(host, source)``.
+    """
+    if explicit is not None and str(explicit).strip():
+        return str(explicit).strip().lower().rstrip("."), "flag"
+    src = os.environ if env is None else env
+    raw_env = str(src.get("MCP_PUBLIC_HOST", "")).strip()
+    if raw_env:
+        return raw_env.lower().rstrip("."), "env"
+    if prefer_file:
+        raw_file = read_single_line_file(os.path.join(conf_dir, "public_host"))
+        if raw_file:
+            return raw_file.lower().rstrip("."), file_source_label
+        if env_file_values is None:
+            env_file_values = parse_env_file(os.path.join(conf_dir, "env")).values
+        raw_ef = str(env_file_values.get("MCP_PUBLIC_HOST", "")).strip()
+        if raw_ef:
+            return raw_ef.lower().rstrip("."), "env_file"
+    else:
+        if env_file_values is None:
+            env_file_values = parse_env_file(os.path.join(conf_dir, "env")).values
+        raw_ef = str(env_file_values.get("MCP_PUBLIC_HOST", "")).strip()
+        if raw_ef:
+            return raw_ef.lower().rstrip("."), "env_file"
+        raw_file = read_single_line_file(os.path.join(conf_dir, "public_host"))
+        if raw_file:
+            return raw_file.lower().rstrip("."), file_source_label
+    return default, ("default" if default else "unset")
+
+
+def resolve_public_base_domain(
+    conf_dir: str,
+    *,
+    explicit: Optional[str] = None,
+    env: Optional[Mapping[str, str]] = None,
+    env_file_values: Optional[Mapping[str, str]] = None,
+    prefer_file: bool = False,
+    file_source_label: str = "public_base_domain_file",
+) -> Tuple[str, str]:
+    """Resolve ``MCP_PUBLIC_BASE_DOMAIN`` from explicit flag, process env, ``<conf_dir>/env``, and ``<conf_dir>/public_base_domain``.
+
+    Returns ``(domain, source)``.
+    """
+    if explicit is not None and str(explicit).strip():
+        return str(explicit).strip().lower().rstrip("."), "flag"
+    src = os.environ if env is None else env
+    raw_env = str(src.get("MCP_PUBLIC_BASE_DOMAIN", "")).strip()
+    if raw_env:
+        return raw_env.lower().rstrip("."), "env"
+    if prefer_file:
+        raw_file = read_single_line_file(os.path.join(conf_dir, "public_base_domain"))
+        if raw_file:
+            return raw_file.lower().rstrip("."), file_source_label
+        if env_file_values is None:
+            env_file_values = parse_env_file(os.path.join(conf_dir, "env")).values
+        raw_ef = str(env_file_values.get("MCP_PUBLIC_BASE_DOMAIN", "")).strip()
+        if raw_ef:
+            return raw_ef.lower().rstrip("."), "env_file"
+    else:
+        if env_file_values is None:
+            env_file_values = parse_env_file(os.path.join(conf_dir, "env")).values
+        raw_ef = str(env_file_values.get("MCP_PUBLIC_BASE_DOMAIN", "")).strip()
+        if raw_ef:
+            return raw_ef.lower().rstrip("."), "env_file"
+        raw_file = read_single_line_file(os.path.join(conf_dir, "public_base_domain"))
+        if raw_file:
+            return raw_file.lower().rstrip("."), file_source_label
+    return "", "unset"
+
+
 __all__ = [
     "SAFE_ENV_FILE_KEYS",
     "ParsedEnvFile",
     "parse_env_file",
     "load_merged_env",
+    "read_env_file_secret_value",
+    "resolve_public_host",
+    "resolve_public_base_domain",
 ]

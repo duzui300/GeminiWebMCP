@@ -15,42 +15,23 @@ import sys
 import threading
 from typing import Optional, Sequence, Set
 
-try:
-    from bridge_pkg import (
-        AggregatedRouter, BridgeConfig, BridgeHandler, BridgeServer, BundlePoolConfig,
-        DEFAULT_LOG_BUFFER, LOG_QUERY_MAX_LIMIT, LOG_RING_MAX_CHARS, LOG_RING_MAX_ENTRIES,
-        LogRingBuffer, MCPChildPool, MCPChildWorker, MultiplexSessionManager, PoolCapacityError,
-        PoolRegistry, RequestContext, RouteTarget, ServerPoolConfig, SessionManager, ToolFilter,
-        _CHILD_ENV_STRIP_EXACT, _CHILD_ENV_STRIP_PREFIXES, _RotatingLogStream, _SSEStream,
-        _close_proc_pipes, _ct_eq, _dc_package_version, _ensure_bridge_token, _ensure_secret_file,
-        _env_float, _env_int, _escape_control_chars, _extract_configs_and_default,
-        _find_cached_dc_entrypoint, _is_loopback_bind, _is_loopback_host_header,
-        _is_stripped_child_env_key, _is_valid_server_id, _iter_bounded_lines, _kill_proc_tree,
-        _log, _normalize_server_config, _redact_log_secrets, _sanitize_log_message,
-        _sanitized_child_env, _split_child_cmd, _validate_bind_host, _which_executable,
-        _write_secret_file, filter_tools_list_response, format_mcp_log_summary,
-        get_default_config, hash_session_id, is_tool_allowed, mcp_registry, register_facade,
-        resolve_child_cmd, rewrite_and_check_tool_call, summarize_jsonrpc_messages,
-    )
-    from bridge_pkg import cli as _cli
-except ImportError:
-    from .bridge_pkg import (  # type: ignore[no-redef]
-        AggregatedRouter, BridgeConfig, BridgeHandler, BridgeServer, BundlePoolConfig,
-        DEFAULT_LOG_BUFFER, LOG_QUERY_MAX_LIMIT, LOG_RING_MAX_CHARS, LOG_RING_MAX_ENTRIES,
-        LogRingBuffer, MCPChildPool, MCPChildWorker, MultiplexSessionManager, PoolCapacityError,
-        PoolRegistry, RequestContext, RouteTarget, ServerPoolConfig, SessionManager, ToolFilter,
-        _CHILD_ENV_STRIP_EXACT, _CHILD_ENV_STRIP_PREFIXES, _RotatingLogStream, _SSEStream,
-        _close_proc_pipes, _ct_eq, _dc_package_version, _ensure_bridge_token, _ensure_secret_file,
-        _env_float, _env_int, _escape_control_chars, _extract_configs_and_default,
-        _find_cached_dc_entrypoint, _is_loopback_bind, _is_loopback_host_header,
-        _is_stripped_child_env_key, _is_valid_server_id, _iter_bounded_lines, _kill_proc_tree,
-        _log, _normalize_server_config, _redact_log_secrets, _sanitize_log_message,
-        _sanitized_child_env, _split_child_cmd, _validate_bind_host, _which_executable,
-        _write_secret_file, filter_tools_list_response, format_mcp_log_summary,
-        get_default_config, hash_session_id, is_tool_allowed, mcp_registry, register_facade,
-        resolve_child_cmd, rewrite_and_check_tool_call, summarize_jsonrpc_messages,
-    )
-    from .bridge_pkg import cli as _cli  # type: ignore[no-redef]
+from bridge_pkg import (
+    AggregatedRouter, BridgeConfig, BridgeHandler, BridgeServer, BundlePoolConfig,
+    DEFAULT_LOG_BUFFER, LOG_QUERY_MAX_LIMIT, LOG_RING_MAX_CHARS, LOG_RING_MAX_ENTRIES,
+    LogRingBuffer, MCPChildPool, MCPChildWorker, MultiplexSessionManager, PoolCapacityError,
+    PoolRegistry, RequestContext, RouteTarget, ServerPoolConfig, SessionManager, ToolFilter,
+    _CHILD_ENV_STRIP_EXACT, _CHILD_ENV_STRIP_PREFIXES, _RotatingLogStream, _SSEStream,
+    _close_proc_pipes, _ct_eq, _dc_package_version, _ensure_bridge_token, _ensure_secret_file,
+    _env_float, _env_int, _escape_control_chars, _extract_configs_and_default,
+    _find_cached_dc_entrypoint, _is_loopback_bind, _is_loopback_host_header,
+    _is_stripped_child_env_key, _is_valid_server_id, _iter_bounded_lines, _kill_proc_tree,
+    _log, _normalize_server_config, _redact_log_secrets, _sanitize_log_message,
+    _sanitized_child_env, _split_child_cmd, _validate_bind_host, _which_executable,
+    _write_secret_file, filter_tools_list_response, format_mcp_log_summary,
+    get_default_config, hash_session_id, is_tool_allowed, mcp_registry, register_facade,
+    resolve_child_cmd, rewrite_and_check_tool_call, summarize_jsonrpc_messages,
+)
+from bridge_pkg import cli as _cli
 
 _CONFIG: BridgeConfig = get_default_config()
 

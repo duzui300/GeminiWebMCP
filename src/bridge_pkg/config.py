@@ -14,57 +14,30 @@ from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Sequ
 try:
     import registry as mcp_registry
 except ImportError:
-    try:
-        from .. import registry as mcp_registry  # type: ignore[no-redef]
-    except ImportError:
-        mcp_registry = None
+    mcp_registry = None  # type: ignore[assignment]
 
-try:
-    from common.env import (
-        env_float as _env_float,
-        env_int as _env_int,
-        resolve_conf_dir as _common_resolve_conf_dir,
-    )
-    from common.files import (
-        ensure_secret_file as _common_ensure_secret_file,
-        write_secret_file as _write_secret_file,
-    )
-    from common.logging import (
-        LogRingBuffer,
-        _RotatingLogStream,
-        escape_control_chars as _escape_control_chars,
-        redact_log_secrets as _redact_log_secrets,
-        sanitize_log_message as _common_sanitize_log_message,
-    )
-    from common.net import (
-        ct_eq as _ct_eq,
-        is_loopback_host as _is_loopback_bind,
-        is_loopback_host_header as _common_is_loopback_host_header,
-        validate_bind_host as _common_validate_bind_host,
-    )
-except ImportError:
-    from ..common.env import (  # type: ignore[no-redef]
-        env_float as _env_float,
-        env_int as _env_int,
-        resolve_conf_dir as _common_resolve_conf_dir,
-    )
-    from ..common.files import (  # type: ignore[no-redef]
-        ensure_secret_file as _common_ensure_secret_file,
-        write_secret_file as _write_secret_file,
-    )
-    from ..common.logging import (  # type: ignore[no-redef]
-        LogRingBuffer,
-        _RotatingLogStream,
-        escape_control_chars as _escape_control_chars,
-        redact_log_secrets as _redact_log_secrets,
-        sanitize_log_message as _common_sanitize_log_message,
-    )
-    from ..common.net import (  # type: ignore[no-redef]
-        ct_eq as _ct_eq,
-        is_loopback_host as _is_loopback_bind,
-        is_loopback_host_header as _common_is_loopback_host_header,
-        validate_bind_host as _common_validate_bind_host,
-    )
+from common.env import (
+    env_float as _env_float,
+    env_int as _env_int,
+    resolve_conf_dir as _common_resolve_conf_dir,
+)
+from common.files import (
+    ensure_secret_file as _common_ensure_secret_file,
+    write_secret_file as _write_secret_file,
+)
+from common.logging import (
+    LogRingBuffer,
+    _RotatingLogStream,
+    escape_control_chars as _escape_control_chars,
+    redact_log_secrets as _redact_log_secrets,
+    sanitize_log_message as _common_sanitize_log_message,
+)
+from common.net import (
+    ct_eq as _ct_eq,
+    is_loopback_host as _is_loopback_bind,
+    is_loopback_host_header as _common_is_loopback_host_header,
+    validate_bind_host as _common_validate_bind_host,
+)
 
 LOG_RING_MAX_ENTRIES = 500
 LOG_RING_MAX_CHARS = 2048

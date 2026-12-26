@@ -11,10 +11,7 @@ import time
 import urllib.parse
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
-try:
-    from common.net import ct_eq as _ct_eq
-except ImportError:
-    from ..common.net import ct_eq as _ct_eq  # type: ignore[no-redef]
+from common.net import ct_eq as _ct_eq
 
 from . import config, origin as origin_mod, routing, security, store, target_binding
 from .oauth_consent import (
@@ -160,8 +157,8 @@ def authenticate_client(handler: Any, form: Dict[str, List[str]]) -> Tuple[str, 
         data = store._load_store_readonly()
         cli = data["clients"].get(cid) if cid else None
         has_cli = cli is not None
-        secret = cli.get("secret") if has_cli else None
-        auth_method = cli.get("auth_method") if has_cli else None
+        secret = cli.get("secret") if cli is not None else None
+        auth_method = cli.get("auth_method") if cli is not None else None
     if not has_cli:
         return cid, False
     if auth_method == "client_secret_basic" and (not used_basic or has_post_secret):

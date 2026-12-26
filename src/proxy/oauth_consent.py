@@ -9,10 +9,7 @@ import time
 import urllib.parse
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-try:
-    from common.net import ct_eq as _ct_eq
-except ImportError:
-    from ..common.net import ct_eq as _ct_eq  # type: ignore[no-redef]
+from common.net import ct_eq as _ct_eq
 
 from . import config, consent_guard, origin as origin_mod, routing, security, store, target_binding
 

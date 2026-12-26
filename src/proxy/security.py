@@ -14,32 +14,18 @@ import time
 import urllib.parse
 from typing import Any, Deque, Dict, List, Mapping, Optional, Tuple
 
-try:
-    from common.logging import (
-        LogRingBuffer,
-        _RotatingLogStream,
-        sanitize_log_message as _common_sanitize_log_message,
-    )
-    from common.net import (
-        ct_eq as _ct_eq,
-        host_header_hostname as _host_header_hostname,
-        is_loopback_host as _is_loopback_bind,
-        parse_host_header as _parse_host_header,
-        validate_bind_host as _common_validate_bind_host,
-    )
-except ImportError:
-    from ..common.logging import (  # type: ignore[no-redef]
-        LogRingBuffer,
-        _RotatingLogStream,
-        sanitize_log_message as _common_sanitize_log_message,
-    )
-    from ..common.net import (  # type: ignore[no-redef]
-        ct_eq as _ct_eq,
-        host_header_hostname as _host_header_hostname,
-        is_loopback_host as _is_loopback_bind,
-        parse_host_header as _parse_host_header,
-        validate_bind_host as _common_validate_bind_host,
-    )
+from common.logging import (
+    LogRingBuffer,
+    _RotatingLogStream,
+    sanitize_log_message as _common_sanitize_log_message,
+)
+from common.net import (
+    ct_eq as _ct_eq,
+    host_header_hostname as _host_header_hostname,
+    is_loopback_host as _is_loopback_bind,
+    parse_host_header as _parse_host_header,
+    validate_bind_host as _common_validate_bind_host,
+)
 
 from . import config, errors, origin as origin_mod, rate_limit, store
 

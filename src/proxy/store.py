@@ -24,20 +24,24 @@ try:
 except ImportError:
     _msvcrt = None  # type: ignore[assignment]
 
-try:
-    from common.files import (
-        atomic_write_json as _common_atomic_write_json,
-        ensure_secret_file as _common_ensure_secret_file,
-        write_secret_file as _write_secret_file,
-    )
-    from common.net import ct_eq as _ct_eq
-except ImportError:
-    from ..common.files import (  # type: ignore[no-redef]
-        atomic_write_json as _common_atomic_write_json,
-        ensure_secret_file as _common_ensure_secret_file,
-        write_secret_file as _write_secret_file,
-    )
-    from ..common.net import ct_eq as _ct_eq  # type: ignore[no-redef]
+from common.files import (
+    atomic_write_json as _common_atomic_write_json,
+    ensure_secret_file as _common_ensure_secret_file,
+    write_secret_file as _write_secret_file,
+)
+from common.net import ct_eq as _ct_eq
+from common.oauth_store import (
+    build_sanitized_oauth_state as _common_build_sanitized_oauth_state,
+    record_resource as _common_record_resource,
+    revoke_all_tokens_in_store,
+    revoke_client_in_store,
+    revoke_token_by_id_in_store,
+    sanitize_client_records as _common_sanitize_client_records,
+    sanitize_pending_records as _common_sanitize_pending_records,
+    sanitize_token_records as _common_sanitize_token_records,
+    token_id as _token_id,
+    token_preview as _token_preview,
+)
 
 from . import config
 
@@ -99,14 +103,12 @@ def _empty_store() -> Dict[str, Dict[str, Any]]:
 
 def _record_resource(rec: Any, *, default_resource: Optional[str] = None) -> str:
     """Return canonical resource for a store.json record; legacy records map strictly to /mcp."""
-    raw = rec.get("resource") if isinstance(rec, dict) else None
-    if not raw or not isinstance(raw, str):
-        return (
-            default_resource
-            if default_resource is not None
-            else str(config.get_setting("RESOURCE_URL"))
-        )
-    return raw.rstrip("/")
+    fallback = (
+        default_resource
+        if default_resource is not None
+        else str(config.get_setting("RESOURCE_URL"))
+    )
+    return _common_record_resource(rec, default_resource=fallback)
 
 
 def _refresh_exp(*, refresh_ttl: Optional[int] = None) -> float:
@@ -279,60 +281,25 @@ def _purge_expired(data: Dict[str, Any], *, now: Optional[float] = None) -> bool
     return changed
 
 
-def _token_id(kind: str, raw_token: Any) -> str:
-    prefix = "at" if kind == "access" else "rt"
-    digest = hashlib.sha256(str(raw_token).encode("utf-8")).hexdigest()[:24]
-    return f"{prefix}_{digest}"
-
-
-def _token_preview(raw_token: Any) -> str:
-    tok = str(raw_token or "")
-    if len(tok) > 16:
-        return f"{tok[:10]}...{tok[-4:]}"
-    if len(tok) > 6:
-        return f"{tok[:4]}..."
-    return "***"
-
-
 def _sanitize_pending_items(
     data: Dict[str, Any],
     now: float,
     default_resource: Optional[str],
 ) -> List[Dict[str, Any]]:
-    pending_out: List[Dict[str, Any]] = []
-    for req_id, rec in data.get("pending", {}).items():
-        if rec.get("expires_at", 0) < now or rec.get("status") != "pending":
-            continue
-        pending_out.append({
-            "request_id": req_id,
-            "client_id": rec.get("client_id", ""),
-            "client_name": rec.get("client_name", ""),
-            "redirect_uri": rec.get("redirect_uri", ""),
-            "redirect_host_trusted": bool(rec.get("redirect_host_trusted", False)),
-            "scope": rec.get("scope", ""),
-            "resource": _record_resource(rec, default_resource=default_resource),
-            "code_challenge_method": rec.get("code_challenge_method", "S256"),
-            "created_at": rec.get("created_at", 0),
-            "expires_at": rec.get("expires_at", 0),
-            "status": rec.get("status", "pending"),
-        })
-    pending_out.sort(key=lambda item: item.get("created_at", 0), reverse=True)
-    return pending_out
+    fallback = (
+        default_resource
+        if default_resource is not None
+        else str(config.get_setting("RESOURCE_URL"))
+    )
+    return [dict(item) for item in _common_sanitize_pending_records(
+        data.get("pending", {}),
+        now=now,
+        default_resource=fallback,
+    )]
 
 
 def _sanitize_client_items(data: Dict[str, Any]) -> List[Dict[str, Any]]:
-    clients_out: List[Dict[str, Any]] = []
-    for cid, cli in data.get("clients", {}).items():
-        clients_out.append({
-            "client_id": cid,
-            "client_name": cli.get("name", ""),
-            "auth_method": cli.get("auth_method", "client_secret_post"),
-            "redirect_uris": list(cli.get("redirect_uris", [])),
-            "has_secret": bool((cli.get("secret") or "").strip()),
-            "created_at": cli.get("created", 0),
-        })
-    clients_out.sort(key=lambda item: item.get("created_at", 0), reverse=True)
-    return clients_out
+    return [dict(item) for item in _common_sanitize_client_records(data.get("clients", {}))]
 
 
 def _sanitize_token_items(
@@ -341,44 +308,18 @@ def _sanitize_token_items(
     refresh_ttl: int,
     default_resource: Optional[str],
 ) -> List[Dict[str, Any]]:
-    tokens_out: List[Dict[str, Any]] = []
-    for raw_tok, rec in data.get("access", {}).items():
-        exp = rec.get("exp", 0)
-        if exp < now:
-            continue
-        tokens_out.append({
-            "token_id": _token_id("access", raw_tok),
-            "token_preview": _token_preview(raw_tok),
-            "type": "access",
-            "client_id": rec.get("client_id", ""),
-            "scope": rec.get("scope", ""),
-            "resource": _record_resource(rec, default_resource=default_resource),
-            "created_at": rec.get("created", 0),
-            "expires_at": exp,
-            "non_expiring": False,
-        })
-    for raw_tok, rec in data.get("refresh", {}).items():
-        exp = rec.get("exp", 0)
-        is_non_expiring = (
-            bool(rec.get("non_expiring"))
-            or exp == 0
-            or (refresh_ttl == 0 and exp > now + 50 * 365 * 86400)
-        )
-        if not is_non_expiring and exp < now:
-            continue
-        tokens_out.append({
-            "token_id": _token_id("refresh", raw_tok),
-            "token_preview": _token_preview(raw_tok),
-            "type": "refresh",
-            "client_id": rec.get("client_id", ""),
-            "scope": rec.get("scope", ""),
-            "resource": _record_resource(rec, default_resource=default_resource),
-            "created_at": rec.get("created", 0),
-            "expires_at": 0 if is_non_expiring else exp,
-            "non_expiring": is_non_expiring,
-        })
-    tokens_out.sort(key=lambda item: item.get("created_at", 0), reverse=True)
-    return tokens_out
+    fallback = (
+        default_resource
+        if default_resource is not None
+        else str(config.get_setting("RESOURCE_URL"))
+    )
+    return [dict(item) for item in _common_sanitize_token_records(
+        data.get("access", {}),
+        data.get("refresh", {}),
+        now=now,
+        refresh_ttl=refresh_ttl,
+        default_resource=fallback,
+    )]
 
 
 def build_sanitized_oauth_state(
@@ -389,56 +330,15 @@ def build_sanitized_oauth_state(
     default_resource: Optional[str] = None,
 ) -> Dict[str, List[Dict[str, Any]]]:
     """Build sanitized pending/clients/tokens snapshot with REFRESH_TTL == 0 guard."""
-    ts = time.time() if now is None else now
     ttl = int(config.get_setting("REFRESH_TTL")) if refresh_ttl is None else refresh_ttl
-    return {
-        "pending": _sanitize_pending_items(data, ts, default_resource),
-        "clients": _sanitize_client_items(data),
-        "tokens": _sanitize_token_items(data, ts, ttl, default_resource),
-    }
-
-
-def revoke_client_in_store(
-    data: Dict[str, Any],
-    client_id: str,
-) -> Optional[Dict[str, int]]:
-    """Remove client_id and all associated codes/tokens/pending entries; return counts or None."""
-    if client_id not in data.get("clients", {}):
-        return None
-    del data["clients"][client_id]
-    counts: Dict[str, int] = {}
-    for bucket in ("codes", "access", "refresh", "pending"):
-        bucket_map = data.setdefault(bucket, {})
-        keys = [k for k, v in bucket_map.items() if v.get("client_id") == client_id]
-        for k in keys:
-            del bucket_map[k]
-        counts[bucket] = len(keys)
-    return counts
-
-
-def revoke_all_tokens_in_store(data: Dict[str, Any]) -> Dict[str, int]:
-    """Clear all codes, access tokens, and refresh tokens from store data."""
-    counts: Dict[str, int] = {
-        "codes": len(data.get("codes", {})),
-        "access": len(data.get("access", {})),
-        "refresh": len(data.get("refresh", {})),
-    }
-    data["codes"] = {}
-    data["access"] = {}
-    data["refresh"] = {}
-    return counts
-
-
-def revoke_token_by_id_in_store(data: Dict[str, Any], token_id: str) -> Optional[str]:
-    """Revoke a single access or refresh token by its hashed token_id; return kind or None."""
-    for kind in ("access", "refresh"):
-        bucket_map = data.get(kind, {})
-        match_key: Optional[str] = None
-        for raw_tok in bucket_map:
-            if _ct_eq(_token_id(kind, raw_tok), token_id):
-                match_key = raw_tok
-                break
-        if match_key is not None:
-            del bucket_map[match_key]
-            return kind
-    return None
+    fallback = (
+        default_resource
+        if default_resource is not None
+        else str(config.get_setting("RESOURCE_URL"))
+    )
+    return _common_build_sanitized_oauth_state(
+        data,
+        now=now,
+        refresh_ttl=ttl,
+        default_resource=fallback,
+    )

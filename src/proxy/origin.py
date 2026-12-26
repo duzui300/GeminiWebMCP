@@ -7,67 +7,21 @@ from __future__ import annotations
 import re
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
-try:
-    from common.net import (
-        host_header_hostname as _host_header_hostname,
-        is_loopback_host as _is_loopback_bind,
-        parse_host_header as _parse_host_header,
-    )
-except ImportError:
-    from ..common.net import (  # type: ignore[no-redef]
-        host_header_hostname as _host_header_hostname,
-        is_loopback_host as _is_loopback_bind,
-        parse_host_header as _parse_host_header,
-    )
+from common.net import (
+    host_header_hostname as _host_header_hostname,
+    is_loopback_host as _is_loopback_bind,
+    parse_host_header as _parse_host_header,
+)
 
-from . import config, target_binding
+from . import config, registry_loader, target_binding
+from .registry_loader import (
+    _FallbackAuthConfig,
+    _FallbackRegistrySnapshot,
+    _FallbackServerSpec,
+)
 
 _DNS_LABEL_RE: re.Pattern[str] = re.compile(r"\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
 _AGGREGATE_OFF_VALUES: frozenset[str] = frozenset({"0", "false", "off", "default", "none"})
-
-
-class _FallbackAuthConfig:
-    __slots__ = ("scopes",)
-
-    def __init__(self, scopes: Sequence[str]) -> None:
-        self.scopes: Tuple[str, ...] = tuple(scopes)
-
-
-class _FallbackServerSpec:
-    __slots__ = ("id", "enabled", "auth", "synthetic")
-
-    def __init__(self, server_id: str, scopes: Sequence[str]) -> None:
-        self.id: str = server_id
-        self.enabled: bool = True
-        self.auth: _FallbackAuthConfig = _FallbackAuthConfig(scopes)
-        self.synthetic: bool = True
-
-
-class _FallbackRegistrySnapshot:
-    """Single-server fallback snapshot used when registry.py is unavailable."""
-
-    def __init__(self) -> None:
-        self.default_server: str = "default"
-        self.synthetic: bool = True
-        self._default_spec: _FallbackServerSpec = _FallbackServerSpec("default", config.SCOPES)
-        self.servers: Dict[str, _FallbackServerSpec] = {"default": self._default_spec}
-
-    def get_server(
-        self,
-        server_id: str,
-        *,
-        enabled_only: bool = False,
-    ) -> Optional[_FallbackServerSpec]:
-        spec = self.servers.get(server_id)
-        if spec is None or (enabled_only and not spec.enabled):
-            return None
-        return spec
-
-    def get_default_server(self) -> _FallbackServerSpec:
-        return self._default_spec
-
-    def list_enabled_servers(self) -> Tuple[_FallbackServerSpec, ...]:
-        return (self._default_spec,)
 
 
 class _RequestOrigin:
@@ -289,8 +243,6 @@ def _extract_effective_host(handler: Any) -> Tuple[str, bool]:
 
 def resolve_subdomain_origin(hostname: str) -> Optional[_RequestOrigin]:
     """Resolve <label>.<PUBLIC_BASE_DOMAIN> (stripping optional :port) to _RequestOrigin."""
-    from . import routing
-
     base_domain = str(config.get_setting("PUBLIC_BASE_DOMAIN") or "").strip().lower().rstrip(".")
     if not base_domain:
         return None
@@ -304,8 +256,8 @@ def resolve_subdomain_origin(hostname: str) -> Optional[_RequestOrigin]:
     label = norm[: -len(suffix)]
     if not label or "." in label or not _DNS_LABEL_RE.match(label):
         return None
-    snap = routing._load_registry_readonly()
-    matched = _match_subdomain_target(snap, label, routing._RESERVED_SERVER_IDS)
+    snap = registry_loader.load_registry_readonly()
+    matched = _match_subdomain_target(snap, label, registry_loader._RESERVED_SERVER_IDS)
     if matched is None:
         return None
     target_id, is_bundle, scopes, members = matched

@@ -202,6 +202,41 @@ def _resolve_dispatch_mcp_route(
     return routing._resolve_mcp_route_with_reason(path, origin=req_origin)
 
 
+def _dispatch_oauth_endpoint(
+    handler: Any,
+    parsed: urllib.parse.ParseResult,
+) -> bool:
+    """Handle /oauth/* routes; return True if path was handled."""
+    path = parsed.path
+    if path == "/oauth/register":
+        if handler.command == "POST":
+            handler._dcr()
+        else:
+            security._send_json(handler, 405, {"error": "method_not_allowed"})
+        return True
+    if path == "/oauth/authorize":
+        if handler.command == "GET":
+            handler._authorize_form(parsed)
+        elif handler.command == "POST":
+            handler._authorize_submit()
+        else:
+            security._send_json(handler, 405, {"error": "method_not_allowed"})
+        return True
+    if path == "/oauth/authorize/status":
+        if handler.command == "GET":
+            handler._authorize_status(parsed)
+        else:
+            security._send_json(handler, 405, {"error": "method_not_allowed"})
+        return True
+    if path == "/oauth/token":
+        if handler.command == "POST":
+            handler._token()
+        else:
+            security._send_json(handler, 405, {"error": "method_not_allowed"})
+        return True
+    return False
+
+
 def dispatch_route(
     handler: Any,
     parsed: urllib.parse.ParseResult,
@@ -230,18 +265,8 @@ def dispatch_route(
         })
     if path in ("/.well-known/oauth-authorization-server", "/.well-known/openid-configuration"):
         return _send_well_known_oauth(handler, resolved)
-    if path == "/oauth/register":
-        return handler._dcr() if handler.command == "POST" else security._send_json(handler, 405, {"error": "method_not_allowed"})
-    if path == "/oauth/authorize":
-        if handler.command == "GET":
-            return handler._authorize_form(parsed)
-        if handler.command == "POST":
-            return handler._authorize_submit()
-        return security._send_json(handler, 405, {"error": "method_not_allowed"})
-    if path == "/oauth/authorize/status":
-        return handler._authorize_status(parsed) if handler.command == "GET" else security._send_json(handler, 405, {"error": "method_not_allowed"})
-    if path == "/oauth/token":
-        return handler._token() if handler.command == "POST" else security._send_json(handler, 405, {"error": "method_not_allowed"})
+    if _dispatch_oauth_endpoint(handler, parsed):
+        return
     pr_route = routing._resolve_protected_resource_route(path, origin=resolved)
     if pr_route is not None:
         return security._send_json(handler, 200, {
