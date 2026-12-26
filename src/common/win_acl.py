@@ -77,13 +77,12 @@ def _whoami_executable() -> str:
 
 
 def _decode_process_output(value: Any) -> str:
-    """Decode Windows console-tool output safely regardless of Python UTF-8 mode.
+    """Decode console-tool output safely regardless of Python UTF-8 mode.
 
     Windows launchers set ``PYTHONUTF8=1``, which makes ``subprocess.run(text=True)``
     decode output as UTF-8. Localized tools such as ``icacls`` emit ANSI-codepage
-    bytes (e.g. GBK on Chinese Windows), raising UnicodeDecodeError in the reader
-    thread and leaving stdout empty. Capture bytes and decode with the native
-    codepage instead.
+    bytes (``mbcs`` on Windows), raising UnicodeDecodeError in the reader thread and
+    leaving stdout empty. Capture bytes and decode with the native codepage instead.
     """
     if value is None:
         return ""
@@ -91,14 +90,14 @@ def _decode_process_output(value: Any) -> str:
         return value
     if isinstance(value, (bytes, bytearray)):
         data = bytes(value)
-        encodings = ("mbcs", "oem", "utf-8") if os.name == "nt" else ("utf-8", "gbk", "latin-1")
+        native = "mbcs" if os.name == "nt" else "utf-8"
+        encodings = ("utf-8", native, "gbk", "oem") if os.name == "nt" else ("utf-8", "gbk", "latin-1")
         for enc in encodings:
             try:
                 return data.decode(enc)
             except (UnicodeDecodeError, LookupError):
                 continue
-        fallback = "mbcs" if os.name == "nt" else "utf-8"
-        return data.decode(fallback, errors="replace")
+        return data.decode(native, errors="replace")
     return str(value)
 
 
