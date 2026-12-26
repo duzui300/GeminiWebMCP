@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import contextlib
 import copy
-import hashlib
 import json
 import os
 import secrets
@@ -31,7 +30,6 @@ from common.files import (
     ensure_secret_file as _common_ensure_secret_file,
     write_secret_file as _write_secret_file,
 )
-from common.net import ct_eq as _ct_eq
 from common.oauth_store import (
     build_sanitized_oauth_state as _common_build_sanitized_oauth_state,
     record_resource as _common_record_resource,

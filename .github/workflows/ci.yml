@@ -286,9 +286,9 @@ jobs:
         run: |
           set -euo pipefail
           for f in src/admin_static/app.js src/admin_static/js/*.js; do
-            node --check "$f"
+            node --input-type=module --check < "$f"
           done
-          echo "node --check OK"
+          echo "node --input-type=module --check OK"
 
       - name: Admin UI JS unit tests (node --test)
         shell: bash

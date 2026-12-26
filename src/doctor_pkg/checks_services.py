@@ -7,11 +7,9 @@ from __future__ import annotations
 import csv
 import io
 import json
-import os
-import shutil
 import subprocess
 import sys
-from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from common.child_cmd import which_executable as _which_executable
 from common.net import is_loopback_host
@@ -32,14 +30,12 @@ from .metadata import (
     CheckResult,
 )
 from .probes import (
-    _call_local_http_get,
     _format_http_host,
     _hosts_compatible_for_upstream,
     _is_truthy,
     _parse_port,
     _resolve_probe_host,
     http_get_local,
-    redact_text,
 )
 
 def check_bridge_health(

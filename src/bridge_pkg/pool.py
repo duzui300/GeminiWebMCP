@@ -5,7 +5,6 @@ Python 3.9+ standard library only.
 from __future__ import annotations
 
 import threading
-import time
 import uuid
 from typing import Tuple, Any, Callable, Dict, List, Mapping, Optional, Sequence
 

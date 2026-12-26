@@ -4,11 +4,9 @@ Python 3.9+ standard library only.
 """
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor, as_completed
 import concurrent.futures
 import threading
-import time
-from typing import Set, Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Set, Any, Dict, List, Optional, Tuple
 
 from .config import BridgeConfig, _log, resolve_cfg_value
 from .multiplex_sessions import MultiplexSessionManager, _ForwardingSSEQueue
@@ -17,7 +15,6 @@ from .tool_filters import (
     BundlePoolConfig,
     RouteTarget,
     ToolFilter,
-    _compile_uri_template,
     filter_tools_list_response,
     is_tool_allowed,
     merge_tool_filters,

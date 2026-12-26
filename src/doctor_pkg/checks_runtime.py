@@ -7,11 +7,10 @@ from __future__ import annotations
 import json
 import os
 import shlex
-import shutil
 import stat
 import subprocess
 import sys
-from typing import Iterable, Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Iterable, Any, List, Mapping, Optional, Sequence, Set, Tuple
 
 import registry as mcp_registry
 from common.child_cmd import which_executable as _which_executable
@@ -26,7 +25,7 @@ from .metadata import (
     _SECRET_CONFIG_FILES,
     CheckResult,
 )
-from .probes import _collect_store_secrets, _read_first_line, redact_text
+from .probes import _collect_store_secrets, _read_first_line
 
 def _command_requires_node(command: str, args: Sequence[str] = ()) -> bool:
     """Return True if a server command/args appears to depend on Node.js or npx."""

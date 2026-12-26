@@ -16,7 +16,6 @@ from typing import Any, Deque, Dict, List, Mapping, Optional, Tuple
 
 from common.logging import (
     LogRingBuffer,
-    _RotatingLogStream,
     sanitize_log_message as _common_sanitize_log_message,
 )
 from common.net import (

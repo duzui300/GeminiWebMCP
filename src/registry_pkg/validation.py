@@ -7,12 +7,12 @@ from __future__ import annotations
 import math
 import re
 from types import MappingProxyType
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional
 
-from common.env import env_float as _env_float, env_int as _env_int, env_lookup as _env_lookup
+from common.env import env_float as _env_float, env_int as _env_int
 
 from .models import (
-    AGGREGATE_MODES, DEFAULT_AGGREGATE_MODE, DEFAULT_IDLE_TTL, DEFAULT_POOL_ISOLATION,
+    AGGREGATE_MODES, DEFAULT_IDLE_TTL,
     DEFAULT_POOL_SIZE, DEFAULT_SCOPES, HOST_ALIAS_RE, POOL_ISOLATION_MODES,
     RESERVED_SERVER_IDS, SCHEMA_VERSION, SCOPE_TOKEN_RE, SERVER_ID_RE, TOOL_PREFIX_RE,
     _ALLOWED_AUTH_KEYS, _ALLOWED_BUNDLE_KEYS, _ALLOWED_POOL_KEYS, _ALLOWED_ROOT_KEYS,

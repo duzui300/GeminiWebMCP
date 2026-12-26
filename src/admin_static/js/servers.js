@@ -367,8 +367,6 @@ export async function reloadBridgeManual() {
 }
 
 export function initServersListeners() {
-
-export function initServersListeners() {
   initImportListeners();
 
   const idInput = $("srv-id");

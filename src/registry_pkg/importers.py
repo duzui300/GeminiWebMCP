@@ -9,20 +9,17 @@ import os
 import re
 import shutil
 from types import MappingProxyType
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from .models import (
-    DEFAULT_SCOPES,
     SCHEMA_VERSION,
     ImportResult,
     RegistryCorruptError,
     RegistryError,
     RegistrySnapshot,
     RegistryValidationError,
-    ServerSpec,
 )
 from .persistence import (
-    ServerRegistry,
     _which_executable,
     get_registry_path,
     load_registry,

@@ -5,7 +5,7 @@ Python 3.9+ standard library only.
 from __future__ import annotations
 
 import re
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, List, Mapping, Optional, Sequence, Tuple
 
 from common.net import (
     host_header_hostname as _host_header_hostname,
@@ -14,11 +14,6 @@ from common.net import (
 )
 
 from . import config, registry_loader, target_binding
-from .registry_loader import (
-    _FallbackAuthConfig,
-    _FallbackRegistrySnapshot,
-    _FallbackServerSpec,
-)
 
 _DNS_LABEL_RE: re.Pattern[str] = re.compile(r"\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
 _AGGREGATE_OFF_VALUES: frozenset[str] = frozenset({"0", "false", "off", "default", "none"})
