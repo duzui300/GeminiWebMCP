@@ -29,6 +29,15 @@ export function updateOuterOAuthArc(ov = state.overview) {
     return;
   }
 
+  if (oauth.proxy_auth_error) {
+    outerArc.setAttribute("stroke", "#DC2626");
+    outerArc.setAttribute("stroke-dashoffset", (OUTER_CIRC * 0.88).toFixed(2));
+    outerArc.classList.add("is-offline");
+    outerSub.setAttribute("fill", "#F87171");
+    outerSub.textContent = "PROXY AUTH ERROR · CHECK TOKEN";
+    return;
+  }
+
   outerArc.classList.remove("is-offline");
   if (pendingCount > 0) {
     outerArc.setAttribute("stroke", "#D4AF37");

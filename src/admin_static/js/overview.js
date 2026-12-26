@@ -56,6 +56,9 @@ export function updateSetupReadinessBanner() {
   if (ov && !pubHost) {
     notices.push("MCP_PUBLIC_HOST is unset (loopback-only URLs active).");
   }
+  if (ov && ov.oauth && ov.oauth.proxy_auth_error) {
+    notices.push(ov.oauth.proxy_auth_error);
+  }
 
   banner.textContent = "";
   if (notices.length === 0) {
@@ -81,6 +84,8 @@ export function updateSetupReadinessBanner() {
 
 export function renderTopBar(ov) {
   const iso = ov.isolation || {};
+  const oauth = ov.oauth || {};
+  const proxyAuthError = oauth.proxy_auth_error || "";
   const adminBind = iso.admin_bind || "127.0.0.1:8030";
   const proxyBind = iso.proxy_bind || "127.0.0.1:8020";
   const bridgeBind = iso.bridge_bind || "127.0.0.1:8010";
@@ -94,17 +99,19 @@ export function renderTopBar(ov) {
     adminBadge.title = `SEALED ${adminBind} Local Only`;
   }
 
-  $("badge-proxy-text").textContent = iso.proxy_reachable
-    ? `${proxyPort} ISOLATED`
-    : `${proxyPort} OFFLINE`;
+  $("badge-proxy-text").textContent = !iso.proxy_reachable
+    ? `${proxyPort} OFFLINE`
+    : (proxyAuthError ? `${proxyPort} AUTH ERR` : `${proxyPort} ISOLATED`);
   const proxyBadge = $("badge-tunnel-isolated");
   if (proxyBadge) {
-    proxyBadge.title = iso.proxy_reachable
-      ? `Port ${proxyPort} Tunnel Isolated (${proxyBind})`
-      : `Port ${proxyPort} Offline (${proxyBind})`;
+    proxyBadge.title = !iso.proxy_reachable
+      ? `Port ${proxyPort} Offline (${proxyBind})`
+      : (proxyAuthError
+        ? `Port ${proxyPort} Auth Error (${proxyBind}): ${proxyAuthError}`
+        : `Port ${proxyPort} Tunnel Isolated (${proxyBind})`);
   }
   const dotProxy = $("dot-proxy");
-  dotProxy.className = "badge-dot " + (iso.proxy_reachable ? "dot-brass" : "dot-eclipse");
+  dotProxy.className = "badge-dot " + (iso.proxy_reachable && !proxyAuthError ? "dot-brass" : "dot-eclipse");
 
   $("badge-bridge-text").textContent = iso.bridge_reachable
     ? `${bridgePort} OK`
@@ -119,7 +126,7 @@ export function renderTopBar(ov) {
   dotBridge.className = "badge-dot " + (iso.bridge_reachable ? "dot-brass" : "dot-eclipse");
 
   // Mobile/widget aggregate health summary button
-  const faultCount = (iso.proxy_reachable ? 0 : 1) + (iso.bridge_reachable ? 0 : 1);
+  const faultCount = (!iso.proxy_reachable || proxyAuthError ? 1 : 0) + (iso.bridge_reachable ? 0 : 1);
   const summaryDot = $("status-summary-dot");
   const summaryText = $("status-summary-text");
   if (summaryDot) {

@@ -1,10 +1,18 @@
 import { state, $, setState, setPendingActionInFlight, deletePendingActionInFlight } from "./state.js";
-import { apiFetch, showToast, armOrConfirmAction, disarmButton, reconcileKeyedRows } from "./api.js";
+import { apiFetch, formatApiError, setBannerState, showToast, armOrConfirmAction, disarmButton, reconcileKeyedRows } from "./api.js";
 import { loadOverview } from "./overview.js";
 
 export async function loadOAuthState() {
   const res = await apiFetch("/api/oauth/state");
-  if (!res.ok || !res.data) return;
+  if (!res.ok || !res.data) {
+    setBannerState($("oauth-error-banner"), formatApiError(res, "Failed to load OAuth state"));
+    const badge = $("oauth-source-badge");
+    if (badge && res.data && res.data.error === "proxy_auth_error") {
+      badge.textContent = "SOURCE: AUTH ERROR";
+    }
+    return;
+  }
+  setBannerState($("oauth-error-banner"), "");
   setState("oauthState", res.data);
   renderOAuthState(res.data);
 }
@@ -505,7 +513,7 @@ export async function handlePendingAction(requestId, action) {
       if (card && card.isConnected) {
         applyCardInFlightState(card, requestId);
       }
-      showToast((res.data && (res.data.detail || res.data.error)) || `Failed to ${action}`, true);
+      showToast(formatApiError(res, `Failed to ${action}`), true);
     }
   } catch (err) {
     deletePendingActionInFlight(requestId);
@@ -516,77 +524,64 @@ export async function handlePendingAction(requestId, action) {
   }
 }
 
-export async function revokeClient(clientId, buttonEl = null) {
+async function runOAuthRevoke(path, body, okMsg, errMsg, buttonEl, confirmOpts) {
   const execute = async () => {
-    const res = await apiFetch(`/api/oauth/clients/${encodeURIComponent(clientId)}/revoke`, {
-      method: "POST",
-      body: {},
-    });
+    const res = await apiFetch(path, { method: "POST", body });
     if (res.ok) {
-      showToast(`Revoked client ${clientId}`);
+      showToast(okMsg);
       await Promise.all([loadOAuthState(), loadOverview()]);
     } else {
-      showToast((res.data && (res.data.detail || res.data.error)) || "Revoke failed", true);
+      showToast(formatApiError(res, errMsg), true);
     }
   };
   if (buttonEl) {
-    await armOrConfirmAction(buttonEl, {
+    await armOrConfirmAction(buttonEl, { ...confirmOpts, onConfirm: execute });
+  } else {
+    await execute();
+  }
+}
+
+export async function revokeClient(clientId, buttonEl = null) {
+  await runOAuthRevoke(
+    `/api/oauth/clients/${encodeURIComponent(clientId)}/revoke`,
+    {},
+    `Revoked client ${clientId}`,
+    "Revoke failed",
+    buttonEl,
+    {
       confirmLabel: "Confirm Revoke?",
       busyLabel: "Revoking...",
       announceText: `Confirm revoking OAuth client ${clientId}. Click again to confirm or press Escape to cancel.`,
-      onConfirm: execute,
-    });
-  } else {
-    await execute();
-  }
+    }
+  );
 }
 
 export async function revokeSingleToken(tokenId, buttonEl = null) {
-  const execute = async () => {
-    const res = await apiFetch("/api/oauth/tokens/revoke", {
-      method: "POST",
-      body: { token_id: tokenId },
-    });
-    if (res.ok) {
-      showToast("Token revoked");
-      await Promise.all([loadOAuthState(), loadOverview()]);
-    } else {
-      showToast((res.data && (res.data.detail || res.data.error)) || "Revoke failed", true);
-    }
-  };
-  if (buttonEl) {
-    await armOrConfirmAction(buttonEl, {
+  await runOAuthRevoke(
+    "/api/oauth/tokens/revoke",
+    { token_id: tokenId },
+    "Token revoked",
+    "Revoke failed",
+    buttonEl,
+    {
       confirmLabel: "Confirm Revoke?",
       busyLabel: "Revoking...",
       announceText: "Confirm revoking this OAuth token. Click again to confirm or press Escape to cancel.",
-      onConfirm: execute,
-    });
-  } else {
-    await execute();
-  }
+    }
+  );
 }
 
 export async function revokeAllTokens(buttonEl = null) {
-  const execute = async () => {
-    const res = await apiFetch("/api/oauth/tokens/revoke", {
-      method: "POST",
-      body: { all: true },
-    });
-    if (res.ok) {
-      showToast("All active tokens revoked");
-      await Promise.all([loadOAuthState(), loadOverview()]);
-    } else {
-      showToast((res.data && (res.data.detail || res.data.error)) || "Revoke all failed", true);
-    }
-  };
-  if (buttonEl) {
-    await armOrConfirmAction(buttonEl, {
+  await runOAuthRevoke(
+    "/api/oauth/tokens/revoke",
+    { all: true },
+    "All active tokens revoked",
+    "Revoke all failed",
+    buttonEl,
+    {
       confirmLabel: "Confirm Revoke All?",
       busyLabel: "Revoking...",
       announceText: "Confirm revoking all active OAuth tokens. Click again to confirm or press Escape to cancel.",
-      onConfirm: execute,
-    });
-  } else {
-    await execute();
-  }
+    }
+  );
 }

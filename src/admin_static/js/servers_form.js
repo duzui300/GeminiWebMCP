@@ -10,6 +10,29 @@ export const RESERVED_IDS = new Set([
 
 let preflightDebounceTimer = null;
 
+export const FIELD_MAP = {
+  id: { input: "srv-id", err: "err-srv-id" },
+  command: { input: "srv-command", err: "err-srv-command", warn: "warn-srv-command" },
+  args: { input: "srv-args", err: "err-srv-args" },
+  cwd: { input: "srv-cwd", err: "err-srv-cwd", warn: "warn-srv-cwd" },
+  description: { input: "srv-description", err: "err-srv-description" },
+  pool_size: { input: "srv-pool-size", err: "err-srv-pool-size" },
+  "pool.pool_size": { input: "srv-pool-size", err: "err-srv-pool-size" },
+  idle_ttl: { input: "srv-idle-ttl", err: "err-srv-idle-ttl" },
+  "pool.idle_ttl": { input: "srv-idle-ttl", err: "err-srv-idle-ttl" },
+  host_alias: { input: "srv-host-alias", err: "err-srv-host-alias" },
+  session_isolation: { input: "srv-session-isolation", err: "err-srv-session-isolation" },
+  "pool.isolation": { input: "srv-session-isolation", err: "err-srv-session-isolation" },
+  tool_prefix: { input: "srv-tool-prefix", err: "err-srv-tool-prefix" },
+  "tools.prefix": { input: "srv-tool-prefix", err: "err-srv-tool-prefix" },
+  include_tools: { input: "srv-include-tools", err: "err-srv-include-tools" },
+  "tools.allow": { input: "srv-include-tools", err: "err-srv-include-tools" },
+  exclude_tools: { input: "srv-exclude-tools", err: "err-srv-exclude-tools" },
+  "tools.deny": { input: "srv-exclude-tools", err: "err-srv-exclude-tools" },
+  scopes: { input: "srv-scopes", err: "err-srv-scopes" },
+  "auth.scopes": { input: "srv-scopes", err: "err-srv-scopes" },
+};
+
 export function clearFieldErrors() {
   Object.values(FIELD_MAP).forEach(({ input, err }) => {
     const inp = $(input);
@@ -161,14 +184,12 @@ export function collectServerFormPayload() {
     tool_prefix,
     include_tools,
     exclude_tools,
+    scopes,
     enabled,
     is_default,
     env_entries,
     is_edit: Boolean(state.editingServerId),
   };
-  if (scopes.length > 0) {
-    payload.scopes = scopes;
-  }
   return payload;
 }
 

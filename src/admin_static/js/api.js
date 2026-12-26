@@ -273,6 +273,33 @@ export async function apiFetch(path, options = {}) {
   return { ok: resp.ok, status: resp.status, networkError: false, data };
 }
 
+export function formatApiError(res, fallback = "Request failed") {
+  const data = res && res.data && typeof res.data === "object" ? res.data : null;
+  const primary = data && (data.detail || data.error);
+  const hint = data && data.hint;
+  if (primary && hint) {
+    const p = String(primary).trim();
+    const sep = /[.!?]$/.test(p) ? " " : " — ";
+    return `${p}${sep}${hint}`;
+  }
+  if (primary) {
+    return String(primary);
+  }
+  if (hint) {
+    return String(hint);
+  }
+  if (res && res.status) {
+    return `${fallback} (HTTP ${res.status})`;
+  }
+  return fallback;
+}
+
+export function setBannerState(el, message = "") {
+  if (!el) return;
+  el.textContent = message;
+  el.classList.toggle("hidden", !message);
+}
+
 function scheduleToastDismiss() {
   if (toastTimer) clearTimeout(toastTimer);
   if (toastPaused) return;
