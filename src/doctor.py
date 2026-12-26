@@ -18,6 +18,9 @@ Guarantees:
 from __future__ import annotations
 
 import argparse
+import csv
+import inspect
+import io
 import ipaddress
 import json
 import math
@@ -49,14 +52,28 @@ except ImportError:
 
 try:
     from common.child_cmd import which_executable as _which_executable  # noqa: E402
+    from common.cli import JsonArgumentParser  # noqa: E402
     from common.env import resolve_conf_dir as _common_resolve_conf_dir  # noqa: E402
+    from common.envfile import (  # noqa: E402
+        SAFE_ENV_FILE_KEYS as _COMMON_SAFE_ENV_FILE_KEYS,
+        load_merged_env as _common_load_merged_env,
+        parse_env_file as _common_parse_env_file,
+    )
     from common.logging import redact_text as _common_redact_text  # noqa: E402
-    from common.net import is_loopback_host  # noqa: E402
+    from common.net import ct_eq as _ct_eq, is_loopback_host  # noqa: E402
+    from common.win_acl import inspect_windows_acl as _inspect_windows_acl  # noqa: E402
 except ImportError:
     from .common.child_cmd import which_executable as _which_executable  # type: ignore[no-redef]
+    from .common.cli import JsonArgumentParser  # type: ignore[no-redef]
     from .common.env import resolve_conf_dir as _common_resolve_conf_dir  # type: ignore[no-redef]
+    from .common.envfile import (  # type: ignore[no-redef]
+        SAFE_ENV_FILE_KEYS as _COMMON_SAFE_ENV_FILE_KEYS,
+        load_merged_env as _common_load_merged_env,
+        parse_env_file as _common_parse_env_file,
+    )
     from .common.logging import redact_text as _common_redact_text  # type: ignore[no-redef]
-    from .common.net import is_loopback_host  # type: ignore[no-redef]
+    from .common.net import ct_eq as _ct_eq, is_loopback_host  # type: ignore[no-redef]
+    from .common.win_acl import inspect_windows_acl as _inspect_windows_acl  # type: ignore[no-redef]
 
 DEFAULT_CONF_DIR = "~/.config/mcp-auth-proxy"
 DEFAULT_BRIDGE_HOST = "127.0.0.1"
@@ -90,29 +107,29 @@ _SECRET_CONFIG_FILES = (
 )
 
 # Non-secret config keys that doctor is allowed to read from <conf_dir>/env.
-_SAFE_ENV_FILE_KEYS = frozenset({
-    "MCP_PUBLIC_HOST",
-    "MCP_PUBLIC_BASE_DOMAIN",
-    "MCP_AGGREGATE_MODE",
-    "MCP_TRUST_FORWARDED_HOST",
-    "MCP_BRIDGE_HOST",
-    "MCP_BRIDGE_PORT",
-    "MCP_BRIDGE_PATH",
-    "MCP_PROXY_HOST",
-    "MCP_PROXY_PORT",
-    "MCP_UPSTREAM_HOST",
-    "MCP_UPSTREAM_PORT",
-    "MCP_UPSTREAM_PATH",
-    "MCP_UPSTREAM_TIMEOUT",
-    "MCP_RPC_TIMEOUT",
-    "MCP_ADMIN_HOST",
-    "MCP_ADMIN_PORT",
-    "MCP_CHILD_CMD",
-    "MCP_DC_VERSION",
-    "MCP_REGISTRY_FILE",
-    "MCP_BRIDGE_TOKEN_FILE",
-    "MCP_ALLOW_REMOTE",
-})
+_SAFE_ENV_FILE_KEYS = _COMMON_SAFE_ENV_FILE_KEYS
+
+_HEADER_TOKEN_RE = re.compile(r"\A[A-Za-z0-9!#$%&'*+.^_`|~-]+\Z")
+_FUNNEL_TARGET_RE = re.compile(
+    r"https?://(?:127\.0\.0\.1|localhost|\[::1\]):(\d+)",
+    re.IGNORECASE,
+)
+
+_LINUX_SYSTEMD_SERVICES: Tuple[str, ...] = (
+    "gemini-web-mcp-bridge.service",
+    "gemini-web-mcp-proxy.service",
+    "gemini-web-mcp-admin.service",
+)
+_MACOS_LAUNCHD_LABELS: Tuple[str, ...] = (
+    "com.mcp.desktop-commander-bridge",
+    "com.mcp.auth-proxy",
+    "com.mcp.admin-gui",
+)
+_WINDOWS_SCHTASKS_NAMES: Tuple[str, ...] = (
+    "DesktopCommanderBridge",
+    "McpAuthProxy",
+    "McpAdminGui",
+)
 
 _DNS_LABEL_RE = re.compile(r"\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
 _AGGREGATE_OFF_VALUES = frozenset({"", "0", "false", "off", "default", "none"})
@@ -204,39 +221,75 @@ def _parse_float(raw: Optional[str], default: float) -> Tuple[Optional[float], O
     return val, None
 
 
+def _is_truthy(raw: Optional[str]) -> bool:
+    return (raw or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _normalize_bind_host(host: str) -> str:
+    h = host.strip().lower()
+    if h.startswith("[") and h.endswith("]"):
+        h = h[1:-1]
+    return h
+
+
+def _resolve_probe_host(host: str, allow_remote: bool) -> Tuple[Optional[str], Optional[str]]:
+    """Return (probe_host, error_reason) respecting loopback and MCP_ALLOW_REMOTE."""
+    if is_loopback_host(host):
+        return host, None
+    if not allow_remote:
+        return None, "not_loopback"
+    norm = _normalize_bind_host(host)
+    if norm == "0.0.0.0":
+        return "127.0.0.1", None
+    if norm == "::":
+        return "::1", None
+    return host, None
+
+
+def _hosts_compatible_for_upstream(bridge_host: str, upstream_host: str) -> bool:
+    bh = _normalize_bind_host(bridge_host)
+    uh = _normalize_bind_host(upstream_host)
+    if bh == uh:
+        return True
+    if bh == "0.0.0.0" and uh in ("127.0.0.1", "localhost"):
+        return True
+    if bh == "::" and uh in ("::1", "localhost"):
+        return True
+    if {bh, uh} == {"127.0.0.1", "localhost"}:
+        return True
+    return False
+
+
+def _bind_hosts_collide(host_a: str, host_b: str) -> bool:
+    a = _normalize_bind_host(host_a)
+    b = _normalize_bind_host(host_b)
+    if a == b:
+        return True
+    if {a, b} == {"127.0.0.1", "localhost"}:
+        return True
+    if "0.0.0.0" in (a, b):
+        other = b if a == "0.0.0.0" else a
+        return ":" not in other
+    if "::" in (a, b):
+        other = b if a == "::" else a
+        return ":" in other or other == "localhost"
+    return False
+
+
 def _parse_env_file(path: str) -> Tuple[Dict[str, str], Set[str]]:
     """Read-only parse of a dotenv-style file.
 
     Returns (safe_values, secret_values_for_redaction).
     """
-    safe: Dict[str, str] = {}
-    secrets_found: Set[str] = set()
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            lines = f.readlines()
-    except OSError:
-        return safe, secrets_found
+    parsed = _common_parse_env_file(path, safe_keys=_SAFE_ENV_FILE_KEYS)
+    return dict(parsed.values), set(parsed.secret_values)
 
-    for raw_line in lines:
-        line = raw_line.strip()
-        if not line or line.startswith("#"):
-            continue
-        if line.startswith("export ") and len(line) > 7:
-            line = line[7:].strip()
-        if "=" not in line:
-            continue
-        key, val = line.split("=", 1)
-        key = key.strip()
-        val = val.strip()
-        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
-            val = val[1:-1]
-        if not key:
-            continue
-        if key in _SAFE_ENV_FILE_KEYS:
-            safe[key] = val
-        elif val:
-            secrets_found.add(val)
-    return safe, secrets_found
+
+def _read_env_file_secret_value(path: str, key: str) -> Optional[str]:
+    """Read a single secret key value from <conf_dir>/env solely for internal auth checks."""
+    parsed = _common_parse_env_file(path, safe_keys=frozenset({key}))
+    val = parsed.values.get(key, "").strip()
+    return val or None
 
 
 def _read_first_line(path: str) -> Optional[str]:
@@ -274,10 +327,12 @@ def redact_text(text: str, known_secrets: Iterable[str] = ()) -> str:
 def _http_get_local(
     url: str,
     timeout: float = DEFAULT_LOCAL_TIMEOUT,
+    headers: Optional[Mapping[str, str]] = None,
 ) -> Tuple[Optional[int], bytes, Optional[str]]:
     """Perform a localhost HTTP GET bypassing any ambient HTTP_PROXY settings."""
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    req = urllib.request.Request(url, method="GET")
+    req_headers = dict(headers) if headers else {}
+    req = urllib.request.Request(url, method="GET", headers=req_headers)
     try:
         with opener.open(req, timeout=timeout) as resp:
             status = getattr(resp, "status", None) or resp.getcode()
@@ -292,6 +347,34 @@ def _http_get_local(
     except (urllib.error.URLError, OSError, TimeoutError) as exc:
         reason = getattr(exc, "reason", exc)
         return None, b"", str(reason)
+
+
+def _call_local_http_get(
+    getter: Any,
+    url: str,
+    timeout: float,
+    headers: Optional[Mapping[str, str]] = None,
+) -> Tuple[Optional[int], bytes, Optional[str]]:
+    """Invoke a local HTTP GET callable, passing headers when supported."""
+    if not headers:
+        return getter(url, timeout)
+    if getter is _http_get_local:
+        return _http_get_local(url, timeout, headers=headers)
+    try:
+        sig = inspect.signature(getter)
+        params = list(sig.parameters.values())
+        accepts_headers = any(
+            p.name == "headers" or p.kind in (inspect.Parameter.VAR_KEYWORD, inspect.Parameter.VAR_POSITIONAL)
+            for p in params
+        ) or len(params) >= 3
+    except (TypeError, ValueError):
+        accepts_headers = False
+    if accepts_headers:
+        try:
+            return getter(url, timeout, headers=headers)
+        except TypeError:
+            return getter(url, timeout, headers)
+    return getter(url, timeout)
 
 
 def _http_get_remote(
@@ -452,7 +535,38 @@ def check_registry_validity(
                     if isinstance(v, str) and len(v) >= 4:
                         known_secrets.add(v)
             total = len(snapshot.servers)
-            enabled = len(snapshot.list_enabled_servers())
+            enabled_specs = snapshot.list_enabled_servers()
+            enabled = len(enabled_specs)
+            preflight_issues: List[str] = []
+            for spec in enabled_specs:
+                warnings = mcp_registry.preflight_server_spec(
+                    spec.id,
+                    spec.command,
+                    cwd=spec.cwd,
+                    env=spec.env,
+                )
+                for warn in warnings:
+                    code = str(warn.get("code", ""))
+                    if code in ("command_not_found", "command_unlaunchable_ps1", "cwd_not_found"):
+                        msg = str(warn.get("message", "")).strip()
+                        preflight_issues.append(f"[{code}] {msg}")
+            if preflight_issues:
+                return (
+                    CheckResult(
+                        id="registry_validity",
+                        status="fail",
+                        message=(
+                            f"Registry loaded ({reg_path}), but enabled server preflight failed: "
+                            + "; ".join(preflight_issues)
+                            + "."
+                        ),
+                        remediation=(
+                            "Install missing server executables, fix invalid cwd paths, "
+                            "or disable unused servers in mcp_servers.json."
+                        ),
+                    ),
+                    snapshot,
+                )
             return (
                 CheckResult(
                     id="registry_validity",
@@ -680,6 +794,7 @@ def check_config_dir_hygiene(
     conf_dir: str,
     *,
     is_windows: Optional[bool] = None,
+    run_fn: Any = None,
 ) -> CheckResult:
     win = (os.name == "nt") if is_windows is None else is_windows
     if not os.path.exists(conf_dir):
@@ -698,10 +813,39 @@ def check_config_dir_hygiene(
         )
 
     if win:
+        win_issues: List[str] = []
+        checked_win: List[str] = []
+
+        dir_ok, dir_findings = _inspect_windows_acl(conf_dir, run_fn=run_fn)
+        if not dir_ok:
+            win_issues.append(f"directory {conf_dir}: {'; '.join(dir_findings)}")
+
+        for fname in _SECRET_CONFIG_FILES:
+            fpath = os.path.join(conf_dir, fname)
+            if not os.path.exists(fpath):
+                continue
+            checked_win.append(fname)
+            f_ok, f_findings = _inspect_windows_acl(fpath, run_fn=run_fn)
+            if not f_ok:
+                win_issues.append(f"{fname}: {'; '.join(f_findings)}")
+
+        if win_issues:
+            return CheckResult(
+                id="config_dir_hygiene",
+                status="fail",
+                message="Windows NTFS ACL hygiene issues: " + "; ".join(win_issues) + ".",
+                remediation=(
+                    f'Harden NTFS ACLs with `icacls "{conf_dir}" /inheritance:r '
+                    f'/grant:r "%USERNAME%:(OI)(CI)F"` and remove broad local principals '
+                    "(Everyone, Users, Authenticated Users, Guests) from secret files."
+                ),
+            )
+
+        files_desc = ", ".join(checked_win) if checked_win else "no secret files present yet"
         return CheckResult(
             id="config_dir_hygiene",
             status="pass",
-            message=f"Config directory exists ({conf_dir}); POSIX permission checks skipped on Windows.",
+            message=f"Windows NTFS ACLs verified for {conf_dir} ({files_desc}).",
         )
 
     issues: List[str] = []
@@ -748,11 +892,14 @@ def check_secret_files_presence(
     conf_dir: str,
     effective_env: Mapping[str, str],
     known_secrets: Set[str],
+    *,
+    env_file_secret_keys: Iterable[str] = (),
 ) -> CheckResult:
     issues: List[str] = []
     notes: List[str] = []
+    env_secret_key_set = set(env_file_secret_keys)
 
-    # 1. bridge_token (env override or file)
+    # 1. bridge_token (process env, <conf_dir>/env, or bridge_token file)
     env_bridge_tok = effective_env.get("MCP_BRIDGE_TOKEN", "").strip()
     bridge_tok_file = (
         effective_env.get("MCP_BRIDGE_TOKEN_FILE", "").strip()
@@ -761,6 +908,8 @@ def check_secret_files_presence(
     if env_bridge_tok:
         known_secrets.add(env_bridge_tok)
         notes.append("bridge_token=env")
+    elif "MCP_BRIDGE_TOKEN" in env_secret_key_set:
+        notes.append("bridge_token=env_file")
     else:
         bt_val = _read_first_line(bridge_tok_file)
         if bt_val:
@@ -875,6 +1024,16 @@ def check_public_host_config(
 
 
 def check_config_parity(effective_env: Mapping[str, str]) -> CheckResult:
+    bridge_host = effective_env.get("MCP_BRIDGE_HOST", "").strip() or DEFAULT_BRIDGE_HOST
+    upstream_host = effective_env.get("MCP_UPSTREAM_HOST", "").strip() or DEFAULT_UPSTREAM_HOST
+    proxy_host = effective_env.get("MCP_PROXY_HOST", "").strip() or DEFAULT_PROXY_HOST
+    admin_host = effective_env.get("MCP_ADMIN_HOST", "").strip() or DEFAULT_ADMIN_HOST
+
+    bridge_port, bridge_port_err = _parse_port(effective_env.get("MCP_BRIDGE_PORT"), DEFAULT_BRIDGE_PORT)
+    upstream_port, upstream_port_err = _parse_port(effective_env.get("MCP_UPSTREAM_PORT"), DEFAULT_UPSTREAM_PORT)
+    proxy_port, proxy_port_err = _parse_port(effective_env.get("MCP_PROXY_PORT"), DEFAULT_PROXY_PORT)
+    admin_port, admin_port_err = _parse_port(effective_env.get("MCP_ADMIN_PORT"), DEFAULT_ADMIN_PORT)
+
     bridge_path = _normalize_path(effective_env.get("MCP_BRIDGE_PATH", ""), DEFAULT_BRIDGE_PATH)
     upstream_path = _normalize_path(effective_env.get("MCP_UPSTREAM_PATH", ""), DEFAULT_UPSTREAM_PATH)
 
@@ -882,6 +1041,44 @@ def check_config_parity(effective_env: Mapping[str, str]) -> CheckResult:
     up_timeout, up_err = _parse_float(effective_env.get("MCP_UPSTREAM_TIMEOUT"), DEFAULT_UPSTREAM_TIMEOUT)
 
     issues: List[str] = []
+    if bridge_port_err:
+        issues.append(f"MCP_BRIDGE_PORT invalid: {bridge_port_err}")
+    if upstream_port_err:
+        issues.append(f"MCP_UPSTREAM_PORT invalid: {upstream_port_err}")
+    if proxy_port_err:
+        issues.append(f"MCP_PROXY_PORT invalid: {proxy_port_err}")
+    if admin_port_err:
+        issues.append(f"MCP_ADMIN_PORT invalid: {admin_port_err}")
+
+    if bridge_port is not None and upstream_port is not None and upstream_port != bridge_port:
+        issues.append(
+            f"MCP_UPSTREAM_PORT ({upstream_port}) != MCP_BRIDGE_PORT ({bridge_port})"
+        )
+    if not _hosts_compatible_for_upstream(bridge_host, upstream_host):
+        issues.append(
+            f"MCP_UPSTREAM_HOST ({upstream_host!r}) does not match MCP_BRIDGE_HOST ({bridge_host!r})"
+        )
+
+    # Detect port collisions across Bridge, Proxy, and Admin listeners.
+    service_endpoints: List[Tuple[str, str, Optional[int]]] = [
+        ("Bridge", bridge_host, bridge_port),
+        ("Proxy", proxy_host, proxy_port),
+        ("Admin", admin_host, admin_port),
+    ]
+    for i in range(len(service_endpoints)):
+        name_a, host_a, port_a = service_endpoints[i]
+        if port_a is None:
+            continue
+        for j in range(i + 1, len(service_endpoints)):
+            name_b, host_b, port_b = service_endpoints[j]
+            if port_b is None:
+                continue
+            if port_a == port_b and _bind_hosts_collide(host_a, host_b):
+                issues.append(
+                    f"port collision on port {port_a}: {name_a} ({host_a}:{port_a}) "
+                    f"conflicts with {name_b} ({host_b}:{port_b})"
+                )
+
     if bridge_path != upstream_path:
         issues.append(
             f"MCP_UPSTREAM_PATH ({upstream_path!r}) != MCP_BRIDGE_PATH ({bridge_path!r})"
@@ -903,8 +1100,9 @@ def check_config_parity(effective_env: Mapping[str, str]) -> CheckResult:
             status="fail",
             message="Config parity mismatch: " + "; ".join(issues) + ".",
             remediation=(
-                "Ensure MCP_UPSTREAM_PATH matches MCP_BRIDGE_PATH (default /mcp) and "
-                "MCP_UPSTREAM_TIMEOUT > MCP_RPC_TIMEOUT (defaults 135s > 120s)."
+                "Ensure MCP_UPSTREAM_HOST/MCP_UPSTREAM_PORT/MCP_UPSTREAM_PATH match "
+                "MCP_BRIDGE_HOST/MCP_BRIDGE_PORT/MCP_BRIDGE_PATH, assign distinct ports "
+                "to Bridge, Proxy, and Admin, and keep MCP_UPSTREAM_TIMEOUT > MCP_RPC_TIMEOUT."
             ),
         )
 
@@ -912,9 +1110,128 @@ def check_config_parity(effective_env: Mapping[str, str]) -> CheckResult:
         id="config_parity",
         status="pass",
         message=(
-            f"Config parity OK: path={bridge_path!r}, "
+            f"Config parity OK: bridge={bridge_host}:{bridge_port}{bridge_path}, "
+            f"proxy={proxy_host}:{proxy_port}, admin={admin_host}:{admin_port}, "
             f"MCP_UPSTREAM_TIMEOUT={up_timeout:g}s > MCP_RPC_TIMEOUT={rpc_timeout:g}s."
         ),
+    )
+
+
+def check_bridge_token_alignment(
+    conf_dir: str,
+    effective_env: Mapping[str, str],
+    known_secrets: Set[str],
+    *,
+    env_file_secret_keys: Iterable[str] = (),
+    bridge_healthy: Optional[bool] = None,
+    proxy_healthy: Optional[bool] = None,
+    timeout: float = DEFAULT_LOCAL_TIMEOUT,
+    http_get_fn: Any = None,
+) -> CheckResult:
+    """Verify static bridge token consistency and optional live loopback auth alignment."""
+    env_tok = effective_env.get("MCP_BRIDGE_TOKEN", "").strip()
+    env_file_path = os.path.join(conf_dir, "env")
+    env_file_tok = (
+        _read_env_file_secret_value(env_file_path, "MCP_BRIDGE_TOKEN")
+        if ("MCP_BRIDGE_TOKEN" in set(env_file_secret_keys) or os.path.isfile(env_file_path))
+        else None
+    )
+    bridge_tok_file = (
+        effective_env.get("MCP_BRIDGE_TOKEN_FILE", "").strip()
+        or os.path.join(conf_dir, "bridge_token")
+    )
+    file_tok = _read_first_line(bridge_tok_file) or ""
+
+    for secret in (env_tok, env_file_tok, file_tok):
+        if secret:
+            known_secrets.add(secret)
+
+    # Resolve active token using daemon precedence: process env > <conf_dir>/env > bridge_token file
+    active_tok = ""
+    active_source = "none"
+    if env_tok:
+        active_tok = env_tok
+        active_source = "process env"
+    elif env_file_tok:
+        active_tok = env_file_tok
+        active_source = "env file"
+    elif file_tok:
+        active_tok = file_tok
+        active_source = "bridge_token file"
+
+    if not active_tok:
+        return CheckResult(
+            id="bridge_token_alignment",
+            status="fail",
+            message="No bridge token configured in environment, env file, or bridge_token file.",
+            remediation=(
+                "Start the bridge once to generate bridge_token or set MCP_BRIDGE_TOKEN "
+                "consistently for both bridge and auth proxy."
+            ),
+        )
+
+    drift_notes: List[str] = []
+    if env_tok and env_file_tok and not _ct_eq(env_tok, env_file_tok):
+        drift_notes.append("process env MCP_BRIDGE_TOKEN differs from <conf_dir>/env MCP_BRIDGE_TOKEN")
+    if (env_tok or env_file_tok) and file_tok:
+        primary_env_tok = env_tok or env_file_tok or ""
+        if not _ct_eq(primary_env_tok, file_tok):
+            drift_notes.append("MCP_BRIDGE_TOKEN differs from bridge_token file")
+
+    # Optional read-only loopback probe against bridge /internal/logs?limit=1
+    live_note = ""
+    should_probe = (bridge_healthy is not False) and (
+        bridge_healthy is True or proxy_healthy is True or http_get_fn is not None
+    )
+    if should_probe:
+        host = effective_env.get("MCP_BRIDGE_HOST", "").strip() or DEFAULT_BRIDGE_HOST
+        port, port_err = _parse_port(effective_env.get("MCP_BRIDGE_PORT"), DEFAULT_BRIDGE_PORT)
+        allow_remote = _is_truthy(effective_env.get("MCP_ALLOW_REMOTE"))
+        probe_host, host_err = _resolve_probe_host(host, allow_remote)
+        if not port_err and port is not None and not host_err and probe_host is not None:
+            url = f"http://{_format_http_host(probe_host)}:{port}/internal/logs?limit=1"
+            getter = http_get_fn or _http_get_local
+            status, _body, _err = _call_local_http_get(
+                getter,
+                url,
+                timeout,
+                headers={"X-Bridge-Token": active_tok},
+            )
+            if status in (401, 403):
+                return CheckResult(
+                    id="bridge_token_alignment",
+                    status="fail",
+                    message=(
+                        f"Bridge rejected configured X-Bridge-Token (from {active_source}) "
+                        f"with HTTP {status} on /internal/logs."
+                    ),
+                    remediation=(
+                        "Ensure bridge and auth proxy share the same MCP_BRIDGE_TOKEN or "
+                        "bridge_token file, then restart both services."
+                    ),
+                )
+            if status == 200:
+                live_note = "; live /internal/logs accepted X-Bridge-Token"
+
+    if drift_notes:
+        return CheckResult(
+            id="bridge_token_alignment",
+            status="warn",
+            message=(
+                f"Bridge token source drift detected (active={active_source}{live_note}): "
+                + "; ".join(drift_notes)
+                + "."
+            ),
+            remediation=(
+                "Use a single bridge token source (either bridge_token file or MCP_BRIDGE_TOKEN) "
+                "and restart bridge and auth proxy so both use the same token."
+            ),
+        )
+
+    return CheckResult(
+        id="bridge_token_alignment",
+        status="pass",
+        message=f"Bridge token configuration is consistent (source={active_source}{live_note}).",
     )
 
 
@@ -933,15 +1250,20 @@ def check_bridge_health(
             message=f"Invalid MCP_BRIDGE_PORT: {port_err}.",
             remediation="Set MCP_BRIDGE_PORT to an integer between 1 and 65535 (default 8010).",
         )
-    if not is_loopback_host(host):
+    allow_remote = _is_truthy(effective_env.get("MCP_ALLOW_REMOTE"))
+    probe_host, host_err = _resolve_probe_host(host, allow_remote)
+    if host_err or probe_host is None:
         return CheckResult(
             id="bridge_health",
             status="fail",
             message=f"MCP_BRIDGE_HOST ({host!r}) is not a loopback address.",
-            remediation="Bind the bridge to loopback only (MCP_BRIDGE_HOST=127.0.0.1).",
+            remediation=(
+                "Bind the bridge to loopback only (MCP_BRIDGE_HOST=127.0.0.1), "
+                "or set MCP_ALLOW_REMOTE=1 if non-loopback binding is intentional."
+            ),
         )
 
-    url = f"http://{_format_http_host(host)}:{port}/healthz"
+    url = f"http://{_format_http_host(probe_host)}:{port}/healthz"
     getter = http_get_fn or _http_get_local
     status, body, err = getter(url, timeout)
     if status is None:
@@ -949,7 +1271,7 @@ def check_bridge_health(
             id="bridge_health",
             status="fail",
             message=f"Bridge /healthz unreachable at {url}: {err}.",
-            remediation="Start the bridge service (`python3 src/bridge.py`) and verify port 8010 is listening.",
+            remediation=f"Start the bridge service (`python3 src/bridge.py`) and verify port {port} is listening.",
         )
     if status != 200:
         return CheckResult(
@@ -965,7 +1287,7 @@ def check_bridge_health(
             id="bridge_health",
             status="fail",
             message=f"Bridge /healthz at {url} returned non-JSON payload.",
-            remediation="Verify port 8010 is serving GeminiWebMCP bridge and not another process.",
+            remediation=f"Verify port {port} is serving GeminiWebMCP bridge and not another process.",
         )
     if not isinstance(data, dict):
         return CheckResult(
@@ -1037,27 +1359,33 @@ def check_proxy_health(
             message=f"Invalid MCP_PROXY_PORT: {port_err}.",
             remediation="Set MCP_PROXY_PORT to an integer between 1 and 65535 (default 8020).",
         )
-    if not is_loopback_host(host):
+    allow_remote = _is_truthy(effective_env.get("MCP_ALLOW_REMOTE"))
+    probe_host, host_err = _resolve_probe_host(host, allow_remote)
+    if host_err or probe_host is None:
         return CheckResult(
             id="proxy_health",
             status="fail",
             message=f"MCP_PROXY_HOST ({host!r}) is not a loopback address.",
-            remediation="Bind the auth proxy to loopback only (MCP_PROXY_HOST=127.0.0.1).",
+            remediation=(
+                "Bind the auth proxy to loopback only (MCP_PROXY_HOST=127.0.0.1), "
+                "or set MCP_ALLOW_REMOTE=1 if non-loopback binding is intentional."
+            ),
         )
 
     up_host = effective_env.get("MCP_UPSTREAM_HOST", "").strip() or DEFAULT_UPSTREAM_HOST
     up_port, up_port_err = _parse_port(effective_env.get("MCP_UPSTREAM_PORT"), DEFAULT_UPSTREAM_PORT)
     bridge_host = effective_env.get("MCP_BRIDGE_HOST", "").strip() or DEFAULT_BRIDGE_HOST
     bridge_port, _ = _parse_port(effective_env.get("MCP_BRIDGE_PORT"), DEFAULT_BRIDGE_PORT)
+    target_bridge_port = bridge_port if bridge_port is not None else DEFAULT_BRIDGE_PORT
 
     if up_port_err or up_port is None:
         return CheckResult(
             id="proxy_health",
             status="fail",
             message=f"Invalid MCP_UPSTREAM_PORT: {up_port_err}.",
-            remediation="Set MCP_UPSTREAM_PORT to match MCP_BRIDGE_PORT (default 8010).",
+            remediation=f"Set MCP_UPSTREAM_PORT to match MCP_BRIDGE_PORT ({target_bridge_port}).",
         )
-    if not is_loopback_host(up_host):
+    if not is_loopback_host(up_host) and not allow_remote:
         return CheckResult(
             id="proxy_health",
             status="fail",
@@ -1065,7 +1393,7 @@ def check_proxy_health(
             remediation="Point MCP_UPSTREAM_HOST to loopback (127.0.0.1).",
         )
 
-    url = f"http://{_format_http_host(host)}:{port}/healthz"
+    url = f"http://{_format_http_host(probe_host)}:{port}/healthz"
     getter = http_get_fn or _http_get_local
     status, body, err = getter(url, timeout)
     if status is None:
@@ -1073,7 +1401,7 @@ def check_proxy_health(
             id="proxy_health",
             status="fail",
             message=f"Auth proxy /healthz unreachable at {url}: {err}.",
-            remediation="Start the auth proxy service (`python3 src/server.py`) and verify port 8020 is listening.",
+            remediation=f"Start the auth proxy service (`python3 src/server.py`) and verify port {port} is listening.",
         )
     if status != 200:
         return CheckResult(
@@ -1089,10 +1417,12 @@ def check_proxy_health(
             id="proxy_health",
             status="warn",
             message=f"Auth proxy /healthz at {url} returned HTTP 200 with unexpected body ({body_text[:40]!r}).",
-            remediation="Verify port 8020 is serving GeminiWebMCP src/server.py.",
+            remediation=f"Verify port {port} is serving GeminiWebMCP src/server.py.",
         )
 
-    if bridge_port is not None and (up_port != bridge_port or up_host.lower() != bridge_host.lower()):
+    if bridge_port is not None and (
+        up_port != bridge_port or not _hosts_compatible_for_upstream(bridge_host, up_host)
+    ):
         return CheckResult(
             id="proxy_health",
             status="warn",
@@ -1173,7 +1503,326 @@ def check_admin_health(
         id="admin_health",
         status="warn",
         message=f"Local Admin GUI at {base} returned unexpected HTTP {status}.",
-        remediation="Verify port 8030 is serving `src/admin.py`.",
+        remediation=f"Verify port {port} is serving `src/admin.py`.",
+    )
+
+
+def check_service_manager_status(
+    *,
+    platform_name: Optional[str] = None,
+    which_fn: Any = None,
+    run_fn: Any = None,
+) -> CheckResult:
+    """Read-only check of OS service manager status for the 3 official GeminiWebMCP services."""
+    plat = (platform_name or sys.platform).lower()
+    lookup = which_fn or _which_executable
+    runner = run_fn or subprocess.run
+
+    if plat.startswith("linux"):
+        ctl = lookup("systemctl")
+        if not ctl:
+            return CheckResult(
+                id="service_manager_status",
+                status="skip",
+                message="systemctl not found on PATH; skipping systemd user service check.",
+            )
+        try:
+            proc = runner(
+                [
+                    ctl,
+                    "--user",
+                    "show",
+                    "--property=Id,LoadState,ActiveState,SubState",
+                    *_LINUX_SYSTEMD_SERVICES,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return CheckResult(
+                id="service_manager_status",
+                status="skip",
+                message=f"Could not query systemd user services: {exc}.",
+            )
+        if proc.returncode != 0 and not (proc.stdout or "").strip():
+            return CheckResult(
+                id="service_manager_status",
+                status="skip",
+                message="systemd --user session unavailable; skipping service manager check.",
+            )
+
+        units: List[Dict[str, str]] = []
+        current: Dict[str, str] = {}
+        for line in (proc.stdout or "").splitlines():
+            s = line.strip()
+            if not s:
+                if current:
+                    units.append(current)
+                    current = {}
+                continue
+            if "=" in s:
+                k, v = s.split("=", 1)
+                current[k.strip()] = v.strip()
+        if current:
+            units.append(current)
+
+        installed = [u for u in units if u.get("LoadState", "not-found") != "not-found"]
+        if not installed:
+            return CheckResult(
+                id="service_manager_status",
+                status="skip",
+                message="No GeminiWebMCP systemd user services installed.",
+            )
+        active = [u.get("Id", "?") for u in installed if u.get("ActiveState") == "active"]
+        inactive = [
+            f"{u.get('Id', '?')} ({u.get('ActiveState', '?')}/{u.get('SubState', '?')})"
+            for u in installed
+            if u.get("ActiveState") != "active"
+        ]
+        if inactive:
+            return CheckResult(
+                id="service_manager_status",
+                status="warn",
+                message=(
+                    f"systemd user services: {len(active)}/{len(installed)} active; "
+                    f"inactive: {', '.join(inactive)}."
+                ),
+                remediation="Inspect with `systemctl --user status gemini-web-mcp-bridge.service gemini-web-mcp-proxy.service gemini-web-mcp-admin.service`.",
+            )
+        return CheckResult(
+            id="service_manager_status",
+            status="pass",
+            message=f"All {len(installed)} installed systemd user service(s) are active ({', '.join(active)}).",
+        )
+
+    if plat == "darwin":
+        ctl = lookup("launchctl")
+        if not ctl:
+            return CheckResult(
+                id="service_manager_status",
+                status="skip",
+                message="launchctl not found on PATH; skipping launchd service check.",
+            )
+        try:
+            proc = runner(
+                [ctl, "list"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return CheckResult(
+                id="service_manager_status",
+                status="skip",
+                message=f"Could not query launchctl: {exc}.",
+            )
+        if proc.returncode != 0:
+            return CheckResult(
+                id="service_manager_status",
+                status="skip",
+                message=f"`launchctl list` exited with code {proc.returncode}; skipping launchd check.",
+            )
+        found: Dict[str, Tuple[str, str]] = {}
+        label_set = set(_MACOS_LAUNCHD_LABELS)
+        for line in (proc.stdout or "").splitlines():
+            parts = line.strip().split()
+            if len(parts) >= 3 and parts[2] in label_set:
+                found[parts[2]] = (parts[0], parts[1])
+        if not found:
+            return CheckResult(
+                id="service_manager_status",
+                status="skip",
+                message="No GeminiWebMCP launchd agents loaded.",
+            )
+        running: List[str] = []
+        not_running: List[str] = []
+        for label in _MACOS_LAUNCHD_LABELS:
+            if label not in found:
+                continue
+            pid_str, exit_code = found[label]
+            if pid_str.isdigit():
+                running.append(f"{label} (pid={pid_str})")
+            else:
+                not_running.append(f"{label} (exit={exit_code})")
+        if not_running:
+            return CheckResult(
+                id="service_manager_status",
+                status="warn",
+                message=(
+                    f"launchd agents: {len(running)}/{len(found)} running; "
+                    f"stopped: {', '.join(not_running)}."
+                ),
+                remediation="Inspect with `launchctl list | grep com.mcp` and check service logs.",
+            )
+        return CheckResult(
+            id="service_manager_status",
+            status="pass",
+            message=f"All {len(found)} loaded launchd agent(s) are running ({', '.join(running)}).",
+        )
+
+    if plat.startswith("win") or plat == "nt":
+        ctl = lookup("schtasks")
+        if not ctl:
+            return CheckResult(
+                id="service_manager_status",
+                status="skip",
+                message="schtasks not found on PATH; skipping Windows Scheduled Tasks check.",
+            )
+        try:
+            proc = runner(
+                [ctl, "/Query", "/FO", "CSV", "/NH"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return CheckResult(
+                id="service_manager_status",
+                status="skip",
+                message=f"Could not query Windows Scheduled Tasks: {exc}.",
+            )
+        if proc.returncode != 0:
+            return CheckResult(
+                id="service_manager_status",
+                status="skip",
+                message=f"`schtasks /Query` exited with code {proc.returncode}; skipping task check.",
+            )
+        task_set = set(_WINDOWS_SCHTASKS_NAMES)
+        found_tasks: Dict[str, str] = {}
+        reader = csv.reader(io.StringIO(proc.stdout or ""))
+        for row in reader:
+            if len(row) < 3:
+                continue
+            tname = row[0].strip().lstrip("\\")
+            if tname in task_set:
+                found_tasks[tname] = row[2].strip()
+        if not found_tasks:
+            return CheckResult(
+                id="service_manager_status",
+                status="skip",
+                message="No GeminiWebMCP Windows Scheduled Tasks found.",
+            )
+        healthy_tasks: List[str] = []
+        warn_tasks: List[str] = []
+        for tname in _WINDOWS_SCHTASKS_NAMES:
+            if tname not in found_tasks:
+                continue
+            tstatus = found_tasks[tname]
+            if tstatus.lower() in ("running", "ready"):
+                healthy_tasks.append(f"{tname} ({tstatus})")
+            else:
+                warn_tasks.append(f"{tname} ({tstatus})")
+        if warn_tasks:
+            return CheckResult(
+                id="service_manager_status",
+                status="warn",
+                message=(
+                    f"Windows Scheduled Tasks: {len(healthy_tasks)}/{len(found_tasks)} ready/running; "
+                    f"issues: {', '.join(warn_tasks)}."
+                ),
+                remediation="Inspect Task Scheduler or run `schtasks /Query /TN DesktopCommanderBridge`.",
+            )
+        return CheckResult(
+            id="service_manager_status",
+            status="pass",
+            message=f"All {len(found_tasks)} Windows Scheduled Task(s) healthy ({', '.join(healthy_tasks)}).",
+        )
+
+    return CheckResult(
+        id="service_manager_status",
+        status="skip",
+        message=f"Unsupported platform {plat!r} for OS service manager check.",
+    )
+
+
+def check_client_ip_header(
+    conf_dir: str,
+    effective_env: Mapping[str, str],
+    *,
+    public_host: Optional[str] = None,
+    proxy_healthy: Optional[bool] = None,
+    timeout: float = DEFAULT_LOCAL_TIMEOUT,
+    http_get_fn: Any = None,
+) -> CheckResult:
+    """Validate MCP_CLIENT_IP_HEADER syntax, reverse-proxy readiness, and optional live proxy check."""
+    raw_header = effective_env.get("MCP_CLIENT_IP_HEADER", "").strip()
+    pub_host = (
+        public_host
+        if public_host is not None
+        else _resolve_public_host(conf_dir, effective_env)[0]
+    )
+    has_real_public_host = bool(pub_host) and pub_host != PLACEHOLDER_PUBLIC_HOST
+
+    if not raw_header:
+        if has_real_public_host:
+            return CheckResult(
+                id="client_ip_header",
+                status="warn",
+                message=(
+                    f"MCP_CLIENT_IP_HEADER is unset while public host {pub_host!r} is configured; "
+                    "rate limiting will attribute proxied requests to loopback."
+                ),
+                remediation=(
+                    "Set MCP_CLIENT_IP_HEADER (e.g. X-Forwarded-For or CF-Connecting-IP) "
+                    "to match the client IP header injected by your reverse proxy."
+                ),
+            )
+        return CheckResult(
+            id="client_ip_header",
+            status="skip",
+            message="MCP_CLIENT_IP_HEADER is unset and no public host is configured.",
+        )
+
+    if not _HEADER_TOKEN_RE.match(raw_header):
+        return CheckResult(
+            id="client_ip_header",
+            status="fail",
+            message=f"Invalid MCP_CLIENT_IP_HEADER {raw_header!r}: must be a valid HTTP header token.",
+            remediation=(
+                "Set MCP_CLIENT_IP_HEADER to a valid RFC 9110 header field name "
+                "(e.g. X-Forwarded-For, X-Real-IP, or CF-Connecting-IP)."
+            ),
+        )
+
+    live_note = ""
+    should_probe = (proxy_healthy is not False) and (
+        proxy_healthy is True or http_get_fn is not None
+    )
+    if should_probe:
+        host = effective_env.get("MCP_PROXY_HOST", "").strip() or DEFAULT_PROXY_HOST
+        port, port_err = _parse_port(effective_env.get("MCP_PROXY_PORT"), DEFAULT_PROXY_PORT)
+        allow_remote = _is_truthy(effective_env.get("MCP_ALLOW_REMOTE"))
+        probe_host, host_err = _resolve_probe_host(host, allow_remote)
+        if not port_err and port is not None and not host_err and probe_host is not None:
+            url = f"http://{_format_http_host(probe_host)}:{port}/healthz"
+            getter = http_get_fn or _http_get_local
+            status, _body, _err = _call_local_http_get(
+                getter,
+                url,
+                timeout,
+                headers={raw_header: "127.0.0.1"},
+            )
+            if status == 200:
+                live_note = "; live proxy accepted header"
+            elif status is not None:
+                return CheckResult(
+                    id="client_ip_header",
+                    status="warn",
+                    message=(
+                        f"MCP_CLIENT_IP_HEADER={raw_header!r} is syntactically valid, "
+                        f"but live proxy probe returned HTTP {status}."
+                    ),
+                    remediation="Inspect auth proxy logs for header validation or reverse-proxy issues.",
+                )
+
+    return CheckResult(
+        id="client_ip_header",
+        status="pass",
+        message=f"MCP_CLIENT_IP_HEADER={raw_header!r} is valid{live_note}.",
     )
 
 
@@ -1183,6 +1832,7 @@ def check_public_https_reachability(
     local_only: bool = False,
     timeout: float = DEFAULT_REMOTE_TIMEOUT,
     http_get_fn: Any = None,
+    effective_env: Optional[Mapping[str, str]] = None,
 ) -> CheckResult:
     if local_only:
         return CheckResult(
@@ -1197,6 +1847,10 @@ def check_public_https_reachability(
             message="Skipped public HTTPS reachability check (MCP_PUBLIC_HOST not configured).",
         )
 
+    env_map = effective_env or {}
+    proxy_port, _ = _parse_port(env_map.get("MCP_PROXY_PORT"), DEFAULT_PROXY_PORT)
+    target_proxy_port = proxy_port if proxy_port is not None else DEFAULT_PROXY_PORT
+
     url = f"https://{public_host}/.well-known/oauth-protected-resource"
     expected_prefix = f"https://{public_host}/"
     getter = http_get_fn or _http_get_remote
@@ -1206,7 +1860,10 @@ def check_public_https_reachability(
             id="public_https_reachability",
             status="fail",
             message=f"Public HTTPS probe failed for {url}: {err}.",
-            remediation="Verify your tunnel/reverse proxy (e.g. Tailscale Funnel) is running and forwarding to 127.0.0.1:8020.",
+            remediation=(
+                f"Verify your tunnel/reverse proxy (e.g. Tailscale Funnel) is running "
+                f"and forwarding to 127.0.0.1:{target_proxy_port}."
+            ),
         )
     if status != 200:
         return CheckResult(
@@ -1256,6 +1913,7 @@ def check_tailscale_funnel(
     local_only: bool = False,
     which_fn: Any = None,
     run_fn: Any = None,
+    effective_env: Optional[Mapping[str, str]] = None,
 ) -> CheckResult:
     if local_only:
         return CheckResult(
@@ -1263,6 +1921,14 @@ def check_tailscale_funnel(
             status="skip",
             message="Skipped Tailscale Funnel check (--local-only).",
         )
+
+    env_map = effective_env or {}
+    proxy_port, _ = _parse_port(env_map.get("MCP_PROXY_PORT"), DEFAULT_PROXY_PORT)
+    bridge_port, _ = _parse_port(env_map.get("MCP_BRIDGE_PORT"), DEFAULT_BRIDGE_PORT)
+    admin_port, _ = _parse_port(env_map.get("MCP_ADMIN_PORT"), DEFAULT_ADMIN_PORT)
+    target_proxy_port = proxy_port if proxy_port is not None else DEFAULT_PROXY_PORT
+    internal_bridge_port = bridge_port if bridge_port is not None else DEFAULT_BRIDGE_PORT
+    internal_admin_port = admin_port if admin_port is not None else DEFAULT_ADMIN_PORT
 
     lookup = which_fn or _which_executable
     ts_bin = lookup("tailscale")
@@ -1305,13 +1971,68 @@ def check_tailscale_funnel(
             id="tailscale_funnel",
             status="warn",
             message="Tailscale is installed, but Funnel does not appear to be active.",
-            remediation="Enable Funnel with `tailscale funnel --bg 8020` if using Tailscale for public HTTPS.",
+            remediation=(
+                f"Enable Funnel with `tailscale funnel --bg {target_proxy_port}` "
+                "if using Tailscale for public HTTPS."
+            ),
+        )
+
+    target_ports: List[int] = []
+    for match in _FUNNEL_TARGET_RE.finditer(combined):
+        try:
+            pnum = int(match.group(1))
+        except ValueError:
+            continue
+        if pnum not in target_ports:
+            target_ports.append(pnum)
+
+    exposed_internal: List[str] = []
+    if internal_bridge_port != target_proxy_port and internal_bridge_port in target_ports:
+        exposed_internal.append(f"Bridge port {internal_bridge_port}")
+    if internal_admin_port != target_proxy_port and internal_admin_port in target_ports:
+        exposed_internal.append(f"Admin port {internal_admin_port}")
+    if exposed_internal:
+        return CheckResult(
+            id="tailscale_funnel",
+            status="fail",
+            message=(
+                "Tailscale Funnel exposes internal service port(s): "
+                + ", ".join(exposed_internal)
+                + "!"
+            ),
+            remediation=(
+                "Remove internal port routes from Tailscale Funnel immediately and only "
+                f"expose the auth proxy with `tailscale funnel --bg {target_proxy_port}`."
+            ),
+        )
+
+    if target_ports and target_proxy_port not in target_ports:
+        ports_desc = ", ".join(str(p) for p in target_ports)
+        return CheckResult(
+            id="tailscale_funnel",
+            status="warn",
+            message=(
+                f"Tailscale Funnel is active, but forwards to port(s) {ports_desc} "
+                f"instead of configured MCP_PROXY_PORT ({target_proxy_port})."
+            ),
+            remediation=f"Update Funnel to forward to the auth proxy: `tailscale funnel --bg {target_proxy_port}`.",
+        )
+
+    if target_proxy_port in target_ports:
+        return CheckResult(
+            id="tailscale_funnel",
+            status="pass",
+            message=f"Tailscale Funnel is active and forwarding to local port {target_proxy_port}.",
         )
 
     return CheckResult(
         id="tailscale_funnel",
-        status="pass",
-        message="Tailscale Funnel status is active.",
+        status="warn",
+        message=(
+            "Tailscale Funnel appears active, but no route targeting "
+            f"127.0.0.1:{target_proxy_port} or localhost:{target_proxy_port} was detected."
+        ),
+        remediation=f"Verify `tailscale funnel status` forwards to `http://127.0.0.1:{target_proxy_port}`.",
     )
 
 
@@ -1620,7 +2341,15 @@ def check_subdomain_oauth_metadata(
         else:
             invalid_label_servers.append(sid)
 
+    enabled_server_ids: Set[str] = {str(_spec_attr(s, "id", "")) for s in enabled_srvs}
     for bid in sorted(str(b) for b in bundles):
+        bundle_obj = bundles[bid]
+        if _spec_attr(bundle_obj, "enabled", True) is False:
+            continue
+        members = _spec_attr(bundle_obj, "servers", None)
+        if isinstance(members, (list, tuple)):
+            if not any(str(m) in enabled_server_ids for m in members):
+                continue
         low_bid = bid.lower()
         if _DNS_LABEL_RE.match(low_bid) and low_bid not in seen_labels:
             seen_labels.add(low_bid)
@@ -1745,13 +2474,13 @@ def run_diagnostics(
 
     # Read optional <conf_dir>/env as fallback beneath explicit process env.
     known_secrets: Set[str] = set()
-    env_file_safe, env_file_secrets = _parse_env_file(os.path.join(resolved_conf_dir, "env"))
-    known_secrets.update(env_file_secrets)
-
-    effective_env: Dict[str, str] = dict(env_file_safe)
-    for k, v in base_env.items():
-        if isinstance(k, str) and isinstance(v, str):
-            effective_env[k] = v
+    effective_env, parsed_env_file = _common_load_merged_env(
+        resolved_conf_dir,
+        base_env=base_env,
+        safe_keys=_SAFE_ENV_FILE_KEYS,
+    )
+    known_secrets.update(parsed_env_file.secret_values)
+    env_file_secret_keys = parsed_env_file.secret_keys_present
 
     # Collect known secret env values solely for defensive redaction.
     for sk in ("MCP_BRIDGE_TOKEN", "MCP_TOKEN", "MCP_SECRET"):
@@ -1779,10 +2508,23 @@ def run_diagnostics(
     )
 
     # 4. Config directory & secret file hygiene
-    results.append(check_config_dir_hygiene(resolved_conf_dir, is_windows=is_windows))
+    results.append(
+        check_config_dir_hygiene(
+            resolved_conf_dir,
+            is_windows=is_windows,
+            run_fn=run_fn,
+        )
+    )
 
     # 5. Secret files presence & store.json validity
-    results.append(check_secret_files_presence(resolved_conf_dir, effective_env, known_secrets))
+    results.append(
+        check_secret_files_presence(
+            resolved_conf_dir,
+            effective_env,
+            known_secrets,
+            env_file_secret_keys=env_file_secret_keys,
+        )
+    )
 
     # 6. Public host configuration
     pub_result, public_host = check_public_host_config(resolved_conf_dir, effective_env)
@@ -1792,24 +2534,36 @@ def run_diagnostics(
     results.append(check_config_parity(effective_env))
 
     # 8. Bridge loopback & /healthz
-    results.append(
-        check_bridge_health(
-            effective_env,
-            timeout=local_timeout,
-            http_get_fn=local_http_get_fn,
-        )
+    bridge_result = check_bridge_health(
+        effective_env,
+        timeout=local_timeout,
+        http_get_fn=local_http_get_fn,
     )
+    results.append(bridge_result)
 
     # 9. Auth proxy loopback & /healthz
+    proxy_result = check_proxy_health(
+        effective_env,
+        timeout=local_timeout,
+        http_get_fn=local_http_get_fn,
+    )
+    results.append(proxy_result)
+
+    # 10. Bridge token alignment (static + optional live loopback auth check)
     results.append(
-        check_proxy_health(
+        check_bridge_token_alignment(
+            resolved_conf_dir,
             effective_env,
+            known_secrets,
+            env_file_secret_keys=env_file_secret_keys,
+            bridge_healthy=(bridge_result.status == "pass"),
+            proxy_healthy=(proxy_result.status == "pass"),
             timeout=local_timeout,
             http_get_fn=local_http_get_fn,
         )
     )
 
-    # 10. Local Admin GUI loopback & probe
+    # 11. Local Admin GUI loopback & probe
     results.append(
         check_admin_health(
             effective_env,
@@ -1818,26 +2572,48 @@ def run_diagnostics(
         )
     )
 
-    # 11. Public HTTPS reachability (optional unless --local-only)
+    # 12. OS service manager status (read-only)
+    results.append(
+        check_service_manager_status(
+            which_fn=which_fn,
+            run_fn=run_fn,
+        )
+    )
+
+    # 13. Client IP header configuration & validation
+    results.append(
+        check_client_ip_header(
+            resolved_conf_dir,
+            effective_env,
+            public_host=public_host,
+            proxy_healthy=(proxy_result.status == "pass"),
+            timeout=local_timeout,
+            http_get_fn=local_http_get_fn,
+        )
+    )
+
+    # 14. Public HTTPS reachability (optional unless --local-only)
     results.append(
         check_public_https_reachability(
             public_host,
             local_only=local_only,
             timeout=remote_timeout,
             http_get_fn=remote_http_get_fn,
+            effective_env=effective_env,
         )
     )
 
-    # 12. Tailscale Funnel status (optional unless --local-only)
+    # 15. Tailscale Funnel status (optional unless --local-only)
     results.append(
         check_tailscale_funnel(
             local_only=local_only,
             which_fn=which_fn,
             run_fn=run_fn,
+            effective_env=effective_env,
         )
     )
 
-    # 13. Gemini Web multi-MCP readiness & hostname deduplication risk
+    # 16. Gemini Web multi-MCP readiness & hostname deduplication risk
     results.append(
         check_gemini_multi_mcp_readiness(
             snapshot,
@@ -1846,10 +2622,10 @@ def run_diagnostics(
         )
     )
 
-    # 14. Virtual bundles validation
+    # 17. Virtual bundles validation
     results.append(check_virtual_bundles(snapshot))
 
-    # 15. Per-subdomain OAuth protected-resource metadata consistency
+    # 18. Per-subdomain OAuth protected-resource metadata consistency
     results.append(
         check_subdomain_oauth_metadata(
             snapshot,
@@ -1915,7 +2691,7 @@ def format_human_report(report: Mapping[str, Any]) -> str:
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = JsonArgumentParser(
         prog="doctor.py",
         description="Read-only cross-OS diagnostic CLI for GeminiWebMCP.",
     )

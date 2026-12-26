@@ -670,7 +670,8 @@ class HelperSecurityTests(unittest.TestCase):
                 elapsed = time.monotonic() - t0
             self.assertLess(elapsed, 5.0)
 
-        # Invalid MCP_CLIENT_TIMEOUT raises ValueError on module reload; non-finite parses to inf/nan
+        # Deferred MCP_CLIENT_TIMEOUT validation: module reload and --help succeed even with invalid env;
+        # main() cleanly rejects non-numeric / non-finite / negative values.
         orig_env = os.environ.get("MCP_CLIENT_TIMEOUT")
 
         def _restore():
@@ -683,16 +684,28 @@ class HelperSecurityTests(unittest.TestCase):
         self.addCleanup(_restore)
 
         os.environ["MCP_CLIENT_TIMEOUT"] = "not-a-float"
-        with self.assertRaises(ValueError):
-            importlib.reload(approve_redirect)
+        reloaded_bad = importlib.reload(approve_redirect)
+        with mock.patch("sys.stdout", io.StringIO()):
+            with self.assertRaises(SystemExit) as help_cm:
+                reloaded_bad.main(["--help"])
+        self.assertEqual(help_cm.exception.code, 0)
+
+        err_buf = io.StringIO()
+        with mock.patch("sys.stderr", err_buf):
+            rc_bad = reloaded_bad.main(["/tmp/unused_loc.txt", "19999", "1"])
+        self.assertEqual(rc_bad, 1)
+        self.assertIn("MCP_CLIENT_TIMEOUT", err_buf.getvalue())
 
         os.environ["MCP_CLIENT_TIMEOUT"] = "nan"
         reloaded_nan = importlib.reload(approve_redirect)
-        self.assertFalse(reloaded_nan.CLIENT_SOCKET_TIMEOUT > 0)
+        err_nan = io.StringIO()
+        with mock.patch("sys.stderr", err_nan):
+            rc_nan = reloaded_nan.main(["/tmp/unused_loc.txt", "19999", "1"])
+        self.assertEqual(rc_nan, 1)
 
         os.environ["MCP_CLIENT_TIMEOUT"] = "30"
         reloaded_ok = importlib.reload(approve_redirect)
-        self.assertEqual(reloaded_ok.CLIENT_SOCKET_TIMEOUT, 30.0)
+        self.assertEqual(reloaded_ok._resolve_client_timeout(), 30.0)
 
 
 if __name__ == "__main__":

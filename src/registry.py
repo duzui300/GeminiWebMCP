@@ -39,6 +39,7 @@ try:
         split_child_cmd as _split_child_cmd,
         which_executable as _which_executable,
     )
+    from common.cli import JsonArgumentParser
     from common.env import (
         env_float as _env_float,
         env_int as _env_int,
@@ -57,6 +58,7 @@ except ImportError:
         split_child_cmd as _split_child_cmd,
         which_executable as _which_executable,
     )
+    from .common.cli import JsonArgumentParser  # type: ignore[no-redef]
     from .common.env import (  # type: ignore[no-redef]
         env_float as _env_float,
         env_int as _env_int,
@@ -434,16 +436,21 @@ def get_conf_dir(env: Optional[Mapping[str, str]] = None) -> str:
 def get_registry_path(
     path: Optional[str] = None,
     env: Optional[Mapping[str, str]] = None,
+    *,
+    conf_dir: Optional[str] = None,
 ) -> str:
     """Resolve the active registry JSON file path.
 
     Precedence:
       1. Explicit ``path`` argument
-      2. ``MCP_REGISTRY_FILE`` environment variable
-      3. ``<MCP_PROXY_CONF>/mcp_servers.json``
+      2. Explicit ``conf_dir`` argument (``<conf_dir>/mcp_servers.json``)
+      3. ``MCP_REGISTRY_FILE`` environment variable
+      4. ``<MCP_PROXY_CONF>/mcp_servers.json`` (or default ``~/.config/mcp-auth-proxy``)
     """
     if path is not None and str(path).strip():
         return os.path.expanduser(str(path).strip())
+    if conf_dir is not None and str(conf_dir).strip():
+        return os.path.join(os.path.expanduser(str(conf_dir).strip()), DEFAULT_REGISTRY_FILENAME)
     override = _env_lookup(env).get("MCP_REGISTRY_FILE", "").strip()
     if override:
         return os.path.expanduser(override)
@@ -1084,8 +1091,11 @@ class ServerRegistry:
         self,
         path: Optional[str] = None,
         env: Optional[Mapping[str, str]] = None,
+        *,
+        conf_dir: Optional[str] = None,
     ) -> None:
         self._explicit_path = path
+        self._explicit_conf_dir = conf_dir
         self._env = env
         self._lock = threading.RLock()
         self._cache_path: Optional[str] = None
@@ -1095,7 +1105,7 @@ class ServerRegistry:
 
     @property
     def path(self) -> str:
-        return get_registry_path(self._explicit_path, env=self._env)
+        return get_registry_path(self._explicit_path, env=self._env, conf_dir=self._explicit_conf_dir)
 
     def invalidate_cache(self) -> None:
         with self._lock:
@@ -1211,11 +1221,13 @@ _GLOBAL_REGISTRIES: Dict[str, ServerRegistry] = {}
 def _get_cached_registry(
     path: Optional[str] = None,
     env: Optional[Mapping[str, str]] = None,
+    *,
+    conf_dir: Optional[str] = None,
 ) -> ServerRegistry:
     if env is not None:
         # Custom env mappings bypass global cache to keep callers isolated.
-        return ServerRegistry(path=path, env=env)
-    resolved = get_registry_path(path)
+        return ServerRegistry(path=path, env=env, conf_dir=conf_dir)
+    resolved = get_registry_path(path, conf_dir=conf_dir)
     with _GLOBAL_LOCK:
         reg = _GLOBAL_REGISTRIES.get(resolved)
         if reg is None:
@@ -1235,18 +1247,22 @@ def clear_cache() -> None:
 def load_registry(
     path: Optional[str] = None,
     env: Optional[Mapping[str, str]] = None,
+    *,
+    conf_dir: Optional[str] = None,
 ) -> RegistrySnapshot:
     """Load the cached immutable ``RegistrySnapshot`` for ``path``."""
-    return _get_cached_registry(path=path, env=env).load()
+    return _get_cached_registry(path=path, env=env, conf_dir=conf_dir).load()
 
 
 def save_registry(
     data: Any,
     path: Optional[str] = None,
     env: Optional[Mapping[str, str]] = None,
+    *,
+    conf_dir: Optional[str] = None,
 ) -> RegistrySnapshot:
     """Validate and atomically write registry data with 0600 permissions."""
-    return _get_cached_registry(path=path, env=env).save(data)
+    return _get_cached_registry(path=path, env=env, conf_dir=conf_dir).save(data)
 
 
 def get_server(
@@ -1255,33 +1271,40 @@ def get_server(
     env: Optional[Mapping[str, str]] = None,
     *,
     enabled_only: bool = False,
+    conf_dir: Optional[str] = None,
 ) -> Optional[ServerSpec]:
     """Look up a single ``ServerSpec`` by ID."""
-    return load_registry(path=path, env=env).get_server(server_id, enabled_only=enabled_only)
+    return load_registry(path=path, env=env, conf_dir=conf_dir).get_server(server_id, enabled_only=enabled_only)
 
 
 def get_default_server(
     path: Optional[str] = None,
     env: Optional[Mapping[str, str]] = None,
+    *,
+    conf_dir: Optional[str] = None,
 ) -> ServerSpec:
     """Return the default enabled ``ServerSpec``."""
-    return load_registry(path=path, env=env).get_default_server()
+    return load_registry(path=path, env=env, conf_dir=conf_dir).get_default_server()
 
 
 def list_enabled_servers(
     path: Optional[str] = None,
     env: Optional[Mapping[str, str]] = None,
+    *,
+    conf_dir: Optional[str] = None,
 ) -> Tuple[ServerSpec, ...]:
     """Return an immutable tuple of all enabled ``ServerSpec`` entries."""
-    return load_registry(path=path, env=env).list_enabled_servers()
+    return load_registry(path=path, env=env, conf_dir=conf_dir).list_enabled_servers()
 
 
 def list_servers(
     path: Optional[str] = None,
     env: Optional[Mapping[str, str]] = None,
+    *,
+    conf_dir: Optional[str] = None,
 ) -> Tuple[ServerSpec, ...]:
     """Return an immutable tuple of all registered ``ServerSpec`` entries."""
-    return load_registry(path=path, env=env).list_servers()
+    return load_registry(path=path, env=env, conf_dir=conf_dir).list_servers()
 
 
 # ---------------------------------------------------------------------------
@@ -1385,6 +1408,7 @@ def import_mcp_servers(
     source_path: str,
     *,
     target_path: Optional[str] = None,
+    conf_dir: Optional[str] = None,
     mode: str = "merge",
     default_server: Optional[str] = None,
     dry_run: bool = False,
@@ -1406,10 +1430,11 @@ def import_mcp_servers(
         raise RegistryError(f"failed to read import source {src!r}: {exc}") from exc
 
     imported_servers, renamed_ids = parse_mcp_servers_config(raw_source, env=env)
-    resolved_target = get_registry_path(target_path, env=env)
+    resolved_target = get_registry_path(target_path, env=env, conf_dir=conf_dir)
 
     merged_servers: Dict[str, Dict[str, Any]] = {}
     existing_default: Optional[str] = None
+    existing_snapshot: Optional[RegistrySnapshot] = None
 
     if mode == "merge" and os.path.exists(resolved_target):
         existing_snapshot = load_registry(path=resolved_target, env=env)
@@ -1446,11 +1471,22 @@ def import_mcp_servers(
                     chosen_default = sid
                     break
 
-    final_payload = {
+    final_payload: Dict[str, Any] = {
         "version": SCHEMA_VERSION,
         "default_server": chosen_default or "",
         "servers": merged_servers,
     }
+    if mode == "merge" and existing_snapshot is not None:
+        if existing_snapshot.aggregate_mode is not None:
+            final_payload["aggregate_mode"] = existing_snapshot.aggregate_mode
+        preserved_bundles: Dict[str, Dict[str, Any]] = {}
+        for bid, bundle in existing_snapshot.bundles.items():
+            if bid in merged_servers:
+                continue
+            if all(member in merged_servers for member in bundle.servers):
+                preserved_bundles[bid] = bundle.to_dict()
+        if preserved_bundles:
+            final_payload["bundles"] = preserved_bundles
 
     # Always validate the final merged/replaced registry before writing.
     snapshot = validate_registry_data(final_payload, source_path=resolved_target, env=env)
@@ -2137,9 +2173,15 @@ def _format_snippet_target_text(target: Mapping[str, Any]) -> str:
 # ---------------------------------------------------------------------------
 
 def _build_arg_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = JsonArgumentParser(
         prog="registry.py",
         description="Manage GeminiWebMCP multi-server registry (mcp_servers.json).",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        default=False,
+        help="Emit machine-readable JSON output.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -2152,7 +2194,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         "-o",
         "--output",
         default=None,
-        help="Target registry path (defaults to MCP_REGISTRY_FILE or <MCP_PROXY_CONF>/mcp_servers.json).",
+        help="Target registry path (defaults to --conf-dir, MCP_REGISTRY_FILE, or <MCP_PROXY_CONF>/mcp_servers.json).",
+    )
+    p_import.add_argument(
+        "--conf-dir",
+        default=None,
+        help="Config directory containing mcp_servers.json (overridden by -o/--output).",
     )
     p_import.add_argument(
         "--mode",
@@ -2173,6 +2220,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p_import.add_argument(
         "--json",
         action="store_true",
+        default=argparse.SUPPRESS,
         help="Emit machine-readable JSON output.",
     )
 
@@ -2184,11 +2232,17 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         "-f",
         "--file",
         default=None,
-        help="Registry file path (defaults to MCP_REGISTRY_FILE or <MCP_PROXY_CONF>/mcp_servers.json).",
+        help="Registry file path (defaults to --conf-dir, MCP_REGISTRY_FILE, or <MCP_PROXY_CONF>/mcp_servers.json).",
+    )
+    p_validate.add_argument(
+        "--conf-dir",
+        default=None,
+        help="Config directory containing mcp_servers.json (overridden by -f/--file).",
     )
     p_validate.add_argument(
         "--json",
         action="store_true",
+        default=argparse.SUPPRESS,
         help="Emit machine-readable JSON output.",
     )
 
@@ -2200,7 +2254,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         "-f",
         "--file",
         default=None,
-        help="Registry file path (defaults to MCP_REGISTRY_FILE or <MCP_PROXY_CONF>/mcp_servers.json).",
+        help="Registry file path (defaults to --conf-dir, MCP_REGISTRY_FILE, or <MCP_PROXY_CONF>/mcp_servers.json).",
+    )
+    p_list.add_argument(
+        "--conf-dir",
+        default=None,
+        help="Config directory containing mcp_servers.json (overridden by -f/--file).",
     )
     p_list.add_argument(
         "--all",
@@ -2211,6 +2270,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p_list.add_argument(
         "--json",
         action="store_true",
+        default=argparse.SUPPRESS,
         help="Emit machine-readable JSON output (never includes raw env values).",
     )
 
@@ -2231,12 +2291,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         "-f",
         "--file",
         default=None,
-        help="Registry file path (defaults to MCP_REGISTRY_FILE or <MCP_PROXY_CONF>/mcp_servers.json).",
+        help="Registry file path (defaults to --conf-dir, MCP_REGISTRY_FILE, or <MCP_PROXY_CONF>/mcp_servers.json).",
     )
     p_snippets.add_argument(
         "--conf-dir",
         default=None,
-        help="Config directory for resolving public_host / public_base_domain / env.",
+        help="Config directory for resolving mcp_servers.json, public_host, public_base_domain, and env.",
     )
     p_snippets.add_argument(
         "--client",
@@ -2273,6 +2333,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     p_snippets.add_argument(
         "--json",
         action="store_true",
+        default=argparse.SUPPRESS,
         help="Alias for --format json.",
     )
 
@@ -2329,7 +2390,7 @@ def _handle_snippets_cli(args: argparse.Namespace, *, as_json: bool) -> int:
         base_domain=args.base_domain,
         conf_dir=args.conf_dir,
     )
-    snapshot = load_registry(path=args.file)
+    snapshot = load_registry(path=args.file, conf_dir=args.conf_dir)
 
     pub_host = endpoint["public_host"]
     pub_base_domain = endpoint["public_base_domain"]
@@ -2447,6 +2508,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             result = import_mcp_servers(
                 args.source,
                 target_path=args.output,
+                conf_dir=args.conf_dir,
                 mode=args.mode,
                 default_server=args.default_server,
                 dry_run=args.dry_run,
@@ -2481,7 +2543,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 0
 
         if args.command == "validate":
-            reg_path = get_registry_path(args.file)
+            reg_path = get_registry_path(args.file, conf_dir=args.conf_dir)
             if not os.path.exists(reg_path):
                 msg = f"Registry file not found: {reg_path}"
                 if as_json:
@@ -2496,7 +2558,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 else:
                     print(msg, file=sys.stderr)
                 return 1
-            snapshot = load_registry(path=reg_path)
+            snapshot = load_registry(path=reg_path, conf_dir=args.conf_dir)
             if as_json:
                 print(json.dumps({
                     "ok": True,
@@ -2520,7 +2582,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 0
 
         if args.command == "list":
-            snapshot = load_registry(path=args.file)
+            snapshot = load_registry(path=args.file, conf_dir=args.conf_dir)
             specs = snapshot.list_servers() if args.include_disabled else snapshot.list_enabled_servers()
             source_label = "synthetic fallback" if snapshot.synthetic else str(snapshot.source_path)
             if as_json:

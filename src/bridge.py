@@ -89,7 +89,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     """Run the stdio-to-Streamable-HTTP MCP bridge service."""
     args = _cli.build_parser().parse_args(argv)
     if args.check_config:
-        return _cli.emit_check_config(as_json=bool(args.json))
+        return _cli.emit_check_config(as_json=bool(args.json), conf_dir=args.conf_dir)
     try:
         BridgeConfig.from_env()
     except ValueError as exc:

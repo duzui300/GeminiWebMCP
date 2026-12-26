@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import hmac
 import json
+import math
 import os
 import secrets
 import sys
@@ -32,19 +33,46 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler
 from typing import Any, Optional, Sequence, Tuple, Type
 
+_SRC_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SRC_DIR not in sys.path:
+    sys.path.insert(0, _SRC_DIR)
+
 try:
-    from common.env import env_int as _common_env_int
+    from common.cli import JsonArgumentParser
+    from common.env import (
+        env_int as _common_env_int,
+        resolve_conf_dir as _common_resolve_conf_dir,
+    )
     from common.http_server import BoundedThreadingHTTPServer
 except ImportError:
-    from .common.env import env_int as _common_env_int  # type: ignore[no-redef]
+    from .common.cli import JsonArgumentParser  # type: ignore[no-redef]
+    from .common.env import (  # type: ignore[no-redef]
+        env_int as _common_env_int,
+        resolve_conf_dir as _common_resolve_conf_dir,
+    )
     from .common.http_server import BoundedThreadingHTTPServer  # type: ignore[no-redef]
 
 
-CLIENT_SOCKET_TIMEOUT = float(os.environ.get("MCP_CLIENT_TIMEOUT", "30"))
+DEFAULT_CLIENT_SOCKET_TIMEOUT = 30.0
+CLIENT_SOCKET_TIMEOUT: float = DEFAULT_CLIENT_SOCKET_TIMEOUT
 
 
 def _env_int(name: str, default: int, minimum: int = 1) -> int:
     return _common_env_int(name, default, minimum=minimum, on_invalid="default")
+
+
+def _resolve_client_timeout() -> float:
+    raw = os.environ.get("MCP_CLIENT_TIMEOUT")
+    if raw is None or not str(raw).strip():
+        val = float(CLIENT_SOCKET_TIMEOUT)
+    else:
+        try:
+            val = float(str(raw).strip())
+        except ValueError as exc:
+            raise ValueError(f"invalid MCP_CLIENT_TIMEOUT: {raw!r}") from exc
+    if not math.isfinite(val) or val < 0:
+        raise ValueError(f"MCP_CLIENT_TIMEOUT must be a finite non-negative number, got {raw!r}")
+    return val
 
 
 MAX_CONNECTIONS = _env_int("MCP_MAX_CONNECTIONS", 32, minimum=1)
@@ -78,15 +106,15 @@ def validate_location(location: object) -> bool:
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = JsonArgumentParser(
         prog="approve_redirect.py",
         description="Serve an OAuth approval redirect Location behind a short one-shot token URL.",
     )
     parser.add_argument(
         "location_file",
         nargs="?",
-        default="~/.config/mcp-auth-proxy/loc.txt",
-        help="Path to file containing the HTTPS redirect Location (default: ~/.config/mcp-auth-proxy/loc.txt).",
+        default=None,
+        help="Path to file containing the HTTPS redirect Location (default: <conf-dir>/loc.txt).",
     )
     parser.add_argument(
         "port",
@@ -99,6 +127,11 @@ def _build_parser() -> argparse.ArgumentParser:
         nargs="?",
         default="180",
         help="Auto-shutdown timeout in seconds (>= 1; default: 180).",
+    )
+    parser.add_argument(
+        "--conf-dir",
+        default=None,
+        help="Config directory used for default loc.txt (default: MCP_PROXY_CONF or ~/.config/mcp-auth-proxy).",
     )
     parser.add_argument(
         "--json",
@@ -120,7 +153,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
 
-    loc_file = os.path.expanduser(args.location_file)
+    try:
+        client_timeout = _resolve_client_timeout()
+    except ValueError as exc:
+        return _emit_error(args.json, str(exc))
+
+    if args.location_file is not None:
+        loc_file = os.path.expanduser(args.location_file)
+    else:
+        conf_dir = _common_resolve_conf_dir(args.conf_dir)
+        loc_file = os.path.join(conf_dir, "loc.txt")
 
     try:
         port = int(str(args.port).strip())
@@ -152,8 +194,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     class Handler(BaseHTTPRequestHandler):
         def setup(self) -> None:
             super().setup()
-            if CLIENT_SOCKET_TIMEOUT > 0:
-                self.connection.settimeout(CLIENT_SOCKET_TIMEOUT)
+            if client_timeout > 0:
+                self.connection.settimeout(client_timeout)
 
         def do_GET(self) -> None:
             nonlocal served

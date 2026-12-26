@@ -250,9 +250,53 @@ class DoctorUnitTests(unittest.TestCase):
 
     def test_windows_skips_posix_permission_check(self):
         conf_dir = _make_healthy_conf_dir(self.tmp)
-        res = doctor.check_config_dir_hygiene(conf_dir, is_windows=True)
+
+        def fake_clean_icacls(cmd, **kwargs):
+            target = cmd[-1]
+            if "whoami" in str(cmd[0]).lower():
+                return SimpleNamespace(
+                    returncode=0,
+                    stdout='"HOST\\alice","S-1-5-21-100-200-300-1001"\n',
+                    stderr="",
+                )
+            return SimpleNamespace(
+                returncode=0,
+                stdout=(
+                    f"{target} HOST\\alice:(OI)(CI)(F)\n"
+                    "          NT AUTHORITY\\SYSTEM:(OI)(CI)(F)\n"
+                    "Successfully processed 1 files; Failed processing 0 files\n"
+                ),
+                stderr="",
+            )
+
+        res = doctor.check_config_dir_hygiene(
+            conf_dir, is_windows=True, run_fn=fake_clean_icacls
+        )
         self.assertEqual(res.status, "pass")
         self.assertIn("Windows", res.message)
+
+        def fake_broad_icacls(cmd, **kwargs):
+            target = cmd[-1]
+            if "whoami" in str(cmd[0]).lower():
+                return SimpleNamespace(
+                    returncode=0,
+                    stdout='"HOST\\alice","S-1-5-21-100-200-300-1001"\n',
+                    stderr="",
+                )
+            return SimpleNamespace(
+                returncode=0,
+                stdout=(
+                    f"{target} Everyone:(OI)(CI)(F)\n"
+                    "Successfully processed 1 files; Failed processing 0 files\n"
+                ),
+                stderr="",
+            )
+
+        bad = doctor.check_config_dir_hygiene(
+            conf_dir, is_windows=True, run_fn=fake_broad_icacls
+        )
+        self.assertEqual(bad.status, "fail")
+        self.assertIn("icacls", bad.remediation or "")
 
     def test_secret_files_presence_missing_and_corrupt_store(self):
         conf_dir = os.path.join(self.tmp, "empty_conf")
