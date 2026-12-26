@@ -3,7 +3,7 @@ import { initToastControls } from "./js/api.js";
 import { checkSession, submitLogin, logout } from "./js/auth.js";
 import { renderAstrolabe, renderWorkersAndSessions, setTabActivator } from "./js/overview.js";
 import { renderLogs, initLogsListeners, setLogsTabActivator } from "./js/logs.js";
-import { loadDiagnostics, initDiagnosticsListeners } from "./js/diagnostics.js";
+import { loadDiagnostics, renderDiagnostics, initDiagnosticsListeners } from "./js/diagnostics.js";
 import {
   loadServers,
   addEnvRow,
@@ -17,6 +17,7 @@ import { initConnectListeners } from "./js/connect.js";
 import { loadOAuthState, revokeAllTokens } from "./js/oauth.js";
 import {
   updateTesterEndpointPreview,
+  resetTesterServerState,
   runEndpointTest,
   renderInspector,
   initTesterListeners,
@@ -39,7 +40,13 @@ function activateTab(target, { focusTab = false } = {}) {
   });
   if (target === "servers") loadServers();
   if (target === "oauth") loadOAuthState();
-  if (target === "diagnostics" && !state.diagnosticsData) loadDiagnostics({ refresh: false });
+  if (target === "diagnostics") {
+    if (!state.diagnosticsData) {
+      loadDiagnostics({ refresh: false });
+    } else if (!state.diagnosticsRendered) {
+      renderDiagnostics(state.diagnosticsData);
+    }
+  }
 }
 
 function updateTabBarOverflow() {
@@ -69,6 +76,7 @@ function initEventListeners() {
       renderAstrolabe(state.overview);
       renderWorkersAndSessions(state.overview);
     }
+    resetTesterServerState();
     updateTesterEndpointPreview();
   });
 

@@ -178,16 +178,25 @@ def serialize_bundle_spec(
     proxy_port: int,
     public_host: str,
     public_base_domain: str = "",
+    enabled_server_ids: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     """Serialize a BundleSpec for API responses."""
     endpoint_path = f"/mcp/{bundle.id}"
     local_url = f"http://127.0.0.1:{proxy_port}{endpoint_path}"
     public_url = f"https://{public_host}{endpoint_path}" if public_host else ""
-    subdomain_url = _compute_subdomain_url(bundle.id, public_base_domain)
+    sub_label = bundle.host_alias or bundle.id
+    subdomain_url = _compute_subdomain_url(sub_label, public_base_domain)
+    if enabled_server_ids is not None:
+        enabled_set = set(enabled_server_ids)
+        has_enabled_member = any(sid in enabled_set for sid in bundle.servers)
+    else:
+        has_enabled_member = True
     return {
         "id": bundle.id,
         "servers": list(bundle.servers),
         "description": bundle.description,
+        "host_alias": bundle.host_alias,
+        "has_enabled_member": has_enabled_member,
         "scopes": list(bundle.auth.scopes) if bundle.auth is not None else [],
         "tools": {sid: cfg.to_dict() for sid, cfg in bundle.tools.items()},
         "endpoint_path": endpoint_path,
@@ -727,12 +736,14 @@ def list_servers(
         )
         for spec in snap.list_servers()
     ]
+    enabled_ids = [sp.id for sp in snap.list_enabled_servers()]
     bundles = [
         serialize_bundle_spec(
             bundle,
             proxy_port=proxy_port,
             public_host=public_host,
             public_base_domain=public_base_domain,
+            enabled_server_ids=enabled_ids,
         )
         for bundle in snap.list_bundles()
     ]
@@ -1249,13 +1260,24 @@ def import_servers(
             errs = parse_validation_errors(exc, default_field="mcpServers")
             return 400, {"error": "validation_error", "detail": str(exc), "errors": errs}
 
-        # Enforce server-side replace confirmation guard
-        if mode == "replace" and not dry_run and removed and not confirm_replace:
+        # Enforce server-side confirmation guard for replace mode when servers are removed or bundles are dropped
+        needs_confirm = mode == "replace" and (bool(removed) or bool(dropped_bundles))
+        if not dry_run and needs_confirm and not confirm_replace:
+            detail_parts: List[str] = []
+            if mode == "replace" and removed:
+                detail_parts.append(
+                    f"remove {len(removed)} existing server(s): {', '.join(removed)}"
+                )
+            if dropped_bundles:
+                dropped_ids = [str(b.get("id", "")) for b in dropped_bundles if b.get("id")]
+                detail_parts.append(
+                    f"drop {len(dropped_bundles)} virtual bundle(s): {', '.join(dropped_ids)}"
+                )
             return 409, {
                 "error": "confirmation_required",
                 "detail": (
-                    f"Replacing the registry will remove {len(removed)} existing server(s): "
-                    f"{', '.join(removed)}. Pass confirm_replace: true to confirm."
+                    f"This import will {' and '.join(detail_parts)}. "
+                    "Pass confirm_replace: true to confirm."
                 ),
                 "removed": removed,
                 "added": added,
@@ -1323,6 +1345,53 @@ def get_server_snippets(
     return 200, snippets
 
 
+def get_aggregated_snippets(
+    *,
+    registry_path: str,
+    proxy_port: int,
+    public_host: str,
+    public_base_domain: str = "",
+) -> Tuple[int, Dict[str, Any]]:
+    """Return copy-ready client connection snippets for the aggregated /mcp endpoint."""
+    try:
+        snap = load_registry_snapshot(registry_path)
+    except mcp_registry.RegistryError as exc:
+        return 500, {"error": "registry_error", "detail": str(exc)}
+    snippets = mcp_registry.build_aggregated_snippets(
+        snap,
+        public_host=public_host,
+        proxy_port=proxy_port,
+        public_base_domain=public_base_domain,
+    )
+    return 200, snippets
+
+
+def get_bundle_snippets(
+    bundle_id: str,
+    *,
+    registry_path: str,
+    proxy_port: int,
+    public_host: str,
+    public_base_domain: str = "",
+) -> Tuple[int, Dict[str, Any]]:
+    """Return copy-ready client connection snippets for a configured virtual bundle ID."""
+    try:
+        snap = load_registry_snapshot(registry_path)
+    except mcp_registry.RegistryError as exc:
+        return 500, {"error": "registry_error", "detail": str(exc)}
+    bundle = snap.get_bundle(bundle_id)
+    if bundle is None:
+        return 404, {"error": "not_found", "detail": f"Bundle '{bundle_id}' not found"}
+    snippets = mcp_registry.build_bundle_snippets(
+        bundle,
+        snapshot=snap,
+        public_host=public_host,
+        proxy_port=proxy_port,
+        public_base_domain=public_base_domain,
+    )
+    return 200, snippets
+
+
 # ---------------------------------------------------------------------------
 # Virtual Bundles CRUD
 # ---------------------------------------------------------------------------
@@ -1339,12 +1408,14 @@ def list_bundles(
         snap = load_registry_snapshot(registry_path)
     except mcp_registry.RegistryError as exc:
         return 500, {"error": "registry_error", "detail": str(exc)}
+    enabled_ids = [sp.id for sp in snap.list_enabled_servers()]
     bundles = [
         serialize_bundle_spec(
             b,
             proxy_port=proxy_port,
             public_host=public_host,
             public_base_domain=public_base_domain,
+            enabled_server_ids=enabled_ids,
         )
         for b in snap.list_bundles()
     ]
@@ -1386,12 +1457,27 @@ def _extract_bundle_payload(
     else:
         desc = ""
 
+    host_alias: Optional[str] = None
+    if "host_alias" in body:
+        raw_alias = body.get("host_alias")
+        if raw_alias is None:
+            host_alias = None
+        elif not isinstance(raw_alias, str):
+            errors.append(_make_error_item("host_alias", "host_alias must be a string", server_id=bundle_id))
+        else:
+            cleaned_alias = raw_alias.strip().lower()
+            host_alias = cleaned_alias if cleaned_alias else None
+    elif existing_bundle is not None:
+        host_alias = existing_bundle.host_alias
+
     if errors:
         return None, errors
 
     b_dict: Dict[str, Any] = {"servers": members}
     if desc.strip():
         b_dict["description"] = desc.strip()
+    if host_alias is not None:
+        b_dict["host_alias"] = host_alias
 
     if "scopes" in body or "auth" in body:
         if isinstance(body.get("scopes"), list) and body["scopes"]:
@@ -1466,6 +1552,7 @@ def create_bundle(
             return 400, {"error": "validation_error", "detail": str(exc), "errors": errs}
 
     reload_info = trigger_bridge_reload(bridge_caller)
+    enabled_ids = [sp.id for sp in saved.list_enabled_servers()]
     return 201, {
         "ok": True,
         "bundle": serialize_bundle_spec(
@@ -1473,6 +1560,7 @@ def create_bundle(
             proxy_port=proxy_port,
             public_host=public_host,
             public_base_domain=public_base_domain,
+            enabled_server_ids=enabled_ids,
         ),
         "reload": reload_info,
     }
@@ -1529,6 +1617,7 @@ def update_bundle(
             return 400, {"error": "validation_error", "detail": str(exc), "errors": errs}
 
     reload_info = trigger_bridge_reload(bridge_caller)
+    enabled_ids = [sp.id for sp in saved.list_enabled_servers()]
     return 200, {
         "ok": True,
         "bundle": serialize_bundle_spec(
@@ -1536,6 +1625,7 @@ def update_bundle(
             proxy_port=proxy_port,
             public_host=public_host,
             public_base_domain=public_base_domain,
+            enabled_server_ids=enabled_ids,
         ),
         "reload": reload_info,
     }

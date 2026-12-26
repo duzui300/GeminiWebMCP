@@ -11,6 +11,7 @@ import os
 import re
 import threading
 import time
+import uuid
 
 DEFAULT_LOG_MAX_BYTES = 10 * 1024 * 1024
 DEFAULT_LOG_RING_MAX_ENTRIES = 500
@@ -271,6 +272,11 @@ class LogRingBuffer:
         self._lock = threading.Lock()
         self._entries: Deque[Dict[str, Any]] = collections.deque(maxlen=self._max_entries)
         self._next_seq = 1
+        self._epoch = uuid.uuid4().hex[:12]
+
+    @property
+    def epoch(self) -> str:
+        return self._epoch
 
     def append(
         self,
@@ -317,7 +323,8 @@ class LogRingBuffer:
         with self._lock:
             matched = [dict(e) for e in self._entries if e["seq"] > after_seq][:max_items]
             next_seq = matched[-1]["seq"] if matched else (self._next_seq - 1)
-        return {"entries": matched, "next_seq": next_seq}
+            epoch = self._epoch
+        return {"entries": matched, "next_seq": next_seq, "epoch": epoch}
 
     def clear(self) -> None:
         with self._lock:

@@ -1,6 +1,7 @@
 import { state, $ } from "./state.js";
 
 let unauthorizedHandler = null;
+let csrfRefreshPromise = null;
 let toastTimer = null;
 let toastHideTimer = null;
 let toastPaused = false;
@@ -20,6 +21,42 @@ export function announceStatus(message) {
   });
 }
 
+async function refreshCsrfToken() {
+  if (csrfRefreshPromise) {
+    return csrfRefreshPromise;
+  }
+  csrfRefreshPromise = (async () => {
+    let resp;
+    try {
+      resp = await fetch("/api/auth/session", {
+        method: "GET",
+        credentials: "same-origin",
+      });
+    } catch (_) {
+      return { ok: false, status: 0, networkError: true, authenticated: false, csrfToken: "" };
+    }
+    let data = null;
+    try {
+      data = await resp.json();
+    } catch (_) {
+      data = null;
+    }
+    if (resp.status === 401 || !resp.ok || !data || !data.authenticated) {
+      if (unauthorizedHandler) {
+        unauthorizedHandler();
+      }
+      return { ok: false, status: resp.status, networkError: false, authenticated: false, csrfToken: "" };
+    }
+    state.csrfToken = data.csrf_token || "";
+    return { ok: true, status: resp.status, networkError: false, authenticated: true, csrfToken: state.csrfToken };
+  })();
+  try {
+    return await csrfRefreshPromise;
+  } finally {
+    csrfRefreshPromise = null;
+  }
+}
+
 export async function apiFetch(path, options = {}) {
   const method = (options.method || "GET").toUpperCase();
   const headers = Object.assign({}, options.headers || {});
@@ -29,24 +66,50 @@ export async function apiFetch(path, options = {}) {
       headers["X-CSRF-Token"] = state.csrfToken;
     }
   }
-  const resp = await fetch(path, {
-    method,
-    headers,
-    credentials: "same-origin",
-    body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
-  });
+  let resp;
+  try {
+    resp = await fetch(path, {
+      method,
+      headers,
+      credentials: "same-origin",
+      body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+    });
+  } catch (_) {
+    return { ok: false, status: 0, networkError: true, data: null };
+  }
   let data = null;
   try {
     data = await resp.json();
   } catch (_) {
     data = null;
   }
+  if (
+    resp.status === 403 &&
+    !options._csrfRetried &&
+    method !== "GET" &&
+    method !== "HEAD" &&
+    path !== "/api/auth/login" &&
+    path !== "/api/auth/session" &&
+    data &&
+    data.error === "invalid_csrf_token"
+  ) {
+    const refreshed = await refreshCsrfToken();
+    if (refreshed.ok && refreshed.csrfToken) {
+      return apiFetch(path, Object.assign({}, options, { _csrfRetried: true }));
+    }
+    return {
+      ok: false,
+      status: refreshed.networkError ? 0 : (refreshed.status || 403),
+      networkError: Boolean(refreshed.networkError),
+      data,
+    };
+  }
   if (resp.status === 401 && path !== "/api/auth/login" && path !== "/api/auth/session") {
     if (unauthorizedHandler) {
       unauthorizedHandler();
     }
   }
-  return { ok: resp.ok, status: resp.status, data };
+  return { ok: resp.ok, status: resp.status, networkError: false, data };
 }
 
 function scheduleToastDismiss() {

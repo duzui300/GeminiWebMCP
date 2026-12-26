@@ -161,8 +161,10 @@ All Admin requests require a single loopback `Host` header and reject forwarding
 | `POST` | `/api/servers/reload` | Cookie + CSRF | Triggers bridge `POST /internal/reload` to apply registry changes. |
 | `PUT`, `DELETE` | `/api/servers/<id>` | Cookie + CSRF | Updates or deletes a registered server (preserves masked `env` values when unchanged). |
 | `GET` | `/api/servers/<id>/snippets` | Cookie | Generates copy-ready client connection snippets for `<id>`. |
+| `GET` | `/api/aggregated/snippets` | Cookie | Generates copy-ready client connection snippets for the aggregated `/mcp` endpoint. |
 | `GET`, `POST` | `/api/bundles` | Cookie (+ CSRF on `POST`) | Lists or creates virtual bundles in `mcp_servers.json`. |
 | `PUT`, `DELETE` | `/api/bundles/<id>` | Cookie + CSRF | Updates or deletes a virtual bundle. |
+| `GET` | `/api/bundles/<id>/snippets` | Cookie | Generates copy-ready client connection snippets for virtual bundle `<id>`. |
 | `GET` | `/api/oauth/state` | Cookie | Proxies sanitized OAuth state from proxy `GET /internal/oauth/state`. |
 | `POST` | `/api/oauth/pending/<id>/approve` | Cookie + CSRF | Approves a pending OAuth request via proxy internal API. |
 | `POST` | `/api/oauth/pending/<id>/deny` | Cookie + CSRF | Denies a pending OAuth request via proxy internal API. |

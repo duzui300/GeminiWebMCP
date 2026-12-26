@@ -694,7 +694,10 @@
               <p class="help-text mono">Exposes all enabled MCP servers behind a single origin with namespaced tool routing. Recommended for Gemini Web when running 2+ servers.</p>
               <div class="connect-url-row">
                 <code id="connect-aggregated-url" class="connect-url-code mono">http://127.0.0.1:8020/mcp</code>
-                <button id="btn-copy-aggregated" type="button" class="btn btn-brass-sm mono">Copy Aggregated URL</button>
+                <div class="action-row">
+                  <button id="btn-connect-aggregated" type="button" class="btn btn-brass-outline-sm mono">Connect</button>
+                  <button id="btn-copy-aggregated" type="button" class="btn btn-brass-sm mono">Copy Aggregated URL</button>
+                </div>
               </div>
               <div id="connect-aggregated-meta" class="help-text mono"></div>
             </div>
@@ -820,9 +823,21 @@
                   <label class="field-label mono" for="bundle-description">Description (optional)</label>
                   <input id="bundle-description" type="text" class="input-field mono" placeholder="Focused tools for coding">
                 </div>
+                <div class="form-group">
+                  <label class="field-label mono" for="bundle-host-alias">Host Alias (subdomain label, optional)</label>
+                  <input id="bundle-host-alias" type="text" class="input-field mono" placeholder="e.g. dev-kit (RFC 1123 label)">
+                </div>
+                <div class="form-group">
+                  <label class="field-label mono" for="bundle-scopes">OAuth Scopes (optional, comma or space separated)</label>
+                  <input id="bundle-scopes" type="text" class="input-field mono" placeholder="e.g. mcp:read, mcp:write">
+                </div>
                 <div class="form-group form-span-2">
                   <span class="field-label mono">Member Servers</span>
                   <div id="bundle-members-list" class="bundle-members-grid mono"></div>
+                </div>
+                <div class="form-group form-span-2">
+                  <span class="field-label mono">Per-Member Tool Filters (optional: prefix, allow, deny)</span>
+                  <div id="bundle-tools-editor" class="bundle-tools-editor mono"></div>
                 </div>
               </div>
               <div class="form-actions">
@@ -906,6 +921,11 @@
                 <label class="field-label mono" for="srv-exclude-tools">Exclude Tools / Blocklist (globs, one per line)</label>
                 <textarea id="srv-exclude-tools" class="textarea-field mono" rows="2" placeholder="delete_*&#10;drop_*"></textarea>
                 <div id="err-srv-exclude-tools" class="field-error hidden mono" role="alert"></div>
+              </div>
+              <div class="form-group form-span-2">
+                <label class="field-label mono" for="srv-scopes">OAuth Scopes (comma or space separated, optional)</label>
+                <input id="srv-scopes" type="text" class="input-field mono" placeholder="mcp:read, mcp:write" aria-describedby="err-srv-scopes">
+                <div id="err-srv-scopes" class="field-error hidden mono" role="alert"></div>
               </div>
             </div>
 
@@ -1142,8 +1162,12 @@
   <aside id="connect-drawer" class="connect-drawer hidden" role="dialog" aria-modal="true" aria-labelledby="connect-drawer-title" tabindex="-1">
     <div class="connect-drawer-head">
       <div>
-        <h3 id="connect-drawer-title" class="ceremonial-label text-brass">CONNECT CLIENT</h3>
+        <div class="action-row">
+          <h3 id="connect-drawer-title" class="ceremonial-label text-brass">CONNECT CLIENT</h3>
+          <span id="connect-drawer-kind-badge" class="badge-tag mono hidden">SERVER</span>
+        </div>
         <div id="connect-drawer-server" class="mono text-muted">/mcp/default</div>
+        <div id="connect-drawer-members" class="help-text mono hidden"></div>
       </div>
       <button id="btn-close-connect-drawer" type="button" class="btn btn-outline-sm mono" aria-label="Close Connect drawer">Close (Esc)</button>
     </div>

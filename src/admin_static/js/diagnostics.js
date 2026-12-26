@@ -76,6 +76,7 @@ export async function loadDiagnostics({ refresh = false } = {}) {
 
 export function renderDiagnostics(report) {
   if (!report) return;
+  state.diagnosticsRendered = true;
   const summary = report.summary || {};
   const passCount = Number(summary.pass || 0);
   const warnCount = Number(summary.warn || 0);
