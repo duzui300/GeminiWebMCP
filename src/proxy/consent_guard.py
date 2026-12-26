@@ -103,12 +103,17 @@ def _locate_pending_record(
                 "error_description": "pending authorization request not found or expired",
             }
         return request_id, pend, 0, None
-    if one_click and csrf_token:
-        c_hash = csrf_token_hash(csrf_token)
-        for pid, prec in pending_map.items():
-            stored_hash = prec.get("csrf_hash")
-            if isinstance(stored_hash, str) and stored_hash and _ct_eq(stored_hash, c_hash):
-                return pid, prec, 0, None
+    if one_click:
+        if csrf_token:
+            c_hash = csrf_token_hash(csrf_token)
+            for pid, prec in pending_map.items():
+                stored_hash = prec.get("csrf_hash")
+                if isinstance(stored_hash, str) and stored_hash and _ct_eq(stored_hash, c_hash):
+                    return pid, prec, 0, None
+        return None, None, 400, {
+            "error": "invalid_request",
+            "error_description": "pending authorization request not found or expired",
+        }
     return None, None, 0, None
 
 

@@ -29,7 +29,7 @@ from unittest import mock
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
-from proxy import config, errors, origin, rate_limit, routing, security, store  # noqa: E402
+from proxy import config, consent_guard, errors, origin, rate_limit, routing, security, store  # noqa: E402
 
 
 def _s256(verifier: str) -> str:
@@ -599,6 +599,72 @@ class Wave12AProxyOAuthHardeningTests(unittest.TestCase):
             }).encode("utf-8"),
         )
         self.assertEqual(st_csrf_bypass, 409)
+
+        # Regression: expired/purged pending record with request_id stripped must be rejected in one-click flow
+        rate_limit.reset_rate_state()
+        st_exp, _, html_exp = self._req("GET", f"/oauth/authorize?{qs}", headers=cookie_hdr)
+        self.assertEqual(st_exp, 200)
+        csrf_exp = re.search(rb'name="csrf_token"\s+value="([^"]+)"', html_exp).group(1).decode("ascii")
+        req_id_exp = re.search(rb'name="request_id"\s+value="([^"]+)"', html_exp).group(1).decode("ascii")
+        with store._lock, store.store_file_lock():
+            data = store._load_store()
+            data["pending"][req_id_exp]["expires_at"] = time.time() - 10.0
+            store._save_store(data)
+            codes_before = set(data.get("codes", {}).keys())
+
+        st_exp_post, _, raw_exp_post = self._req(
+            "POST", "/oauth/authorize",
+            headers=dict(cookie_hdr, **{"Content-Type": "application/x-www-form-urlencoded"}),
+            body=urllib.parse.urlencode({
+                "csrf_token": csrf_exp,
+                "client_id": cli["client_id"],
+                "redirect_uri": "https://gemini.google.com/cb",
+                "state": "st_ok",
+                "code_challenge": chal,
+                "code_challenge_method": "S256",
+            }).encode("utf-8"),
+        )
+        self.assertEqual(st_exp_post, 400)
+        self.assertEqual(json.loads(raw_exp_post)["error"], "invalid_request")
+        with store._lock:
+            self.assertEqual(set(store._load_store_readonly().get("codes", {}).keys()), codes_before)
+
+        # Direct unit check of verify_pending_for_submit for one_click vs direct owner_code
+        route = routing._resolve_target_resource("")
+        self.assertIsNotNone(route)
+        res_oc = consent_guard.verify_pending_for_submit(
+            {"pending": {}},
+            request_id="", csrf_token="unknown-token", one_click=True,
+            client_id=cli["client_id"], redirect_uri="https://gemini.google.com/cb",
+            challenge=chal, method="S256", norm_scope="mcp:read", route=route,
+        )
+        self.assertEqual(res_oc[0], None)
+        self.assertEqual(res_oc[1], 400)
+        self.assertIsNotNone(res_oc[2])
+
+        res_owner = consent_guard.verify_pending_for_submit(
+            {"pending": {}},
+            request_id="", csrf_token="", one_click=False,
+            client_id=cli["client_id"], redirect_uri="https://gemini.google.com/cb",
+            challenge=chal, method="S256", norm_scope="mcp:read", route=route,
+        )
+        self.assertEqual(res_owner, (None, 0, None))
+
+        # Direct owner_code POST without request_id remains preserved
+        st_direct, hdrs_direct, _ = self._req(
+            "POST", "/oauth/authorize",
+            headers={"Host": "primary.example.com", "Content-Type": "application/x-www-form-urlencoded"},
+            body=urllib.parse.urlencode({
+                "client_id": cli["client_id"],
+                "redirect_uri": "https://gemini.google.com/cb",
+                "state": "st_ok",
+                "code_challenge": chal,
+                "code_challenge_method": "S256",
+                "owner_code": self.owner_code,
+            }).encode("utf-8"),
+        )
+        self.assertEqual(st_direct, 302)
+        self.assertIn("code=", hdrs_direct.get("location", ""))
 
     # --- Issue 7: Client IP, global owner_code cap, Origin validation, async 503, slow-client timeout ---
 
