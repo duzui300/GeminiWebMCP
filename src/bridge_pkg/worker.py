@@ -4,9 +4,7 @@ Python 3.9+ standard library only.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
 import json
-import os
 import secrets
 import subprocess
 import threading
@@ -17,45 +15,26 @@ from .config import BridgeConfig, _log, resolve_cfg_value
 from .sessions import SessionManager
 from .stdio_transport import (
     _close_proc_pipes,
-    _expand_user_path,
     _iter_bounded_lines,
     _kill_proc_tree,
-    _prepare_child_argv,
-    _sanitized_child_env,
     resolve_child_cmd,
 )
-
-try:
-    from common.logging import redact_cli_argv as _redact_cli_argv
-except ImportError:
-    from ..common.logging import redact_cli_argv as _redact_cli_argv  # type: ignore[no-redef]
-
-PendingEntry = Tuple[threading.Event, Dict[str, Any], Any, Optional[str]]
-
-
-@dataclass(frozen=True)
-class RequestContext:
-    """Immutable per-request routing and correlation context across the bridge."""
-
-    server_id: str
-    session_id: Optional[str] = None
-    client_id: Optional[str] = None
-    orig_req_id: Any = None
-    remapped_req_id: Optional[int] = None
-    orig_progress_token: Any = None
-    remapped_progress_token: Optional[str] = None
-
-
-def extract_progress_token(msg: Mapping[str, Any]) -> Any:
-    """Extract ``params._meta.progressToken`` from a JSON-RPC message if present."""
-    params = msg.get("params")
-    if not isinstance(params, Mapping):
-        return None
-    meta = params.get("_meta")
-    if not isinstance(meta, Mapping):
-        return None
-    return meta.get("progressToken")
-
+from .worker_proc import (
+    PendingEntry,
+    RequestContext,
+    build_initialize_params,
+    build_server_request_reply,
+    cleanup_exited_proc,
+    extract_progress_token,
+    format_worker_stats,
+    kill_stalled_proc,
+    prepare_outgoing_rpc,
+    run_stderr_loop,
+    run_stdout_loop,
+    spawn_subprocess,
+    warn_protocol_mismatch,
+    write_proc_line,
+)
 
 class MCPChildWorker:
     """Manages one stdio MCP child slot and multiplexes JSON-RPC IDs."""
@@ -171,33 +150,19 @@ class MCPChildWorker:
             active_streams = self._active_streams
             pending_inits = self._pending_inits
             last_rpc_at = self._last_rpc_at
-        alive = proc is not None and proc.poll() is None
-        initialized = alive and (init_result is not None)
-        server_info = None
-        protocol_version = None
-        if initialized and isinstance(init_result, dict):
-            raw_info = init_result.get("serverInfo")
-            if isinstance(raw_info, dict):
-                server_info = dict(raw_info)
-            raw_proto = init_result.get("protocolVersion")
-            if isinstance(raw_proto, str):
-                protocol_version = raw_proto
-        last_rpc_age_s = round(max(0.0, now - last_rpc_at), 3) if last_rpc_at > 0.0 else None
-        return {
-            "slot": self.slot_id,
-            "pid": proc.pid if alive and proc is not None else None,
-            "alive": alive,
-            "initialized": initialized,
-            "in_flight": in_flight,
-            "active_streams": active_streams,
-            "pending_inits": pending_inits,
-            "last_rpc_age_s": last_rpc_age_s,
-            "server_info": server_info,
-            "protocol_version": protocol_version,
-            "total_requests": total_requests,
-            "restarts": restarts,
-            "reaps": reaps,
-        }
+        return format_worker_stats(
+            self.slot_id,
+            proc,
+            init_result,
+            now=now,
+            in_flight=in_flight,
+            active_streams=active_streams,
+            pending_inits=pending_inits,
+            last_rpc_at=last_rpc_at,
+            total_requests=total_requests,
+            restarts=restarts,
+            reaps=reaps,
+        )
 
     def _pop_pending(self, proc: subprocess.Popen[bytes], iid: int) -> Optional[PendingEntry]:
         with self._pending_lock:
@@ -244,15 +209,22 @@ class MCPChildWorker:
             }
             ev.set()
 
+
+    def _clear_proc_if_current(self, proc: subprocess.Popen[bytes]) -> None:
+        if self._proc is proc:
+            self._proc = None
+            self._init_result = None
+
     def _kill_stalled_proc(self, proc: subprocess.Popen[bytes], reason: str) -> None:
-        with self._pending_lock:
-            if self._proc is proc:
-                self._proc = None
-                self._init_result = None
-            self._restarts += 1
-        _log(f"{self._log_prefix} killing stalled child (pid={proc.pid}): {reason}")
-        self._fail_proc_pending(proc, reason)
-        _kill_proc_tree(proc)
+        kill_stalled_proc(
+            proc,
+            pending_lock=self._pending_lock,
+            proc_states=self._proc_states,
+            clear_if_current=self._clear_proc_if_current,
+            fail_proc_pending=self._fail_proc_pending,
+            reason=reason,
+        )
+
 
     def _write_line(
         self,
@@ -260,44 +232,16 @@ class MCPChildWorker:
         obj: Dict[str, Any],
         timeout: Optional[float] = None,
     ) -> None:
-        eff_timeout = self._effective_rpc_timeout() if timeout is None else timeout
-        raw = (json.dumps(obj, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
+        eff_timeout = self._effective_rpc_timeout() if timeout is None else float(timeout)
         max_body = int(self._cfg("MAX_BODY_BYTES", "max_body_bytes"))
-        if len(raw) > max_body:
-            raise ValueError(f"JSON-RPC payload exceeds limit ({len(raw)} > {max_body} bytes)")
-        wait_s = max(0.05, float(eff_timeout))
-        if not self._stdin_lock.acquire(timeout=wait_s):
-            self._kill_stalled_proc(proc, f"child stdin lock timed out after {eff_timeout}s")
-            raise TimeoutError(f"child stdin lock timed out after {eff_timeout}s")
-        try:
-            if proc.stdin is None or proc.poll() is not None:
-                raise BrokenPipeError("child stdin closed")
-            err_box: list[Exception] = []
-            done = threading.Event()
-
-            def _do_write() -> None:
-                try:
-                    assert proc.stdin is not None
-                    proc.stdin.write(raw)
-                    try:
-                        proc.stdin.flush()
-                    except ValueError:
-                        # Child may exit and _stdout_loop may close pipes right after write().
-                        if proc.poll() is None:
-                            raise
-                except Exception as exc:
-                    err_box.append(exc)
-                finally:
-                    done.set()
-
-            threading.Thread(target=_do_write, daemon=True).start()
-            if not done.wait(wait_s):
-                self._kill_stalled_proc(proc, f"child stdin write timed out after {eff_timeout}s")
-                raise TimeoutError(f"child stdin write timed out after {eff_timeout}s")
-            if err_box:
-                raise err_box[0]
-        finally:
-            self._stdin_lock.release()
+        write_proc_line(
+            proc,
+            obj,
+            stdin_lock=self._stdin_lock,
+            timeout=eff_timeout,
+            max_body=max_body,
+            on_timeout=self._kill_stalled_proc,
+        )
 
     def _route_child_notification(self, proc: subprocess.Popen[bytes], msg: Dict[str, Any]) -> None:
         method = msg.get("method")
@@ -315,6 +259,7 @@ class MCPChildWorker:
             session_id, orig_token = mapping
             if not session_id:
                 return
+            assert isinstance(params, dict)
             restored_params = dict(params)
             restored_params["progressToken"] = orig_token
             restored_msg = dict(msg)
@@ -339,18 +284,8 @@ class MCPChildWorker:
             return
         if "id" in msg and "method" in msg:
             # Server-initiated request (e.g. ping): answer directly so child never stalls.
-            method = msg.get("method")
-            reply: Dict[str, Any]
-            if method == "ping":
-                reply = {"jsonrpc": "2.0", "id": msg["id"], "result": {}}
-            else:
-                reply = {
-                    "jsonrpc": "2.0",
-                    "id": msg["id"],
-                    "error": {"code": -32601, "message": f"method not supported by bridge: {method}"},
-                }
             try:
-                self._write_line(proc, reply)
+                self._write_line(proc, build_server_request_reply(msg))
             except (OSError, ValueError):
                 pass
             return
@@ -361,61 +296,28 @@ class MCPChildWorker:
         proc: subprocess.Popen[bytes],
         fail_reason: Optional[str],
     ) -> None:
-        if fail_reason is not None and proc.poll() is None:
-            _kill_proc_tree(proc)
-        try:
-            proc.wait(timeout=1)
-        except Exception:
-            pass
-        if proc.poll() is None:
-            _kill_proc_tree(proc)
-        rc = proc.poll()
-        _log(f"{self._log_prefix} child process exited (pid={proc.pid}, rc={rc})")
-        self._fail_proc_pending(proc, fail_reason or f"MCP child process exited (rc={rc})")
-        _close_proc_pipes(proc)
-        with self._pending_lock:
-            if self._proc is proc:
-                self._proc = None
-                self._init_result = None
+        cleanup_exited_proc(
+            proc,
+            fail_reason,
+            log_prefix=self._log_prefix,
+            pending_lock=self._pending_lock,
+            clear_if_current=self._clear_proc_if_current,
+            fail_proc_pending=self._fail_proc_pending,
+        )
 
     def _stdout_loop(self, proc: subprocess.Popen[bytes]) -> None:
-        fail_reason: Optional[str] = None
         max_line_bytes = int(self._cfg("MAX_STDIO_LINE_BYTES", "max_stdio_line_bytes"))
-        try:
-            for raw_line, oversized in _iter_bounded_lines(proc.stdout, max_line_bytes):
-                if oversized:
-                    fail_reason = f"MCP child stdout line exceeded {max_line_bytes} bytes"
-                    _log(f"{self._log_prefix} {fail_reason}; terminating child (pid={proc.pid})")
-                    break
-                line = raw_line.decode("utf-8", errors="replace").strip()
-                if not line:
-                    continue
-                if not line.startswith("{"):
-                    _log(f"{self._log_prefix} child stdout (non-json): {line[:200]}")
-                    continue
-                try:
-                    msg = json.loads(line)
-                except ValueError:
-                    _log(f"{self._log_prefix} child stdout (bad json): {line[:200]}")
-                    continue
-                if isinstance(msg, dict):
-                    self._handle_stdout_message(proc, msg)
-        except Exception as e:
-            _log(f"{self._log_prefix} stdout reader error: {e}")
-        finally:
-            self._cleanup_exited_proc(proc, fail_reason)
+        run_stdout_loop(
+            proc,
+            log_prefix=self._log_prefix,
+            max_line_bytes=max_line_bytes,
+            on_message=self._handle_stdout_message,
+            on_cleanup=self._cleanup_exited_proc,
+        )
 
     def _stderr_loop(self, proc: subprocess.Popen[bytes]) -> None:
-        try:
-            max_line_bytes = int(self._cfg("MAX_STDIO_LINE_BYTES", "max_stdio_line_bytes"))
-            stderr_limit = min(65536, max_line_bytes)
-            for raw_line, oversized in _iter_bounded_lines(proc.stderr, stderr_limit):
-                line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
-                if line:
-                    suffix = " [truncated]" if oversized else ""
-                    _log(f"{self._log_prefix} child stderr: {line[:300]}{suffix}", level="WARNING")
-        except Exception:
-            pass
+        max_line_bytes = int(self._cfg("MAX_STDIO_LINE_BYTES", "max_stdio_line_bytes"))
+        run_stderr_loop(proc, log_prefix=self._log_prefix, max_line_bytes=max_line_bytes)
 
     def _prepare_outgoing_rpc(
         self,
@@ -423,20 +325,7 @@ class MCPChildWorker:
         iid: int,
         context: Optional[RequestContext],
     ) -> Tuple[Dict[str, Any], Optional[str], Any]:
-        out_msg = dict(msg)
-        out_msg["id"] = iid
-        orig_pt = extract_progress_token(msg)
-        if orig_pt is None and context is not None:
-            orig_pt = context.orig_progress_token
-        if orig_pt is None:
-            return out_msg, None, None
-        remapped_pt = f"pt-{self.slot_id}-{iid}-{secrets.token_hex(6)}"
-        params = dict(msg.get("params") or {})
-        meta = dict(params.get("_meta") or {})
-        meta["progressToken"] = remapped_pt
-        params["_meta"] = meta
-        out_msg["params"] = params
-        return out_msg, remapped_pt, orig_pt
+        return prepare_outgoing_rpc(msg, iid, self.slot_id, context, secrets.token_hex(6))
 
     def _send_rpc_to(
         self,
@@ -497,20 +386,13 @@ class MCPChildWorker:
                     self._in_flight = max(0, self._in_flight - 1)
                 self._last_rpc_at = time.monotonic()
 
+
     def _warn_protocol_mismatch(
         self,
         client_params: Optional[Dict[str, Any]],
         init_result: Optional[Dict[str, Any]],
     ) -> None:
-        if not isinstance(client_params, dict) or not isinstance(init_result, dict):
-            return
-        requested = client_params.get("protocolVersion")
-        cached = init_result.get("protocolVersion")
-        if isinstance(requested, str) and isinstance(cached, str) and requested != cached:
-            _log(
-                f"{self._log_prefix} protocolVersion mismatch: "
-                f"requested={requested!r} cached={cached!r}"
-            )
+        warn_protocol_mismatch(self._log_prefix, client_params, init_result)
 
     def _get_ready_proc(
         self,
@@ -527,26 +409,13 @@ class MCPChildWorker:
         return proc, None
 
     def _spawn_child_proc(self) -> subprocess.Popen[bytes]:
-        if self._cmd_resolver is resolve_child_cmd and self._config is not None:
-            cmd = list(resolve_child_cmd(config=self._config))
-        else:
-            cmd = list(self._cmd_resolver())
-        cmd = _prepare_child_argv(cmd)
-        _log(f"{self._log_prefix} starting MCP child: {_redact_cli_argv(cmd)}")
-        popen_kw: Dict[str, Any] = dict(
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            bufsize=0,
-            env=_sanitized_child_env(extra_env=self._env),
+        proc = spawn_subprocess(
+            log_prefix=self._log_prefix,
+            cmd_resolver=self._cmd_resolver,
+            config=self._config,
+            extra_env=self._env,
+            cwd=self._cwd,
         )
-        if self._cwd is not None:
-            popen_kw["cwd"] = _expand_user_path(self._cwd)
-        if os.name == "nt":
-            popen_kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        else:
-            popen_kw["start_new_session"] = True
-        proc: subprocess.Popen[bytes] = subprocess.Popen(cmd, **popen_kw)
         stopping = False
         with self._pending_lock:
             if self._stopping:
@@ -569,11 +438,7 @@ class MCPChildWorker:
         client_params: Optional[Dict[str, Any]],
     ) -> Dict[str, Any]:
         default_proto = str(self._cfg("DEFAULT_PROTOCOL_VERSION", "default_protocol_version"))
-        init_params = {
-            "protocolVersion": (client_params or {}).get("protocolVersion") or default_proto,
-            "capabilities": (client_params or {}).get("capabilities") or {},
-            "clientInfo": {"name": "gemini-web-mcp-bridge", "version": "1.0.0"},
-        }
+        init_params = build_initialize_params(client_params, default_proto)
         try:
             resp = self._send_rpc_to(
                 proc,
@@ -597,9 +462,7 @@ class MCPChildWorker:
             _kill_proc_tree(proc)
             self._fail_proc_pending(proc, "child initialize failed")
             with self._pending_lock:
-                if self._proc is proc:
-                    self._proc = None
-                    self._init_result = None
+                self._clear_proc_if_current(proc)
             raise
         self._warn_protocol_mismatch(client_params, init_res)
         info = init_res.get("serverInfo") or {}
@@ -731,4 +594,4 @@ class MCPChildWorker:
                 _kill_proc_tree(stray)
 
 
-__all__ = ["MCPChildWorker", "RequestContext", "extract_progress_token"]
+__all__ = ["MCPChildWorker", "PendingEntry", "RequestContext", "extract_progress_token"]

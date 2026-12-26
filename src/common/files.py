@@ -167,6 +167,17 @@ def atomic_write_json(
     _maybe_harden_windows_acl(abs_path, is_dir=False)
 
 
+def read_single_line_file(path: str) -> str:
+    """Read and return the first stripped line of *path*, or ``""`` if missing/unreadable."""
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            for line in fh:
+                return line.strip()
+        return ""
+    except OSError:
+        return ""
+
+
 _write_secret_file = write_secret_file
 _write_file_0600 = write_secret_file
 _ensure_secret_file = ensure_secret_file
@@ -177,6 +188,7 @@ __all__ = [
     "write_secret_file",
     "ensure_secret_file",
     "atomic_write_json",
+    "read_single_line_file",
     "_write_secret_file",
     "_write_file_0600",
     "_ensure_secret_file",

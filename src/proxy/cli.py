@@ -10,14 +10,9 @@ import os
 import sys
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
-try:
-    from common.cli import JsonArgumentParser
-    from common.env import resolve_conf_dir as _common_resolve_conf_dir
-    from common.envfile import load_merged_env as _load_merged_env
-except ImportError:
-    from ..common.cli import JsonArgumentParser  # type: ignore[no-redef]
-    from ..common.env import resolve_conf_dir as _common_resolve_conf_dir  # type: ignore[no-redef]
-    from ..common.envfile import load_merged_env as _load_merged_env  # type: ignore[no-redef]
+from common.cli import JsonArgumentParser
+from common.env import resolve_conf_dir as _common_resolve_conf_dir
+from common.envfile import load_merged_env as _load_merged_env
 
 from . import config as _config, routing as _routing, security as _security
 

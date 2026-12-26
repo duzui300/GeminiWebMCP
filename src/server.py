@@ -15,32 +15,18 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Type
 
-try:
-    from common.env import env_float as _env_float, env_int as _env_int
-    from common.files import write_secret_file as _write_secret_file
-    from common.http_server import BoundedThreadingHTTPServer
-    from common.logging import LogRingBuffer, _RotatingLogStream
-    from common.net import (
-        ct_eq as _ct_eq, host_header_hostname as _host_header_hostname, is_loopback_host as _is_loopback_bind,
-    )
-    from proxy import (
-        cli as _cli, config as _config, errors as _errors, internal_api as _internal_api,
-        log_summary as _log_summary, mcp_proxy as _mcp_proxy, oauth as _oauth,
-        origin as _origin, routing as _routing, security as _security, store as _store,
-    )
-except ImportError:
-    from .common.env import env_float as _env_float, env_int as _env_int  # type: ignore[no-redef]
-    from .common.files import write_secret_file as _write_secret_file  # type: ignore[no-redef]
-    from .common.http_server import BoundedThreadingHTTPServer  # type: ignore[no-redef]
-    from .common.logging import LogRingBuffer, _RotatingLogStream  # type: ignore[no-redef]
-    from .common.net import (  # type: ignore[no-redef]
-        ct_eq as _ct_eq, host_header_hostname as _host_header_hostname, is_loopback_host as _is_loopback_bind,
-    )
-    from .proxy import (  # type: ignore[no-redef]
-        cli as _cli, config as _config, errors as _errors, internal_api as _internal_api,
-        log_summary as _log_summary, mcp_proxy as _mcp_proxy, oauth as _oauth,
-        origin as _origin, routing as _routing, security as _security, store as _store,
-    )
+from common.env import env_float as _env_float, env_int as _env_int
+from common.files import write_secret_file as _write_secret_file
+from common.http_server import BoundedThreadingHTTPServer
+from common.logging import LogRingBuffer, _RotatingLogStream
+from common.net import (
+    ct_eq as _ct_eq, host_header_hostname as _host_header_hostname, is_loopback_host as _is_loopback_bind,
+)
+from proxy import (
+    cli as _cli, config as _config, errors as _errors, internal_api as _internal_api,
+    log_summary as _log_summary, mcp_proxy as _mcp_proxy, oauth as _oauth,
+    origin as _origin, routing as _routing, security as _security, store as _store,
+)
 
 # Refresh config and reset mutable caches on import / importlib.reload(server).
 _config.bind_facade(None)

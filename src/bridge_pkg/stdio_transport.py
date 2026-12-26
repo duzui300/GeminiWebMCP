@@ -12,26 +12,15 @@ from typing import Any, Callable, Dict, FrozenSet, Iterator, List, Mapping, Opti
 
 from .config import BridgeConfig, get_facade_attr, resolve_cfg_value
 
-try:
-    from common.child_cmd import (
-        dc_package_version as _dc_package_version,
-        expand_user_path as _expand_user_path,
-        find_cached_dc_entrypoint as _common_find_cached_dc_entrypoint,
-        prepare_child_argv as _prepare_child_argv,
-        resolve_child_argv as _common_resolve_child_argv,
-        split_child_cmd as _split_child_cmd,
-        which_executable as _which_executable,
-    )
-except ImportError:
-    from ..common.child_cmd import (  # type: ignore[no-redef]
-        dc_package_version as _dc_package_version,
-        expand_user_path as _expand_user_path,
-        find_cached_dc_entrypoint as _common_find_cached_dc_entrypoint,
-        prepare_child_argv as _prepare_child_argv,
-        resolve_child_argv as _common_resolve_child_argv,
-        split_child_cmd as _split_child_cmd,
-        which_executable as _which_executable,
-    )
+from common.child_cmd import (
+    dc_package_version as _dc_package_version,
+    expand_user_path as _expand_user_path,
+    find_cached_dc_entrypoint as _common_find_cached_dc_entrypoint,
+    prepare_child_argv as _prepare_child_argv,
+    resolve_child_argv as _common_resolve_child_argv,
+    split_child_cmd as _split_child_cmd,
+    which_executable as _which_executable,
+)
 
 _CHILD_ENV_STRIP_PREFIXES: Tuple[str, ...] = (
     "MCP_BRIDGE_",

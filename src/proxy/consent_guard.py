@@ -8,10 +8,7 @@ import hashlib
 import time
 from typing import Any, Dict, Mapping, Optional, Tuple
 
-try:
-    from common.net import ct_eq as _ct_eq
-except ImportError:
-    from ..common.net import ct_eq as _ct_eq  # type: ignore[no-redef]
+from common.net import ct_eq as _ct_eq
 
 from . import config, store, target_binding
 

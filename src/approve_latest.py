@@ -33,16 +33,14 @@ _SRC_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SRC_DIR not in sys.path:
     sys.path.insert(0, _SRC_DIR)
 
-try:
-    from common.cli import JsonArgumentParser
-    from common.env import resolve_conf_dir as _common_resolve_conf_dir
-    from common.envfile import load_merged_env as _load_merged_env
-    from common.net import is_loopback_host as _is_loopback_host
-except ImportError:
-    from .common.cli import JsonArgumentParser  # type: ignore[no-redef]
-    from .common.env import resolve_conf_dir as _common_resolve_conf_dir  # type: ignore[no-redef]
-    from .common.envfile import load_merged_env as _load_merged_env  # type: ignore[no-redef]
-    from .common.net import is_loopback_host as _is_loopback_host  # type: ignore[no-redef]
+from common.cli import JsonArgumentParser
+from common.env import (
+    DEFAULT_TRUSTED_REDIRECT_HOSTS_CSV as _DEFAULT_TRUSTED_HOSTS,
+    parse_trusted_redirect_hosts as _parse_trusted_redirect_hosts,
+    resolve_conf_dir as _common_resolve_conf_dir,
+)
+from common.envfile import load_merged_env as _load_merged_env
+from common.net import is_loopback_host as _is_loopback_host
 
 CONF = os.path.expanduser(os.environ.get("MCP_PROXY_CONF",
                                          "~/.config/mcp-auth-proxy"))
@@ -52,17 +50,8 @@ _INITIAL_BASE = f"http://127.0.0.1:{os.environ.get('MCP_PROXY_PORT', '8020')}"
 BASE = _INITIAL_BASE
 
 # Exact match only: never wildcard *.googleusercontent.com.
-# Aligned with src/server.py defaults; override via MCP_TRUSTED_REDIRECT_HOSTS.
-_DEFAULT_TRUSTED_HOSTS = (
-    "oauth-redirect.googleusercontent.com,"
-    "gemini.google.com,"
-    "chatgpt.com"
-)
-_TRUSTED_HOSTS = {
-    h.strip().lower()
-    for h in os.environ.get("MCP_TRUSTED_REDIRECT_HOSTS", _DEFAULT_TRUSTED_HOSTS).split(",")
-    if h.strip()
-}
+# Aligned with src/proxy/config.py defaults; override via MCP_TRUSTED_REDIRECT_HOSTS.
+_TRUSTED_HOSTS = _parse_trusted_redirect_hosts()
 
 # Only match line-anchored successful 200 responses from /oauth/authorize
 # (rejects 400/404 spoofing and crafted/unanchored log lines).

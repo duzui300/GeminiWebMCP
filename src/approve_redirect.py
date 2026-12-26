@@ -37,20 +37,12 @@ _SRC_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SRC_DIR not in sys.path:
     sys.path.insert(0, _SRC_DIR)
 
-try:
-    from common.cli import JsonArgumentParser
-    from common.env import (
-        env_int as _common_env_int,
-        resolve_conf_dir as _common_resolve_conf_dir,
-    )
-    from common.http_server import BoundedThreadingHTTPServer
-except ImportError:
-    from .common.cli import JsonArgumentParser  # type: ignore[no-redef]
-    from .common.env import (  # type: ignore[no-redef]
-        env_int as _common_env_int,
-        resolve_conf_dir as _common_resolve_conf_dir,
-    )
-    from .common.http_server import BoundedThreadingHTTPServer  # type: ignore[no-redef]
+from common.cli import JsonArgumentParser
+from common.env import (
+    env_int as _common_env_int,
+    resolve_conf_dir as _common_resolve_conf_dir,
+)
+from common.http_server import BoundedThreadingHTTPServer
 
 
 DEFAULT_CLIENT_SOCKET_TIMEOUT = 30.0

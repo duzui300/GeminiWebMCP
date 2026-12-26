@@ -117,8 +117,9 @@ def split_child_cmd(cmd_str: str) -> List[str]:
             import ctypes
             from ctypes import wintypes
 
-            shell32 = ctypes.windll.shell32
-            kernel32 = ctypes.windll.kernel32
+            windll = getattr(ctypes, "windll")
+            shell32 = windll.shell32
+            kernel32 = windll.kernel32
             shell32.CommandLineToArgvW.argtypes = [
                 wintypes.LPCWSTR,
                 ctypes.POINTER(ctypes.c_int),
