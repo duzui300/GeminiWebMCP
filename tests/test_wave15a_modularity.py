@@ -7,8 +7,10 @@ import ast
 import dataclasses
 import email.message
 import io
+import os
 import pathlib
 import sys
+import tempfile
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -216,18 +218,21 @@ class Wave15ACommonOAuthStoreAndConfigsTests(unittest.TestCase):
     def test_admin_resolve_admin_config_defaults_and_overrides(self):
         from admin_pkg.config import AdminConfig, resolve_admin_config
 
+        conf_dir = os.path.join(tempfile.gettempdir(), "conf-test")
         cfg = resolve_admin_config(
-            conf_dir="/tmp/conf-test",
+            conf_dir=conf_dir,
             bridge_port=9110,
             proxy_port=9120,
             env={"MCP_CLIENT_TIMEOUT": "15"},
         )
         self.assertIsInstance(cfg, AdminConfig)
-        self.assertEqual(cfg.conf_dir, "/tmp/conf-test")
+        self.assertEqual(cfg.conf_dir, conf_dir)
         self.assertEqual(cfg.bridge_port, 9110)
         self.assertEqual(cfg.proxy_port, 9120)
         self.assertEqual(cfg.client_socket_timeout, 15.0)
-        self.assertEqual(cfg.store_file, "/tmp/conf-test/store.json")
+        self.assertEqual(cfg.store_file, os.path.join(conf_dir, "store.json"))
+        self.assertEqual(cfg.registry_path, os.path.join(conf_dir, "mcp_servers.json"))
+        self.assertEqual(cfg.bridge_token_file, os.path.join(conf_dir, "bridge_token"))
 
 
 if __name__ == "__main__":
