@@ -11,8 +11,7 @@ import sys
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from common.cli import JsonArgumentParser
-from common.env import resolve_conf_dir as _common_resolve_conf_dir
-from common.envfile import load_merged_env as _load_merged_env
+from common.envfile import bootstrap_runtime_env as _bootstrap_runtime_env
 
 from . import config as _config, routing as _routing, security as _security
 
@@ -31,7 +30,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--conf-dir",
         default=None,
-        help="Override MCP_PROXY_CONF config directory (read-only for --check-config).",
+        help="Override MCP_PROXY_CONF config directory for both --check-config and daemon startup.",
     )
     parser.add_argument(
         "--check-config",
@@ -41,7 +40,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--json",
         action="store_true",
-        help="Emit machine-readable JSON output (for use with --check-config).",
+        help="Emit machine-readable JSON output for --check-config and startup errors.",
     )
     return parser
 
@@ -87,6 +86,20 @@ def _validate_files(
     return registry_exists, store_exists
 
 
+def prepare_startup_env(
+    conf_dir: Optional[str] = None,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+) -> Dict[str, str]:
+    """Bootstrap runtime env for proxy startup and validate port bounds strictly."""
+    _, effective_env, _ = _bootstrap_runtime_env(conf_dir, base_env=env)
+    errors: List[str] = []
+    _validate_port_envs(errors, effective_env)
+    if errors:
+        raise ValueError(errors[0])
+    return effective_env
+
+
 def check_proxy_config(
     conf_dir: Optional[str] = None,
     *,
@@ -94,11 +107,7 @@ def check_proxy_config(
 ) -> Tuple[bool, Dict[str, Any]]:
     """Validate proxy configuration read-only with zero side effects."""
     errors: List[str] = []
-    base_env: Mapping[str, str] = os.environ if env is None else env
-    resolved_conf_dir = _common_resolve_conf_dir(conf_dir, env=base_env)
-    effective_env, parsed_env = _load_merged_env(resolved_conf_dir, base_env=base_env)
-    if conf_dir is not None and str(conf_dir).strip():
-        effective_env["MCP_PROXY_CONF"] = resolved_conf_dir
+    _, effective_env, parsed_env = _bootstrap_runtime_env(conf_dir, base_env=env)
 
     _validate_port_envs(errors, effective_env)
     values: Optional[Dict[str, Any]] = None

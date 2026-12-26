@@ -8,7 +8,7 @@ import argparse
 import json
 import sys
 import threading
-from typing import Any, List, NoReturn, Optional, Sequence
+from typing import Any, Dict, List, NoReturn, Optional, Sequence
 
 _ACTIVE_ARGV = threading.local()
 
@@ -76,7 +76,30 @@ class JsonArgumentParser(argparse.ArgumentParser):
         super().error(message)
 
 
+def emit_startup_error(
+    service: str,
+    message: str,
+    *,
+    as_json: bool,
+    prog: str = "",
+) -> None:
+    """Emit a daemon startup error as structured JSON on stdout or plain text on stderr."""
+    if as_json:
+        payload: Dict[str, Any] = {
+            "ok": False,
+            "service": service,
+            "error": message,
+            "errors": [message],
+        }
+        if prog:
+            payload["prog"] = prog
+        print(json.dumps(payload, indent=2), file=sys.stdout)
+    else:
+        print(f"Error: {message}", file=sys.stderr)
+
+
 __all__ = [
     "wants_json",
     "JsonArgumentParser",
+    "emit_startup_error",
 ]

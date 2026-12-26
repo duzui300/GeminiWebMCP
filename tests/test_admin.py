@@ -1427,6 +1427,103 @@ class TestAdminServer(unittest.TestCase):
             self.assertNotIn("fonts.googleapis.com", txt)
             self.assertNotIn("cdn.tailwindcss.com", txt)
 
+    def test_wave16a_enriched_admin_http_error_responses(self):
+        def assert_enriched(raw_bytes, expected_error, expected_retryable):
+            data = json.loads(raw_bytes.decode("utf-8"))
+            self.assertEqual(data.get("error"), expected_error)
+            self.assertTrue(isinstance(data.get("detail"), str) and data["detail"].strip())
+            self.assertTrue(isinstance(data.get("hint"), str) and data["hint"].strip())
+            self.assertIs(data.get("retryable"), expected_retryable)
+            return data
+
+        # 1. 401 unauthorized
+        st, _, raw = self._req("GET", "/api/overview")
+        self.assertEqual(st, 401)
+        assert_enriched(raw, "unauthorized", True)
+
+        # 2. 403 forbidden_origin
+        st, _, raw = self._req(
+            "POST",
+            "/api/auth/login",
+            body={"owner_code": self.owner_code},
+            headers={"Origin": "http://evil.example.com"},
+        )
+        self.assertEqual(st, 403)
+        assert_enriched(raw, "forbidden_origin", False)
+
+        # 3. 401 invalid_credentials
+        st, _, raw = self._req(
+            "POST",
+            "/api/auth/login",
+            body={"owner_code": "wrong-code"},
+            headers={"Origin": f"http://127.0.0.1:{self.admin_port}"},
+        )
+        self.assertEqual(st, 401)
+        assert_enriched(raw, "invalid_credentials", False)
+
+        # 4. 400 invalid_json
+        conn = http.client.HTTPConnection("127.0.0.1", self.admin_port, timeout=5)
+        try:
+            bad_body = b"{not valid json"
+            conn.request(
+                "POST",
+                "/api/auth/login",
+                body=bad_body,
+                headers={
+                    "Host": f"127.0.0.1:{self.admin_port}",
+                    "Origin": f"http://127.0.0.1:{self.admin_port}",
+                    "Content-Type": "application/json",
+                    "Content-Length": str(len(bad_body)),
+                },
+            )
+            resp = conn.getresponse()
+            raw = resp.read()
+            self.assertEqual(resp.status, 400)
+            assert_enriched(raw, "invalid_json", False)
+        finally:
+            conn.close()
+
+        # Login for authenticated error checks
+        cookie, csrf = self._login()
+
+        # 5. 403 invalid_csrf_token
+        st, _, raw = self._req(
+            "POST",
+            "/api/servers/reload",
+            body={},
+            headers={
+                "Cookie": cookie,
+                "Origin": f"http://127.0.0.1:{self.admin_port}",
+                "X-CSRF-Token": "wrong-csrf-token",
+            },
+        )
+        self.assertEqual(st, 403)
+        assert_enriched(raw, "invalid_csrf_token", True)
+
+        # 6. 400 invalid_query
+        st, _, raw = self._req(
+            "GET",
+            "/api/logs?limit=notanint",
+            headers={"Cookie": cookie},
+        )
+        self.assertEqual(st, 400)
+        assert_enriched(raw, "invalid_query", False)
+
+        # 7. 405 method_not_allowed
+        st, _, raw = self._req(
+            "POST",
+            "/api/health",
+            body={},
+            headers={"Origin": f"http://127.0.0.1:{self.admin_port}"},
+        )
+        self.assertEqual(st, 405)
+        assert_enriched(raw, "method_not_allowed", False)
+
+        # 8. send_error fallback via unsupported method (501 not_implemented)
+        st, _, raw = self._req("TRACE", "/api/health")
+        self.assertEqual(st, 501)
+        assert_enriched(raw, "not_implemented", False)
+
 
 if __name__ == "__main__":
     unittest.main()

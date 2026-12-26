@@ -66,6 +66,7 @@ from admin_pkg.config import (
 )
 from admin_pkg.http_helpers import (
     _HTTP_ERROR_MAP,
+    _enrich_admin_error,
     prepare_connection_for_response as _prepare_connection_for_response,
     read_json_body as _read_json_body_helper,
     send_bytes_response as _send_bytes_response,
@@ -181,7 +182,8 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
         payload: Any,
         extra_headers: Optional[Sequence[Tuple[str, str]]] = None,
     ) -> None:
-        body = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        enriched = _enrich_admin_error(status, payload)
+        body = json.dumps(enriched, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
         self._send_bytes(status, body, "application/json; charset=utf-8", extra_headers=extra_headers)
 
     def _read_json_body(self) -> Tuple[Optional[Any], Optional[Tuple[int, str]]]:

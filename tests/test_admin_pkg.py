@@ -1071,5 +1071,104 @@ class TestWave8CDiagnosticsAndTesterHints(unittest.TestCase):
         self.assertIn("Authentication rejected (HTTP 401)", fallback_hint)
 
 
+class TestAdminErrorEnrichment(unittest.TestCase):
+    def test_enrich_admin_error_known_unknown_and_preservation(self):
+        from admin_pkg import http_helpers
+
+        # Known error codes populate detail, hint, retryable without mutating caller dict
+        src = {"error": "unauthorized"}
+        enriched = http_helpers._enrich_admin_error(401, src)
+        self.assertEqual(src, {"error": "unauthorized"})
+        self.assertEqual(enriched["error"], "unauthorized")
+        self.assertTrue(enriched["detail"])
+        self.assertTrue(enriched["hint"])
+        self.assertIs(enriched["retryable"], True)
+
+        for status, code, expected_retry in (
+            (403, "forbidden_origin", False),
+            (403, "invalid_csrf_token", True),
+            (401, "invalid_credentials", False),
+            (400, "invalid_json", False),
+            (400, "invalid_query", False),
+            (405, "method_not_allowed", False),
+            (429, "too_many_requests", True),
+            (500, "internal_server_error", True),
+        ):
+            res = http_helpers._enrich_admin_error(status, {"error": code})
+            self.assertEqual(res["error"], code)
+            self.assertTrue(isinstance(res["detail"], str) and res["detail"].strip())
+            self.assertTrue(isinstance(res["hint"], str) and res["hint"].strip())
+            self.assertIs(res["retryable"], expected_retry)
+
+        # Preserves caller-supplied detail, hint, and explicit retryable=False
+        custom = {
+            "error": "unauthorized",
+            "detail": "Custom detail",
+            "hint": "Custom hint",
+            "retryable": False,
+        }
+        res_custom = http_helpers._enrich_admin_error(401, custom)
+        self.assertEqual(res_custom["detail"], "Custom detail")
+        self.assertEqual(res_custom["hint"], "Custom hint")
+        self.assertIs(res_custom["retryable"], False)
+
+        # Empty/whitespace detail and hint are filled with defaults
+        res_blank = http_helpers._enrich_admin_error(
+            400, {"error": "invalid_json", "detail": "   ", "hint": ""}
+        )
+        self.assertTrue(res_blank["detail"].strip())
+        self.assertTrue(res_blank["hint"].strip())
+        self.assertIs(res_blank["retryable"], False)
+
+        # Unknown error codes fall back cleanly
+        res_unk_4xx = http_helpers._enrich_admin_error(418, {"error": "custom_teapot_fault"})
+        self.assertEqual(res_unk_4xx["detail"], "custom teapot fault")
+        self.assertTrue(res_unk_4xx["hint"])
+        self.assertIs(res_unk_4xx["retryable"], False)
+
+        res_unk_5xx = http_helpers._enrich_admin_error(504, {"error": "custom_gateway_timeout"})
+        self.assertIs(res_unk_5xx["retryable"], True)
+
+        # Non-error statuses, non-dict payloads, and dicts without string error pass through unchanged
+        ok_payload = {"ok": True, "error": "ignored"}
+        self.assertIs(http_helpers._enrich_admin_error(200, ok_payload), ok_payload)
+        self.assertEqual(http_helpers._enrich_admin_error(400, ["not", "a", "dict"]), ["not", "a", "dict"])
+        no_err = {"message": "hello"}
+        self.assertIs(http_helpers._enrich_admin_error(400, no_err), no_err)
+
+    def test_send_json_error_includes_boolean_retryable(self):
+        import io
+        from admin_pkg import http_helpers
+
+        class FakeHandler:
+            def __init__(self) -> None:
+                self.command = "GET"
+                self.request_version = "HTTP/1.1"
+                self.close_connection = False
+                self._response_sent = False
+                self.status_code = 0
+                self.headers_sent = []
+                self.wfile = io.BytesIO()
+
+            def send_response(self, code: int, message=None) -> None:
+                self.status_code = code
+
+            def send_header(self, k: str, v: str) -> None:
+                self.headers_sent.append((k, v))
+
+            def end_headers(self) -> None:
+                pass
+
+        for code, expected_retry in ((400, False), (429, True), (500, True)):
+            h = FakeHandler()
+            http_helpers.send_json_error(h, code)
+            self.assertEqual(h.status_code, code)
+            data = json.loads(h.wfile.getvalue().decode("utf-8"))
+            self.assertIn("error", data)
+            self.assertTrue(data["detail"])
+            self.assertTrue(data["hint"])
+            self.assertIs(data["retryable"], expected_retry)
+
+
 if __name__ == "__main__":
     unittest.main()

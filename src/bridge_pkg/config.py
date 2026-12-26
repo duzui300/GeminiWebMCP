@@ -190,6 +190,12 @@ def get_default_config() -> BridgeConfig:
     return _DEFAULT_CONFIG
 
 
+def set_default_config(cfg: BridgeConfig) -> None:
+    """Update the process-default BridgeConfig (used by src/bridge.py startup)."""
+    global _DEFAULT_CONFIG
+    _DEFAULT_CONFIG = cfg
+
+
 def get_facade_attr(name: str, default: Any) -> Any:
     """Read a live attribute from the registered facade module if present, else *default*."""
     if _FACADE_MODULE is not None and hasattr(_FACADE_MODULE, name):
@@ -375,5 +381,6 @@ __all__ = [
     "mcp_registry",
     "register_facade",
     "resolve_cfg_value",
+    "set_default_config",
     "summarize_jsonrpc_messages",
 ]

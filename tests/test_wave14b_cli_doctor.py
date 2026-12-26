@@ -780,9 +780,19 @@ class TestWave14BRegistryJsonCliAndHelpers(unittest.TestCase):
         orig_stdout = sys.stdout
         orig_stderr = sys.stderr
         with mock.patch.dict(os.environ, {"MCP_LOG_FILE": log_path}, clear=False):
-            # Invalid port triggers startup failure after log stream is opened, testing finally restore & close
-            rc = admin.main(["--conf-dir", self.tmp, "--port", "99999"])
-        self.assertEqual(rc, 2)
+            # Startup validation errors emit before redirecting stdout/stderr to MCP_LOG_FILE
+            err_buf = io.StringIO()
+            with contextlib.redirect_stderr(err_buf):
+                rc_err = admin.main(["--conf-dir", self.tmp, "--port", "99999"])
+            self.assertEqual(rc_err, 2)
+            self.assertIn("99999", err_buf.getvalue())
+            self.assertIs(sys.stdout, orig_stdout)
+            self.assertIs(sys.stderr, orig_stderr)
+
+            # Successful bind wires MCP_LOG_FILE and restores stdout/stderr in finally
+            with mock.patch.object(admin.AdminServer, "serve_forever", return_value=None):
+                rc_ok = admin.main(["--conf-dir", self.tmp, "--port", "0"])
+        self.assertEqual(rc_ok, 0)
         self.assertIs(sys.stdout, orig_stdout)
         self.assertIs(sys.stderr, orig_stderr)
         self.assertTrue(os.path.isfile(log_path))
