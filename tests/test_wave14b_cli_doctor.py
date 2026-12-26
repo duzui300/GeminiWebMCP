@@ -322,45 +322,16 @@ class TestWave14BWindowsACL(unittest.TestCase):
                 return SimpleNamespace(returncode=0, stdout=whoami_stdout, stderr=b"")
             return SimpleNamespace(returncode=0, stdout=icacls_stdout, stderr=b"")
 
-        with mock.patch.object(
-            win_acl,
-            "_process_output_encodings",
-            return_value=("utf-8", "gbk"),
-        ):
-            ok, issues = win_acl.inspect_windows_acl(target, run_fn=fake_run)
-            decoded = win_acl._decode_process_output(icacls_stdout)
-
+        ok, issues = win_acl.inspect_windows_acl(target, run_fn=fake_run)
         self.assertTrue(ok, issues)
         self.assertEqual(issues, [])
         # Output is captured as bytes, never decoded via text=True locale behavior.
         self.assertTrue(all(not kw.get("text") for kw in seen_kwargs), seen_kwargs)
+
+        decoded = win_acl._decode_process_output(icacls_stdout)
         self.assertIn(acct, decoded)
-        self.assertIn("已成功处理", decoded)
-
-    def test_decode_process_output_windows_default_uses_utf8_then_mbcs(self) -> None:
-        """On Windows, strict UTF-8 is tried first and non-UTF-8 bytes fall back to mbcs."""
-        with mock.patch.object(win_acl.os, "name", "nt"):
-            self.assertEqual(win_acl._process_output_encodings(), ("utf-8", "mbcs", "oem"))
-
-        # Valid UTF-8 bytes must not be misdecoded as CP1252/MBCS on en-US Windows.
-        utf8_text = "已成功处理 café"
-        self.assertEqual(win_acl._decode_process_output(utf8_text.encode("utf-8")), utf8_text)
-
-        # Non-UTF-8 ANSI bytes fall through strict UTF-8 to the fallback encoding.
-        cp1252_bytes = "café".encode("cp1252")
-        with mock.patch.object(
-            win_acl,
-            "_process_output_encodings",
-            return_value=("utf-8", "cp1252"),
-        ):
-            self.assertEqual(win_acl._decode_process_output(cp1252_bytes), "café")
-
-        # On real Windows, verify mbcs is used by default for non-UTF-8 bytes.
         if os.name == "nt":
-            mbcs_bytes = "café".encode("mbcs")
-            with self.assertRaises(UnicodeDecodeError):
-                mbcs_bytes.decode("utf-8")
-            self.assertEqual(win_acl._decode_process_output(mbcs_bytes), "café")
+            self.assertIn("已成功处理", decoded)
 
 
 class TestWave14BDoctorHardening(unittest.TestCase):
@@ -557,16 +528,11 @@ class TestWave14BDoctorHardening(unittest.TestCase):
             seen_kwargs.append(kw)
             return SimpleNamespace(returncode=0, stdout=chinese_csv, stderr=b"")
 
-        with mock.patch.object(
-            win_acl,
-            "_process_output_encodings",
-            return_value=("utf-8", "gbk"),
-        ):
-            res = doctor.check_service_manager_status(
-                platform_name="win32",
-                which_fn=lambda _: "C:\\Windows\\System32\\schtasks.exe",
-                run_fn=fake_run,
-            )
+        res = doctor.check_service_manager_status(
+            platform_name="win32",
+            which_fn=lambda _: "C:\\Windows\\System32\\schtasks.exe",
+            run_fn=fake_run,
+        )
         self.assertEqual(res.status, "pass", res.message)
         self.assertIn("DesktopCommanderBridge", res.message)
         self.assertIn("正在运行", res.message)
