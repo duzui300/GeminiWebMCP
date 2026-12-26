@@ -274,10 +274,14 @@ class Wave7BProxyTests(unittest.TestCase):
         )
         self.assertIn(b"403", raw2.splitlines()[0])
 
-        # Comma-separated, port, userinfo, nested subdomain, disabled server, unknown label -> all 403
+        # Valid explicit :port on X-Forwarded-Host is stripped cleanly and accepted (200)
+        st_port, _, _ = self._req("GET", "/healthz", headers={"X-Forwarded-Host": "alpha.mcp.example.com:443"})
+        self.assertEqual(st_port, 200)
+
+        # Comma-separated, invalid port, userinfo, nested subdomain, disabled server, unknown label -> all 403
         bad_xfh_values = [
             "alpha.mcp.example.com, primary.example.com",
-            "alpha.mcp.example.com:443",
+            "alpha.mcp.example.com:99999",
             "user@alpha.mcp.example.com",
             "a.b.mcp.example.com",
             "disabled_srv.mcp.example.com",

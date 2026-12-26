@@ -9,7 +9,7 @@ import time
 import urllib.parse
 from typing import Any, Dict, Tuple
 
-from . import config, routing, security, store
+from . import config, routing, security, store, target_binding
 
 
 def handle_internal(handler: Any, parsed: urllib.parse.ParseResult) -> None:
@@ -95,7 +95,7 @@ def _approve_pending_record(
     if cli is None or redirect_uri not in cli.get("redirect_uris", []):
         return 400, {"error": "invalid_client"}, "", ""
     route = routing._resolve_target_resource(store._record_resource(rec))
-    if route is None:
+    if route is None or not target_binding.record_matches_route(rec, route):
         return 400, {"error": "invalid_target"}, "", ""
     challenge = rec.get("code_challenge")
     method = rec.get("code_challenge_method") or "S256"
@@ -108,12 +108,14 @@ def _approve_pending_record(
         return 400, {"error": "invalid_scope"}, "", ""
     new_id = config.resolve_attr("_new_id", store._new_id)
     code = new_id("mcp_code", 24)
-    data["codes"][code] = {
+    code_rec: Dict[str, Any] = {
         "client_id": client_id, "redirect_uri": redirect_uri,
         "challenge": challenge or None, "method": method, "scope": norm_scope,
-        "resource": route.resource, "server_id": route.server_id,
-        "exp": time.time() + config.CODE_TTL,
+        "resource": route.resource, "exp": time.time() + config.CODE_TTL,
     }
+    binding = target_binding.target_binding_from_record(rec) or target_binding.target_binding_from_route(route)
+    target_binding.apply_target_binding(code_rec, binding)
+    data["codes"][code] = code_rec
     state = rec.get("state") or ""
     q_params = {"code": code, "state": state} if state else {"code": code}
     redirect_url = (
@@ -159,6 +161,7 @@ def handle_internal_oauth_pending_deny(handler: Any, request_id: str) -> None:
             })
         rec["status"] = "denied"
         rec["redirect_url"] = None
+        rec["expires_at"] = max(float(rec.get("expires_at", 0)), time.time() + config.CSRF_TTL)
         client_id = rec.get("client_id", "")
         store._save_store(data)
     security._log(
@@ -192,9 +195,8 @@ def handle_internal_oauth_tokens_revoke(handler: Any) -> None:
     """Revoke all tokens or a single token by hashed token_id."""
     raw, err = handler._body(max_bytes=int(config.get_setting("FORM_MAX_BYTES")))
     if raw is None:
-        return security._send_json(
-            handler, err, {"error": "too_large" if err == 413 else "invalid_request"}
-        )
+        err_code = "too_large" if err == 413 else ("request_timeout" if err == 408 else "invalid_request")
+        return security._send_json(handler, err, {"error": err_code})
     try:
         req = json.loads(raw.decode("utf-8") or "{}")
     except (ValueError, UnicodeDecodeError, RecursionError):

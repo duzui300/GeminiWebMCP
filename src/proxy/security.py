@@ -24,6 +24,7 @@ try:
         ct_eq as _ct_eq,
         host_header_hostname as _host_header_hostname,
         is_loopback_host as _is_loopback_bind,
+        parse_host_header as _parse_host_header,
         validate_bind_host as _common_validate_bind_host,
     )
 except ImportError:
@@ -36,15 +37,25 @@ except ImportError:
         ct_eq as _ct_eq,
         host_header_hostname as _host_header_hostname,
         is_loopback_host as _is_loopback_bind,
+        parse_host_header as _parse_host_header,
         validate_bind_host as _common_validate_bind_host,
     )
 
-from . import config, errors, origin as origin_mod, store
+from . import config, errors, origin as origin_mod, rate_limit, store
 
-_rate_lock: threading.Lock = threading.Lock()
-_auth_fails_by_ip: Dict[str, List[float]] = {}
-_dcr_times_by_ip: Dict[str, List[float]] = {}
-_dcr_times_global: List[float] = []
+_rate_lock: threading.Lock = rate_limit._rate_lock
+_auth_fails_by_ip: Dict[str, List[float]] = rate_limit._auth_fails_by_ip
+_auth_fails_global: List[float] = rate_limit._auth_fails_global
+_dcr_times_by_ip: Dict[str, List[float]] = rate_limit._dcr_times_by_ip
+_dcr_times_global: List[float] = rate_limit._dcr_times_global
+_authorize_times_by_ip: Dict[str, List[float]] = rate_limit._authorize_times_by_ip
+_authorize_times_global: List[float] = rate_limit._authorize_times_global
+_prune_rate_buckets = rate_limit._prune_rate_buckets
+_auth_rate_limited = rate_limit._auth_rate_limited
+_record_auth_fail = rate_limit._record_auth_fail
+_clear_auth_fails = rate_limit._clear_auth_fails
+_check_dcr_rate = rate_limit._check_dcr_rate
+_check_authorize_rate = rate_limit._check_authorize_rate
 
 _LOG_BUFFER: LogRingBuffer = LogRingBuffer(
     max_entries=config.LOG_RING_MAX_ENTRIES,
@@ -59,10 +70,7 @@ _log_seq: int = 0
 def reset_state() -> None:
     """Reset rate-limiting buckets and log ring buffer (used on server module reload)."""
     global _LOG_BUFFER, _log_ring_lock, _log_ring, _log_seq
-    with _rate_lock:
-        _auth_fails_by_ip.clear()
-        _dcr_times_by_ip.clear()
-        _dcr_times_global.clear()
+    rate_limit.reset_rate_state()
     _LOG_BUFFER = LogRingBuffer(
         max_entries=config.LOG_RING_MAX_ENTRIES,
         max_chars=config.LOG_RING_MAX_LINE_LEN,
@@ -91,6 +99,25 @@ def _valid_host(handler: Any) -> bool:
     return origin_mod._resolve_request_context(handler) is not None
 
 
+def _matches_resolved_https_origin(
+    parsed_origin: urllib.parse.SplitResult,
+    resolved: origin_mod._RequestOrigin,
+) -> bool:
+    if parsed_origin.scheme != "https":
+        return False
+    if parsed_origin.path or parsed_origin.query or parsed_origin.fragment:
+        return False
+    if parsed_origin.username is not None or parsed_origin.password is not None:
+        return False
+    host = (parsed_origin.hostname or "").lower().rstrip(".")
+    if host != resolved.host:
+        return False
+    base_u = urllib.parse.urlsplit(resolved.base_url)
+    expected_port = base_u.port if base_u.port is not None else 443
+    actual_port = parsed_origin.port if parsed_origin.port is not None else 443
+    return actual_port == expected_port
+
+
 def _valid_authorize_origin(
     handler: Any,
     req_origin: Optional[origin_mod._RequestOrigin] = None,
@@ -111,14 +138,24 @@ def _valid_authorize_origin(
         _ = u.port
     except ValueError:
         return False
-    host = (u.hostname or "").lower().rstrip(".")
-    if not host:
+    if u.path or u.query or u.fragment or u.username is not None or u.password is not None:
         return False
-    if u.scheme == "https" and host == resolved.host:
+    if _matches_resolved_https_origin(u, resolved):
         return True
-    if not resolved.is_subdomain and u.scheme in ("http", "https") and _is_loopback_bind(host):
-        return True
-    return False
+    if not resolved.is_loopback:
+        return False
+    host = (u.hostname or "").lower().rstrip(".")
+    if u.scheme not in ("http", "https") or not _is_loopback_bind(host):
+        return False
+    hosts = handler.headers.get_all("Host") or []
+    if len(hosts) != 1:
+        return False
+    _, req_port = _parse_host_header(hosts[0])
+    default_port = 443 if u.scheme == "https" else 80
+    origin_port = u.port if u.port is not None else default_port
+    if req_port is not None:
+        return origin_port == req_port
+    return origin_port == int(config.get_setting("LISTEN_PORT"))
 
 
 def _valid_machine_origin(
@@ -137,7 +174,27 @@ def _valid_machine_origin(
         return True
     if origin_hdr.lower() == "null":
         return False
-    return origin_hdr.rstrip("/").lower() == resolved.base_url.lower()
+    try:
+        u = urllib.parse.urlsplit(origin_hdr)
+        _ = u.port
+    except ValueError:
+        return False
+    return _matches_resolved_https_origin(u, resolved)
+
+
+def _rightmost_untrusted_ip(header_values: List[str]) -> Optional[str]:
+    parts = [
+        p.strip()
+        for hdr in header_values
+        for p in hdr.split(",")
+        if p.strip()
+    ]
+    if not parts:
+        return None
+    for candidate in reversed(parts):
+        if not _is_loopback_bind(candidate):
+            return candidate[:64]
+    return parts[-1][:64]
 
 
 def _client_ip(handler: Any) -> str:
@@ -147,18 +204,14 @@ def _client_ip(handler: Any) -> str:
     if _is_loopback_bind(peer):
         client_ip_header = str(config.get_setting("CLIENT_IP_HEADER"))
         if client_ip_header:
-            hdr_val = (handler.headers.get(client_ip_header) or "").strip()
-            if hdr_val:
-                return hdr_val.split(",")[0].strip()[:64]
+            hdr_vals = handler.headers.get_all(client_ip_header) or []
+            picked = _rightmost_untrusted_ip(hdr_vals)
+            if picked:
+                return picked
         xff_headers = handler.headers.get_all("X-Forwarded-For") or []
-        parts = [
-            p.strip()
-            for hdr in xff_headers
-            for p in hdr.split(",")
-            if p.strip()
-        ]
-        if parts:
-            return parts[-1][:64]
+        picked_xff = _rightmost_untrusted_ip(xff_headers)
+        if picked_xff:
+            return picked_xff
     return peer or "unknown"
 
 
@@ -242,71 +295,6 @@ def _valid_csrf_token(
     payload = _csrf_payload(exp, nonce, cookie_val, client_id, redirect_uri, resource, scope)
     expect = hmac.new(key, payload, hashlib.sha256).hexdigest()
     return _ct_eq(sig, expect)
-
-
-def _prune_rate_buckets(buckets: Dict[str, List[float]], cutoff: float) -> None:
-    empty: List[str] = []
-    for k, times in buckets.items():
-        fresh = [t for t in times if t >= cutoff]
-        if fresh:
-            buckets[k] = fresh
-        else:
-            empty.append(k)
-    for k in empty:
-        del buckets[k]
-    while len(buckets) > config._RATE_MAX_BUCKETS:
-        oldest_key = min(buckets.items(), key=lambda kv: kv[1][-1])[0]
-        del buckets[oldest_key]
-
-
-def _auth_rate_limited(source_ip: str = "default") -> Tuple[bool, int]:
-    now = time.monotonic()
-    window = int(config.get_setting("AUTH_FAIL_WINDOW"))
-    max_fails = int(config.get_setting("AUTH_FAIL_MAX"))
-    cutoff = now - window
-    with _rate_lock:
-        _prune_rate_buckets(_auth_fails_by_ip, cutoff)
-        fails = _auth_fails_by_ip.get(source_ip, [])
-        if len(fails) >= max_fails:
-            retry_after = max(1, int(fails[0] + window - now))
-            return True, retry_after
-    return False, 0
-
-
-def _record_auth_fail(source_ip: str = "default") -> None:
-    now = time.monotonic()
-    window = int(config.get_setting("AUTH_FAIL_WINDOW"))
-    cutoff = now - window
-    with _rate_lock:
-        _prune_rate_buckets(_auth_fails_by_ip, cutoff)
-        bucket = _auth_fails_by_ip.setdefault(source_ip, [])
-        bucket.append(now)
-
-
-def _clear_auth_fails(source_ip: str = "default") -> None:
-    with _rate_lock:
-        _auth_fails_by_ip.pop(source_ip, None)
-
-
-def _check_dcr_rate(source_ip: str = "default") -> Tuple[bool, int]:
-    now = time.monotonic()
-    window = int(config.get_setting("DCR_WINDOW"))
-    max_per = int(config.get_setting("DCR_MAX_PER_WINDOW"))
-    max_global = int(config.get_setting("DCR_GLOBAL_MAX_PER_WINDOW"))
-    cutoff = now - window
-    with _rate_lock:
-        _dcr_times_global[:] = [t for t in _dcr_times_global if t >= cutoff]
-        if len(_dcr_times_global) >= max_global:
-            retry_after = max(1, int(_dcr_times_global[0] + window - now))
-            return False, retry_after
-        _prune_rate_buckets(_dcr_times_by_ip, cutoff)
-        bucket = _dcr_times_by_ip.get(source_ip, [])
-        if len(bucket) >= max_per:
-            retry_after = max(1, int(bucket[0] + window - now))
-            return False, retry_after
-        _dcr_times_by_ip.setdefault(source_ip, []).append(now)
-        _dcr_times_global.append(now)
-    return True, 0
 
 
 def _owner_cookie_value() -> str:

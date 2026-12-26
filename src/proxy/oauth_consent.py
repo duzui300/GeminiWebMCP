@@ -14,7 +14,7 @@ try:
 except ImportError:
     from ..common.net import ct_eq as _ct_eq  # type: ignore[no-redef]
 
-from . import config, origin as origin_mod, routing, security, store
+from . import config, consent_guard, origin as origin_mod, routing, security, store, target_binding
 
 
 def _esc(val: Optional[str]) -> str:
@@ -47,6 +47,7 @@ def _create_pending_request(
     challenge: str,
     method: str,
     state: str,
+    csrf_hash: str = "",
 ) -> str:
     new_id = config.resolve_attr("_new_id", store._new_id)
     request_id = new_id("mcp_req", 18)
@@ -64,7 +65,7 @@ def _create_pending_request(
             while len(pending_map) >= max_pending and evictable:
                 _, _, old_req_id = evictable.pop(0)
                 pending_map.pop(old_req_id, None)
-        pending_map[request_id] = {
+        pend_rec: Dict[str, Any] = {
             "request_id": request_id,
             "client_id": client_id,
             "client_name": cli_name,
@@ -72,15 +73,17 @@ def _create_pending_request(
             "redirect_host_trusted": trusted,
             "scope": norm_scope,
             "resource": route.resource,
-            "server_id": route.server_id,
             "code_challenge": challenge or None,
             "code_challenge_method": method,
             "state": state,
+            "csrf_hash": csrf_hash,
             "created_at": now,
             "expires_at": now + config.PENDING_TTL,
             "status": "pending",
             "redirect_url": None,
         }
+        target_binding.apply_target_binding(pend_rec, target_binding.target_binding_from_route(route))
+        pending_map[request_id] = pend_rec
         store._save_store(data)
     return request_id
 
@@ -196,22 +199,25 @@ def handle_authorize_form(
     if not security._valid_authorize_origin(handler, req_origin=resolved):
         return security._send_json(handler, 403, {"error": "forbidden_origin"})
     q = urllib.parse.parse_qs(parsed.query)
-    client_id = (q.get("client_id") or [""])[0]
-    redirect_uri = (q.get("redirect_uri") or [""])[0]
-    state = (q.get("state") or [""])[0]
-    raw_scope = (q.get("scope") or [""])[0]
-    challenge = (q.get("code_challenge") or [""])[0]
-    method = (q.get("code_challenge_method") or ["S256"])[0]
-    rtype = (q.get("response_type") or [""])[0]
-    resource = (q.get("resource") or [""])[0]
+    client_id, redirect_uri = (q.get("client_id") or [""])[0], (q.get("redirect_uri") or [""])[0]
+    state, raw_scope = (q.get("state") or [""])[0], (q.get("scope") or [""])[0]
+    challenge, method = (q.get("code_challenge") or [""])[0], (q.get("code_challenge_method") or ["S256"])[0]
+    rtype, resource = (q.get("response_type") or [""])[0], (q.get("resource") or [""])[0]
+    if not consent_guard.validate_authorize_query_lengths(
+        parsed.query, client_id=client_id, redirect_uri=redirect_uri, state=state,
+        raw_scope=raw_scope, challenge=challenge, method=method, rtype=rtype, resource=resource,
+    ):
+        return security._send_json(handler, 400, {"error": "invalid_request"})
     if rtype != "code" or not client_id or not redirect_uri:
         return security._send_json(handler, 400, {"error": "invalid_request"})
+    ok_rate, retry_after = security._check_authorize_rate(security._client_ip(handler))
+    if not ok_rate:
+        return security._send_json(
+            handler, 429, {"error": "too_many_requests"}, {"Retry-After": str(retry_after)}
+        )
     cli_redirects, cli_secret, cli_name = _lookup_client_for_authorize(client_id)
     if cli_redirects is None:
-        return security._send_json(handler, 400, {
-            "error": "invalid_client",
-            "error_description": "client is not registered",
-        })
+        return security._send_json(handler, 400, {"error": "invalid_client", "error_description": "client is not registered"})
     if redirect_uri not in cli_redirects:
         return security._send_json(handler, 400, {"error": "invalid_redirect_uri"})
     route = routing._resolve_target_resource(resource, origin=resolved)
@@ -222,23 +228,18 @@ def handle_authorize_form(
     if norm_scope is None:
         return security._send_json(handler, 400, {"error": "invalid_scope"})
     if challenge and method != "S256":
-        return security._send_json(handler, 400, {
-            "error": "invalid_request",
-            "error_description": "only S256 PKCE is supported",
-        })
+        return security._send_json(handler, 400, {"error": "invalid_request", "error_description": "only S256 PKCE is supported"})
     if not cli_secret and (not challenge or (method or "S256") != "S256"):
-        return security._send_json(handler, 400, {
-            "error": "invalid_request",
-            "error_description": "PKCE (S256) is required for public clients",
-        })
+        return security._send_json(handler, 400, {"error": "invalid_request", "error_description": "PKCE (S256) is required for public clients"})
     cookie_val = security._get_valid_owner_cookie(handler)
     trusted = routing._redirect_trusted(redirect_uri)
+    csrf = security._csrf_token(cookie_val, client_id, redirect_uri, route.resource, norm_scope)
     request_id = _create_pending_request(
         client_id=client_id, cli_name=cli_name, redirect_uri=redirect_uri,
         trusted=trusted, norm_scope=norm_scope, route=route,
         challenge=challenge, method=method, state=state,
+        csrf_hash=consent_guard.csrf_token_hash(csrf),
     )
-    csrf = security._csrf_token(cookie_val, client_id, redirect_uri, route.resource, norm_scope)
     page = _render_consent_page(
         cli_name=cli_name, client_id=client_id, redirect_uri=redirect_uri,
         state=state, norm_scope=norm_scope, challenge=challenge, method=method,
@@ -343,38 +344,47 @@ def _issue_approved_code(
     method: str,
     norm_scope: str,
     route: routing._McpRoute,
-) -> Tuple[Optional[str], Optional[Dict[str, str]]]:
+    csrf_token: str = "",
+    one_click: bool = False,
+) -> Tuple[Optional[str], int, Optional[Dict[str, str]]]:
     new_id = config.resolve_attr("_new_id", store._new_id)
     with store._lock, store.store_file_lock():
         data = store._load_store()
+        store._purge_expired(data)
         cli = data["clients"].get(client_id)
         if cli is None or redirect_uri not in cli.get("redirect_uris", []):
-            return None, {"error": "invalid_request"}
+            return None, 400, {"error": "invalid_request"}
         if challenge and method != "S256":
-            return None, {
-                "error": "invalid_request",
-                "error_description": "only S256 PKCE is supported",
-            }
+            return None, 400, {"error": "invalid_request", "error_description": "only S256 PKCE is supported"}
         if not (cli.get("secret") or "").strip() and not challenge:
-            return None, {
-                "error": "invalid_request",
-                "error_description": "PKCE (S256) is required for public clients",
-            }
+            return None, 400, {"error": "invalid_request", "error_description": "PKCE (S256) is required for public clients"}
+        resolved_req_id, p_status, p_err = consent_guard.verify_pending_for_submit(
+            data, request_id=request_id, csrf_token=csrf_token, one_click=one_click,
+            client_id=client_id, redirect_uri=redirect_uri, challenge=challenge,
+            method=method, norm_scope=norm_scope, route=route,
+        )
+        if p_err is not None:
+            return None, p_status, p_err
         code = new_id("mcp_code", 24)
-        data["codes"][code] = {
+        code_rec: Dict[str, Any] = {
             "client_id": client_id, "redirect_uri": redirect_uri,
             "challenge": challenge or None, "method": method, "scope": norm_scope,
-            "resource": route.resource, "server_id": route.server_id,
-            "exp": time.time() + config.CODE_TTL,
+            "resource": route.resource, "exp": time.time() + config.CODE_TTL,
         }
+        target_binding.apply_target_binding(code_rec, target_binding.target_binding_from_route(route))
+        data["codes"][code] = code_rec
         dest = redirect_uri + ("&" if "?" in redirect_uri else "?") + urllib.parse.urlencode(
             {"code": code, "state": state} if state else {"code": code}
         )
-        if request_id and request_id in data.get("pending", {}):
-            data["pending"][request_id]["status"] = "approved"
-            data["pending"][request_id]["redirect_url"] = dest
+        if resolved_req_id and resolved_req_id in data.get("pending", {}):
+            data["pending"][resolved_req_id]["status"] = "approved"
+            data["pending"][resolved_req_id]["redirect_url"] = dest
+            data["pending"][resolved_req_id]["expires_at"] = max(
+                float(data["pending"][resolved_req_id].get("expires_at", 0)),
+                time.time() + config.CSRF_TTL,
+            )
         store._save_store(data)
-    return dest, None
+    return dest, 0, None
 
 
 def handle_authorize_submit(
@@ -387,9 +397,8 @@ def handle_authorize_submit(
         return security._send_json(handler, 403, {"error": "forbidden_origin"})
     raw, err = handler._body(max_bytes=int(config.get_setting("FORM_MAX_BYTES")))
     if raw is None:
-        return security._send_json(
-            handler, err, {"error": "too_large" if err == 413 else "invalid_request"}
-        )
+        err_code = "too_large" if err == 413 else ("request_timeout" if err == 408 else "invalid_request")
+        return security._send_json(handler, err, {"error": err_code})
     form = urllib.parse.parse_qs(raw.decode("utf-8", errors="replace"))
     g: Callable[[str], str] = lambda k: (form.get(k) or [""])[0]
     client_id, redirect_uri, state = g("client_id"), g("redirect_uri"), g("state")
@@ -410,13 +419,14 @@ def handle_authorize_submit(
     )
     if one_click is None:
         return
-    dest, err_payload = _issue_approved_code(
+    dest, err_status, err_payload = _issue_approved_code(
         client_id=client_id, redirect_uri=redirect_uri, state=state,
         request_id=request_id, challenge=challenge, method=method,
         norm_scope=norm_scope, route=route,
+        csrf_token=g("csrf_token"), one_click=one_click,
     )
     if dest is None:
-        return security._send_json(handler, 400, err_payload)
+        return security._send_json(handler, err_status or 400, err_payload)
     security._log(
         f"{handler.address_string()} approved client={client_id} "
         f"redirect_host={routing._redirect_host(redirect_uri)} "

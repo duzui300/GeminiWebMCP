@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import json
 import re
 import time
 import urllib.parse
@@ -25,7 +24,7 @@ try:
 except ImportError:
     from ..common.net import ct_eq as _ct_eq  # type: ignore[no-redef]
 
-from . import config, origin as origin_mod, store
+from . import config, origin as origin_mod, store, target_binding
 
 _RegistryError: Type[Exception] = (
     _registry_mod.RegistryError if _registry_mod is not None else RuntimeError
@@ -51,7 +50,10 @@ _FallbackRegistrySnapshot = origin_mod._FallbackRegistrySnapshot
 
 
 class _McpRoute:
-    __slots__ = ("server_id", "is_default", "resource", "metadata_url", "upstream_path", "scopes")
+    __slots__ = (
+        "server_id", "is_default", "resource", "metadata_url",
+        "upstream_path", "scopes", "target_kind", "target_members",
+    )
 
     def __init__(
         self,
@@ -61,6 +63,8 @@ class _McpRoute:
         metadata_url: str,
         upstream_path: str,
         scopes: Sequence[str],
+        target_kind: str = "server",
+        target_members: Optional[Sequence[str]] = None,
     ) -> None:
         self.server_id: str = server_id
         self.is_default: bool = is_default
@@ -68,6 +72,13 @@ class _McpRoute:
         self.metadata_url: str = metadata_url
         self.upstream_path: str = upstream_path
         self.scopes: Tuple[str, ...] = tuple(scopes)
+        self.target_kind: str = target_kind
+        if target_members is not None:
+            self.target_members: Tuple[str, ...] = tuple(sorted(set(target_members)))
+        elif target_kind == "server" and server_id:
+            self.target_members = (server_id,)
+        else:
+            self.target_members = ()
 
 
 def _is_valid_server_id(server_id: Any) -> bool:
@@ -90,26 +101,29 @@ def _resolve_primary_mcp_route(
     base_url: str,
     res_url: str,
 ) -> Tuple[Optional[_McpRoute], Optional[str]]:
-    upstream_cfg = str(config.get_setting("UPSTREAM_PATH"))
+    upstream_cfg = str(config.get_setting("UPSTREAM_PATH") or "/mcp")
     if path == "/mcp":
         snap = _load_registry_readonly()
         if origin_mod.is_aggregate_mode_active(snap):
+            members = tuple(sorted(spec.id for spec in snap.list_enabled_servers()))
             return _McpRoute(
-                server_id="aggregate",
-                is_default=True,
-                resource=res_url,
+                server_id="aggregate", is_default=True, resource=res_url,
                 metadata_url=f"{base_url}/.well-known/oauth-protected-resource",
-                upstream_path="/mcp",
+                upstream_path=target_binding.join_upstream_path(upstream_cfg),
                 scopes=origin_mod.union_enabled_scopes(snap),
+                target_kind="aggregate", target_members=members,
             ), None
         spec = snap.get_default_server()
-        upstream_path = (
-            upstream_cfg if (snap.synthetic or upstream_cfg != "/mcp") else f"/mcp/{spec.id}"
+        up = (
+            target_binding.join_upstream_path(upstream_cfg)
+            if snap.synthetic
+            else target_binding.join_upstream_path(upstream_cfg, spec.id)
         )
         return _McpRoute(
             server_id=spec.id, is_default=True, resource=res_url,
             metadata_url=f"{base_url}/.well-known/oauth-protected-resource",
-            upstream_path=upstream_path, scopes=spec.auth.scopes,
+            upstream_path=up, scopes=spec.auth.scopes,
+            target_kind="server", target_members=(spec.id,),
         ), None
     if path.startswith("/mcp/"):
         server_id = path[len("/mcp/"):]
@@ -123,14 +137,16 @@ def _resolve_primary_mcp_route(
             return _McpRoute(
                 server_id=spec.id, is_default=False, resource=f"{base_url}/mcp/{spec.id}",
                 metadata_url=f"{base_url}/.well-known/oauth-protected-resource/mcp/{spec.id}",
-                upstream_path=f"/mcp/{spec.id}", scopes=spec.auth.scopes,
+                upstream_path=target_binding.join_upstream_path(upstream_cfg, spec.id),
+                scopes=spec.auth.scopes, target_kind="server", target_members=(spec.id,),
             ), None
-        b_scopes, b_reason = origin_mod.resolve_bundle(snap, server_id)
+        b_scopes, b_members, b_reason = origin_mod.resolve_bundle_with_members(snap, server_id)
         if b_scopes is not None:
             return _McpRoute(
                 server_id=server_id, is_default=False, resource=f"{base_url}/mcp/{server_id}",
                 metadata_url=f"{base_url}/.well-known/oauth-protected-resource/mcp/{server_id}",
-                upstream_path=f"/mcp/{server_id}", scopes=b_scopes,
+                upstream_path=target_binding.join_upstream_path(upstream_cfg, server_id),
+                scopes=b_scopes, target_kind="bundle", target_members=b_members,
             ), None
         return None, b_reason or "unknown_server"
     return None, None
@@ -143,13 +159,15 @@ def _resolve_mcp_route_with_reason(
     """Resolve /mcp or /mcp/<id> to (_McpRoute, None) or (None, failure_reason)."""
     if origin is not None and origin.is_subdomain:
         if path == "/mcp" and origin.server_id and origin.upstream_path:
+            t_kind = "bundle" if origin.is_bundle else "server"
+            t_members = origin.target_members if origin.target_members is not None else (origin.server_id,)
             return _McpRoute(
-                server_id=origin.server_id,
-                is_default=True,
+                server_id=origin.server_id, is_default=True,
                 resource=origin.default_resource,
                 metadata_url=f"{origin.base_url}/.well-known/oauth-protected-resource",
                 upstream_path=origin.upstream_path,
                 scopes=origin.scopes or config.SCOPES,
+                target_kind=t_kind, target_members=t_members,
             ), None
         if path.startswith("/mcp/"):
             return None, "cross_server_not_allowed"
@@ -246,6 +264,14 @@ def _all_supported_scopes() -> List[str]:
                 if s not in seen:
                     seen.add(s)
                     scopes.append(s)
+        bundles = getattr(snap, "bundles", None) or {}
+        if isinstance(bundles, dict) or hasattr(bundles, "keys"):
+            for bid in bundles:
+                b_scopes, _ = origin_mod.resolve_bundle(snap, str(bid))
+                for s in (b_scopes or ()):
+                    if s not in seen:
+                        seen.add(s)
+                        scopes.append(s)
     except _RegistryError:
         pass
     return scopes
@@ -342,6 +368,7 @@ def _check_mcp_auth(
     handler: Any,
     expected_resource: Optional[str] = None,
     allowed_scopes: Optional[Sequence[str]] = None,
+    expected_route: Optional[_McpRoute] = None,
 ) -> Tuple[bool, Optional[str], Set[str], Optional[str]]:
     """Return (ok, client_id_or_master, scopes_set, failure_reason)."""
     token = _bearer_from_headers(handler.headers)
@@ -357,9 +384,7 @@ def _check_mcp_auth(
     except FileNotFoundError:
         master = ""
     if master and _ct_eq(token, master):
-        master_scopes = set(config.SCOPES)
-        if allowed_scopes:
-            master_scopes |= set(allowed_scopes)
+        master_scopes = set(config.SCOPES) | (set(allowed_scopes) if allowed_scopes else set())
         return True, "master", master_scopes, None
     with store._lock:
         data = store._load_store_readonly()
@@ -370,79 +395,14 @@ def _check_mcp_auth(
             return False, None, set(), "token_expired"
         if store._record_resource(rec) != target_resource:
             return False, None, set(), "wrong_resource"
+        if expected_route is not None and not target_binding.record_matches_route(rec, expected_route):
+            return False, None, set(), "wrong_resource"
         return (
-            True,
-            rec.get("client_id", "?"),
-            _parse_scopes(rec.get("scope", ""), allowed_scopes=allowed_scopes),
-            None,
+            True, rec.get("client_id", "?"),
+            _parse_scopes(rec.get("scope", ""), allowed_scopes=allowed_scopes), None,
         )
 
 
-def _has_non_identity_encoding(headers: Any) -> bool:
-    if headers is None:
-        return False
-    if hasattr(headers, "get_all"):
-        ce_vals = headers.get_all("Content-Encoding") or []
-    else:
-        ce_vals = [
-            v for k, v in headers.items()
-            if isinstance(k, str) and k.lower() == "content-encoding"
-        ]
-    encodings = [
-        tok.strip().lower()
-        for hdr in ce_vals
-        for tok in str(hdr).split(",")
-        if tok.strip()
-    ]
-    return any(enc != "identity" for enc in encodings)
-
-
-def _check_jsonrpc_read_only(body_bytes: bytes) -> Optional[str]:
-    if not body_bytes:
-        return None
-    try:
-        payload = json.loads(body_bytes.decode("utf-8-sig"))
-    except (ValueError, UnicodeDecodeError, RecursionError):
-        return "mcp:write"
-    if isinstance(payload, dict):
-        messages = [payload]
-    elif isinstance(payload, list):
-        messages = payload
-    else:
-        return "mcp:write"
-    for msg in messages:
-        if not isinstance(msg, dict):
-            return "mcp:write"
-        if "method" not in msg:
-            continue
-        rpc_method = msg["method"]
-        if not isinstance(rpc_method, str) or rpc_method not in config.MCP_READ_ONLY_METHODS:
-            return "mcp:write"
-    return None
-
-
-def _mcp_scope_error(
-    method: str,
-    body_bytes: bytes,
-    scopes: Set[str],
-    headers: Any = None,
-    allowed_scopes: Optional[Sequence[str]] = None,
-) -> Optional[str]:
-    """Return required scope string if scopes are insufficient, else None."""
-    if allowed_scopes is not None:
-        allowed_set = set(allowed_scopes)
-        if not (allowed_set & {"mcp:read", "mcp:write"}):
-            if not (scopes & allowed_set):
-                return allowed_scopes[0] if allowed_scopes else "mcp:read"
-            return None
-    if not scopes or not (scopes & {"mcp:read", "mcp:write"}):
-        return "mcp:read"
-    if method in ("GET", "HEAD"):
-        return None
-    if method != "POST":
-        return None if "mcp:write" in scopes else "mcp:write"
-    if "mcp:write" in scopes:
-        return None
-    if _has_non_identity_encoding(headers):
-        return "mcp:write"
-    return _check_jsonrpc_read_only(body_bytes)
+_has_non_identity_encoding = target_binding._has_non_identity_encoding
+_check_jsonrpc_read_only = target_binding._check_jsonrpc_read_only
+_mcp_scope_error = target_binding._mcp_scope_error
