@@ -14,57 +14,32 @@ from typing import Any, Callable, Dict, FrozenSet, List, Mapping, Optional, Sequ
 try:
     import registry as mcp_registry
 except ImportError:
-    try:
-        from .. import registry as mcp_registry  # type: ignore[no-redef]
-    except ImportError:
-        mcp_registry = None
+    mcp_registry = None  # type: ignore[assignment]
 
-try:
-    from common.env import (
-        env_float as _env_float,
-        env_int as _env_int,
-        resolve_conf_dir as _common_resolve_conf_dir,
-    )
-    from common.files import (
-        ensure_secret_file as _common_ensure_secret_file,
-        write_secret_file as _write_secret_file,
-    )
-    from common.logging import (
-        LogRingBuffer,
-        _RotatingLogStream,
-        escape_control_chars as _escape_control_chars,
-        redact_log_secrets as _redact_log_secrets,
-        sanitize_log_message as _common_sanitize_log_message,
-    )
-    from common.net import (
-        ct_eq as _ct_eq,
-        is_loopback_host as _is_loopback_bind,
-        is_loopback_host_header as _common_is_loopback_host_header,
-        validate_bind_host as _common_validate_bind_host,
-    )
-except ImportError:
-    from ..common.env import (  # type: ignore[no-redef]
-        env_float as _env_float,
-        env_int as _env_int,
-        resolve_conf_dir as _common_resolve_conf_dir,
-    )
-    from ..common.files import (  # type: ignore[no-redef]
-        ensure_secret_file as _common_ensure_secret_file,
-        write_secret_file as _write_secret_file,
-    )
-    from ..common.logging import (  # type: ignore[no-redef]
-        LogRingBuffer,
-        _RotatingLogStream,
-        escape_control_chars as _escape_control_chars,
-        redact_log_secrets as _redact_log_secrets,
-        sanitize_log_message as _common_sanitize_log_message,
-    )
-    from ..common.net import (  # type: ignore[no-redef]
-        ct_eq as _ct_eq,
-        is_loopback_host as _is_loopback_bind,
-        is_loopback_host_header as _common_is_loopback_host_header,
-        validate_bind_host as _common_validate_bind_host,
-    )
+from common.aggregate import normalize_aggregate_mode_value as _normalize_aggregate_mode
+from common.env import (
+    env_float as _env_float,
+    env_int as _env_int,
+    resolve_conf_dir as _common_resolve_conf_dir,
+)
+from common.files import (
+    ensure_secret_file as _common_ensure_secret_file,
+    write_secret_file as _write_secret_file,
+)
+from common.logging import (
+    LogRingBuffer,
+    RotatingLogStream,
+    escape_control_chars as _escape_control_chars,
+    redact_log_secrets as _redact_log_secrets,
+    sanitize_log_message as _common_sanitize_log_message,
+)
+_RotatingLogStream = RotatingLogStream
+from common.net import (
+    ct_eq as _ct_eq,
+    is_loopback_host as _is_loopback_bind,
+    is_loopback_host_header as _common_is_loopback_host_header,
+    validate_bind_host as _common_validate_bind_host,
+)
 
 LOG_RING_MAX_ENTRIES = 500
 LOG_RING_MAX_CHARS = 2048
@@ -155,8 +130,7 @@ class BridgeConfig:
         max_sse_streams = _env_int(
             "MCP_MAX_SSE_STREAMS", 16, minimum=1, maximum=max(1, max_connections - 1), env=src
         )
-        raw_agg = src.get("MCP_AGGREGATE_MODE", "").strip().lower()
-        agg_mode = raw_agg if raw_agg in ("auto", "default", "aggregated") else None
+        agg_mode = _normalize_aggregate_mode(src.get("MCP_AGGREGATE_MODE"))
         raw_sep = src.get("MCP_TOOL_SEPARATOR", "").strip()
         tool_sep = raw_sep if raw_sep else "__"
         return cls(
@@ -215,6 +189,12 @@ def register_facade(mod: Any) -> None:
 def get_default_config() -> BridgeConfig:
     """Return the process-default BridgeConfig loaded from environment variables."""
     return _DEFAULT_CONFIG
+
+
+def set_default_config(cfg: BridgeConfig) -> None:
+    """Update the process-default BridgeConfig (used by src/bridge.py startup)."""
+    global _DEFAULT_CONFIG
+    _DEFAULT_CONFIG = cfg
 
 
 def get_facade_attr(name: str, default: Any) -> Any:
@@ -380,6 +360,7 @@ __all__ = [
     "LOG_RING_MAX_CHARS",
     "LOG_RING_MAX_ENTRIES",
     "LogRingBuffer",
+    "RotatingLogStream",
     "_RotatingLogStream",
     "_ct_eq",
     "_ensure_bridge_token",
@@ -402,5 +383,6 @@ __all__ = [
     "mcp_registry",
     "register_facade",
     "resolve_cfg_value",
+    "set_default_config",
     "summarize_jsonrpc_messages",
 ]

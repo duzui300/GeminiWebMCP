@@ -13,6 +13,7 @@ import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 REGISTRY_SCRIPT = ROOT / "src" / "registry.py"
+REGISTRY_PKG_DIR = ROOT / "src" / "registry_pkg"
 COMMON_PKG_DIR = ROOT / "src" / "common"
 SYSTEMD_INSTALLER = ROOT / "deploy" / "systemd" / "install.sh"
 LAUNCHD_INSTALLER = ROOT / "deploy" / "launchd" / "install.sh"
@@ -210,8 +211,13 @@ class PosixInstallerRuntimeHintsTests(unittest.TestCase):
             _write_file(src_dir / "bridge.py", "print('bridge')\n")
             _write_file(src_dir / "server.py", "print('server')\n")
             _write_file(src_dir / "admin.py", "print('admin')\n")
-            # Copy the real registry.py and common/ package so we can execute the hinted command
+            # Copy the real registry.py, registry_pkg/, and common/ package so we can execute the hinted command
             shutil.copy2(REGISTRY_SCRIPT, src_dir / "registry.py")
+            shutil.copytree(
+                REGISTRY_PKG_DIR,
+                src_dir / "registry_pkg",
+                ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
+            )
             shutil.copytree(
                 COMMON_PKG_DIR,
                 src_dir / "common",
@@ -258,7 +264,8 @@ class PosixInstallerRuntimeHintsTests(unittest.TestCase):
             self.assertIn("https://my-host.tailnet.ts.net/mcp", res.stdout)
             self.assertIn(f"http://127.0.0.1:{expected_admin_port}", res.stdout)
             self.assertIn(str(conf_dir / "owner_code"), res.stdout)
-            self.assertIn(f'"{installed_registry}" snippets', res.stdout)
+            self.assertIn(f'"{installed_registry}" snippets --conf-dir', res.stdout)
+            self.assertIn(str(conf_dir), res.stdout)
 
             combined = res.stdout + "\n" + res.stderr
             for name, val in sentinel_secrets.items():

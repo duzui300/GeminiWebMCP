@@ -18,6 +18,7 @@ GeminiWebMCP runs **three** independent localhost-only Python HTTP services:
 
 Supporting CLIs and modules:
 - `src/registry.py` — Shared multi-MCP server registry (`mcp_servers.json`), schema validation, Claude/Cursor import, and client snippet generation (`list`, `validate`, `import`, `snippets`).
+- Proxy OAuth internals are split across `proxy/oauth*.py` / `proxy/consent_guard.py` / `proxy/internal_api.py`; `proxy/oauth_approval.py` is the single authorization-code issuance path shared by browser and Admin GUI approvals, and `oauth_clients.py` handles DCR client eviction/auto-restore.
 - `src/doctor.py` — Read-only, secret-safe cross-OS diagnostics CLI across all three services and multi-MCP readiness.
 - `src/approve_latest.py` / `src/approve_redirect.py` — Local CLI OAuth approval helpers.
 - `deploy/systemd/`, `deploy/launchd/`, `deploy/windows/` — OS service installers and launchers.
@@ -66,11 +67,23 @@ python3 src/doctor.py --local-only --json
 # 4. Validate multi-MCP registry (if mcp_servers.json is present)
 python3 src/registry.py validate --json
 
-# 5. End-to-end 14-step OAuth + MCP + pool verification against a running local pair
+# 5. End-to-end 16-step OAuth + MCP + pool verification against a running local pair
 python3 tests/flow_test.py http://127.0.0.1:8020
 ```
 
-All daemon and helper entrypoints (`src/bridge.py`, `src/server.py`, `src/admin.py`, `src/registry.py`, `src/doctor.py`, `src/approve_latest.py`, `src/approve_redirect.py`) support `--help` and `--json` without mutating config files.
+CLI behavior across all 7 entrypoints (`--help` is read-only and exits 0 on every script):
+- **Read-only config/diagnostics (zero side effects, no files created or sockets bound)**:
+  - `src/bridge.py --check-config [--conf-dir <path>] [--json]`
+  - `src/server.py --check-config [--conf-dir <path>] [--json]`
+  - `src/admin.py --check-config [--conf-dir <path>] [--json]`
+  - `src/doctor.py [--local-only] [--conf-dir <path>] [--json]`
+  - `src/registry.py list|validate|snippets [--conf-dir <path>] [--json]` and `src/registry.py import <file> --dry-run [--conf-dir <path>] [--json]`
+- **Daemon startup (binds sockets, creates runtime files/secrets, and blocks; do NOT invoke without `--check-config` expecting a read-only check even when passing `--json`)**:
+  - `src/bridge.py`, `src/server.py`, `src/admin.py` (all accept `[--conf-dir <path>]`)
+- **Mutating / blocking helpers** (support `--help`, `[--conf-dir <path>]`, and `--json` output formatting, but perform side effects or block during normal execution):
+  - `src/registry.py import <file> [--conf-dir <path>] [--json]` (without `--dry-run`): mutates `mcp_servers.json`.
+  - `src/approve_latest.py [--conf-dir <path>] [--json]`: **mutating** — submits `POST /oauth/authorize` to approve the latest pending OAuth request on the local proxy.
+  - `src/approve_redirect.py [--conf-dir <path>] [--json]`: **blocking** — binds a loopback HTTP server and blocks until the one-shot URL is fetched or the TTL expires.
 
 ---
 
@@ -110,8 +123,8 @@ When testing live service changes (especially while connected over an active MCP
 | `GET` | `/.well-known/oauth-authorization-server` | Public (`Host` checked) | RFC 8414 OAuth 2.0 Authorization Server Metadata. |
 | `GET` | `/.well-known/openid-configuration` | Public (`Host` checked) | OIDC discovery alias returning the same authorization server metadata. |
 | `POST` | `/oauth/register` | Public DCR (rate-limited, JSON, no foreign `Origin`) | RFC 7591 Dynamic Client Registration. |
-| `GET`, `POST` | `/oauth/authorize` | Owner `owner_code` or signed `mcp_owner` cookie + CSRF | Renders/submits owner approval page and issues PKCE authorization code. |
-| `GET` | `/oauth/authorize/status` | Valid pending `request_id` | Polls pending authorization approval status (used when approved via Admin GUI). |
+| `GET`, `POST` | `/oauth/authorize` | Owner `owner_code` or signed `mcp_owner` cookie + CSRF | Renders/submits owner approval page and issues PKCE authorization code. Consent HTML polls `/oauth/authorize/status` and auto-redirects after browser or Admin GUI approval; browser POST replay on an approved pending is idempotent. Auto-restores a lost cached `mcp_cli_*` registration for valid PKCE S256 requests, else returns `invalid_client` with `reregister_required`. |
+| `GET` | `/oauth/authorize/status` | Valid pending `request_id` | Polls pending authorization approval status; polled by the browser consent page and usable for Admin-GUI-approved requests. |
 | `POST` | `/oauth/token` | Registered client auth + PKCE S256 (no foreign `Origin`) | Exchanges `authorization_code` or `refresh_token` for Bearer tokens. |
 | `GET`, `POST`, `DELETE`, `HEAD`, `OPTIONS` | `/mcp` | Bearer token + scope (`mcp:read` / `mcp:write`) | Primary MCP endpoint: aggregated `/mcp`, default server, or subdomain `host_alias` target. |
 | `GET`, `POST`, `DELETE`, `HEAD`, `OPTIONS` | `/mcp/<id>` | Bearer token + scope (`mcp:read` / `mcp:write`) | Named server or virtual bundle endpoint (rejected on subdomain origins). |
@@ -161,8 +174,10 @@ All Admin requests require a single loopback `Host` header and reject forwarding
 | `POST` | `/api/servers/reload` | Cookie + CSRF | Triggers bridge `POST /internal/reload` to apply registry changes. |
 | `PUT`, `DELETE` | `/api/servers/<id>` | Cookie + CSRF | Updates or deletes a registered server (preserves masked `env` values when unchanged). |
 | `GET` | `/api/servers/<id>/snippets` | Cookie | Generates copy-ready client connection snippets for `<id>`. |
+| `GET` | `/api/aggregated/snippets` | Cookie | Generates copy-ready client connection snippets for the aggregated `/mcp` endpoint. |
 | `GET`, `POST` | `/api/bundles` | Cookie (+ CSRF on `POST`) | Lists or creates virtual bundles in `mcp_servers.json`. |
 | `PUT`, `DELETE` | `/api/bundles/<id>` | Cookie + CSRF | Updates or deletes a virtual bundle. |
+| `GET` | `/api/bundles/<id>/snippets` | Cookie | Generates copy-ready client connection snippets for virtual bundle `<id>`. |
 | `GET` | `/api/oauth/state` | Cookie | Proxies sanitized OAuth state from proxy `GET /internal/oauth/state`. |
 | `POST` | `/api/oauth/pending/<id>/approve` | Cookie + CSRF | Approves a pending OAuth request via proxy internal API. |
 | `POST` | `/api/oauth/pending/<id>/deny` | Cookie + CSRF | Denies a pending OAuth request via proxy internal API. |

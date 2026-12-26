@@ -276,6 +276,24 @@ jobs:
           print(f"Stdlib-only check OK: {len(targets)} files")
           PY
 
+      - name: Type check (mypy src/)
+        run: |
+          python -m pip install --no-cache-dir mypy
+          mypy src/
+
+      - name: Admin UI JS syntax check (node --check)
+        shell: bash
+        run: |
+          set -euo pipefail
+          for f in src/admin_static/app.js src/admin_static/js/*.js; do
+            node --input-type=module --check < "$f"
+          done
+          echo "node --input-type=module --check OK"
+
+      - name: Admin UI JS unit tests (node --test)
+        shell: bash
+        run: node --test tests/js/*.test.mjs
+
       - name: Unit and regression tests
         run: python -m unittest discover -s tests -p "test_*.py" -v
 
@@ -309,26 +327,48 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          mkdir -p "$HOME/.config/mcp-auth-proxy"
+          python3 - <<'PY'
+          import copy, json, os, sys
+          sys.path.insert(0, "src")
+          import registry
+          data = registry.synthesize_default_snapshot().to_dict()
+          sec = copy.deepcopy(data["servers"]["default"])
+          sec["description"] = "Secondary CI Desktop Commander MCP server"
+          data["servers"]["secondary"] = sec
+          out = os.path.join(os.path.expanduser("~"), ".config", "mcp-auth-proxy", "mcp_servers.json")
+          with open(out, "w", encoding="utf-8") as fh:
+              json.dump(data, fh, indent=2)
+          PY
+
           PYTHONUNBUFFERED=1 python3 src/bridge.py > /tmp/bridge.log 2>&1 &
           BRIDGE_PID=$!
           for i in $(seq 1 30); do
             if [ -s "$HOME/.config/mcp-auth-proxy/bridge_token" ]; then break; fi
             sleep 0.2
           done
-          MCP_PUBLIC_HOST=ci.example.ts.net python3 src/server.py > /tmp/proxy.log 2>&1 &
+          MCP_PUBLIC_HOST=ci.example.ts.net MCP_REFRESH_ROTATE=1 python3 src/server.py > /tmp/proxy.log 2>&1 &
           PROXY_PID=$!
-          trap 'kill $PROXY_PID $BRIDGE_PID 2>/dev/null || true' EXIT
+          PYTHONUNBUFFERED=1 python3 src/admin.py > /tmp/admin.log 2>&1 &
+          ADMIN_PID=$!
+          trap 'kill $ADMIN_PID $PROXY_PID $BRIDGE_PID 2>/dev/null || true' EXIT
 
           for i in $(seq 1 60); do
-            if curl -sf http://127.0.0.1:8020/healthz >/dev/null && curl -sf http://127.0.0.1:8010/healthz >/dev/null; then
+            if curl -sf http://127.0.0.1:8020/healthz >/dev/null \
+              && curl -sf http://127.0.0.1:8010/healthz >/dev/null \
+              && curl -sf http://127.0.0.1:8030/api/health >/dev/null; then
               break
             fi
             sleep 1
           done
 
-          if ! python3 tests/flow_test.py http://127.0.0.1:8020; then
+          if ! python3 tests/flow_test.py http://127.0.0.1:8020 \
+            --extra-mcp-paths /mcp/default,/mcp/secondary \
+            --refresh-rotate \
+            --admin-url http://127.0.0.1:8030; then
             echo "=== bridge.log ===" && cat /tmp/bridge.log
             echo "=== proxy.log ===" && cat /tmp/proxy.log
+            echo "=== admin.log ===" && cat /tmp/admin.log
             exit 1
           fi
 
@@ -359,10 +399,14 @@ jobs:
           Copy-Item -Force deploy\windows\run-service.pyw (Join-Path $ServiceDir "run-service.pyw")
           Copy-Item -Force deploy\windows\start-bridge.ps1 (Join-Path $ServiceDir "start-bridge.ps1")
           Copy-Item -Force deploy\windows\start-proxy.ps1 (Join-Path $ServiceDir "start-proxy.ps1")
+          Copy-Item -Force deploy\windows\start-admin.ps1 (Join-Path $ServiceDir "start-admin.ps1")
           [System.IO.File]::WriteAllText((Join-Path $ConfDir "public_host"), "ci.example.ts.net", [System.Text.UTF8Encoding]::new($false))
 
+          python -c "import copy, json, os, sys; sys.path.insert(0, 'src'); import registry; d = registry.synthesize_default_snapshot().to_dict(); s = copy.deepcopy(d['servers']['default']); s['description'] = 'Secondary CI Desktop Commander MCP server'; d['servers']['secondary'] = s; open(os.path.join(os.path.expanduser('~'), '.config', 'mcp-auth-proxy', 'mcp_servers.json'), 'w', encoding='utf-8').write(json.dumps(d, indent=2))"
+
           $bridge = Start-Process python -ArgumentList (Join-Path $ServiceDir "run-service.pyw"),"bridge" -PassThru -NoNewWindow
-          $proxy = Start-Process python -ArgumentList (Join-Path $ServiceDir "run-service.pyw"),"proxy" -PassThru -NoNewWindow
+          $proxy = Start-Process python -ArgumentList (Join-Path $ServiceDir "run-service.pyw"),"proxy","--env","MCP_REFRESH_ROTATE=1" -PassThru -NoNewWindow
+          $admin = Start-Process python -ArgumentList (Join-Path $ServiceDir "run-service.pyw"),"admin" -PassThru -NoNewWindow
 
           try {
             $ready = $false
@@ -370,28 +414,32 @@ jobs:
               try {
                 $h = Invoke-RestMethod http://127.0.0.1:8020/healthz -TimeoutSec 2
                 $b = Invoke-RestMethod http://127.0.0.1:8010/healthz -TimeoutSec 2
-                if ($h -eq "ok" -and $b.ok -eq $true) { $ready = $true; break }
+                $a = Invoke-RestMethod http://127.0.0.1:8030/api/health -TimeoutSec 2
+                if ($h -eq "ok" -and $b.ok -eq $true -and $a.ok -eq $true) { $ready = $true; break }
               } catch {}
               Start-Sleep -Seconds 1
             }
             if (-not $ready) {
               if (Test-Path (Join-Path $ConfDir "bridge.log")) { Write-Host "=== bridge.log ==="; Get-Content (Join-Path $ConfDir "bridge.log") }
               if (Test-Path (Join-Path $ConfDir "proxy.log")) { Write-Host "=== proxy.log ==="; Get-Content (Join-Path $ConfDir "proxy.log") }
+              if (Test-Path (Join-Path $ConfDir "admin.log")) { Write-Host "=== admin.log ==="; Get-Content (Join-Path $ConfDir "admin.log") }
               throw "Services did not become ready in time"
             }
 
-            python tests\flow_test.py http://127.0.0.1:8020
+            python tests\flow_test.py http://127.0.0.1:8020 --extra-mcp-paths /mcp/default,/mcp/secondary --refresh-rotate --admin-url http://127.0.0.1:8030
             if ($LASTEXITCODE -ne 0) {
               if (Test-Path (Join-Path $ConfDir "bridge.log")) { Write-Host "=== bridge.log ==="; Get-Content (Join-Path $ConfDir "bridge.log") }
               if (Test-Path (Join-Path $ConfDir "proxy.log")) { Write-Host "=== proxy.log ==="; Get-Content (Join-Path $ConfDir "proxy.log") }
+              if (Test-Path (Join-Path $ConfDir "admin.log")) { Write-Host "=== admin.log ==="; Get-Content (Join-Path $ConfDir "admin.log") }
               exit $LASTEXITCODE
             }
           } finally {
+            if ($admin -and -not $admin.HasExited) { Stop-Process -Id $admin.Id -Force -ErrorAction SilentlyContinue }
             if ($proxy -and -not $proxy.HasExited) { Stop-Process -Id $proxy.Id -Force -ErrorAction SilentlyContinue }
             if ($bridge -and -not $bridge.HasExited) { Stop-Process -Id $bridge.Id -Force -ErrorAction SilentlyContinue }
           }
 
           # Verify Scheduled Task registration & uninstallation
           powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\deploy\windows\install-tasks.ps1 -PublicHost ci.example.ts.net -NoStart
-          Get-ScheduledTask -TaskName DesktopCommanderBridge, McpAuthProxy | Format-Table TaskName, State
+          Get-ScheduledTask -TaskName DesktopCommanderBridge, McpAuthProxy, McpAdminGui | Format-Table TaskName, State
           powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\deploy\windows\uninstall-tasks.ps1

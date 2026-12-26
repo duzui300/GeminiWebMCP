@@ -965,7 +965,15 @@ def main(argv=None):
         def _step_admin_check():
             st, _, body = req("GET", admin_url + "/", timeout=10)
             assert st == 200, f"GET {admin_url}/ -> {st}: {body[:200]}"
-            return f"admin UI reachable ({admin_url})"
+            st_h, _, h_body = req("GET", admin_url + "/api/health", timeout=10)
+            assert st_h == 200, f"GET {admin_url}/api/health -> {st_h}: {h_body[:200]}"
+            h_data = json.loads(h_body)
+            assert h_data.get("ok") is True, f"unexpected /api/health payload: {h_data!r}"
+            st_js, _, js_body = req("GET", admin_url + "/static/app.js", timeout=10)
+            assert st_js == 200 and "import" in js_body, (
+                f"GET {admin_url}/static/app.js -> {st_js}"
+            )
+            return f"admin UI /, /api/health, /static/app.js ok ({admin_url})"
 
         runner.run("Admin UI health check", _step_admin_check)
     else:

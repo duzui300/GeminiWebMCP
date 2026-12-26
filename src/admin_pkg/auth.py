@@ -7,9 +7,11 @@ import hashlib
 import hmac
 import http.cookies
 import json
+import math
 import secrets
+import threading
 import time
-from typing import AbstractSet, Any, Dict, List, Mapping, Optional, Tuple
+from typing import AbstractSet, Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 from common.net import ct_eq
 
@@ -237,3 +239,82 @@ def build_logout_response() -> Tuple[int, Dict[str, Any], List[Tuple[str, str]]]
     """Build logout response clearing the admin session cookie."""
     cookie_val = f"{SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"
     return 200, {"ok": True}, [("Set-Cookie", cookie_val)]
+
+
+class LoginRateLimiter:
+    """Thread-safe exponential-backoff rate limiter for failed admin login attempts."""
+
+    def __init__(
+        self,
+        *,
+        max_attempts: int = 5,
+        base_lockout_seconds: float = 15.0,
+        max_lockout_seconds: float = 300.0,
+        window_seconds: float = 300.0,
+        now_fn: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.max_attempts = max(1, int(max_attempts))
+        self.base_lockout_seconds = max(1.0, float(base_lockout_seconds))
+        self.max_lockout_seconds = max(self.base_lockout_seconds, float(max_lockout_seconds))
+        self.window_seconds = max(1.0, float(window_seconds))
+        self._now_fn = now_fn
+        self._lock = threading.Lock()
+        # key -> (failure_count, last_failure_ts, locked_until_ts)
+        self._records: Dict[str, Tuple[int, float, float]] = {}
+
+    def _prune_stale_locked(self, now: float) -> None:
+        stale_keys = [
+            k
+            for k, (_, last_ts, locked_until) in self._records.items()
+            if now >= locked_until and (now - last_ts) >= self.window_seconds
+        ]
+        for k in stale_keys:
+            self._records.pop(k, None)
+
+    def check(self, key: str) -> Optional[int]:
+        """Return Retry-After seconds if key is currently locked out, else None."""
+        now = float(self._now_fn())
+        with self._lock:
+            self._prune_stale_locked(now)
+            rec = self._records.get(key)
+            if rec is None:
+                return None
+            _, _, locked_until = rec
+            if now < locked_until:
+                return max(1, int(math.ceil(locked_until - now)))
+            return None
+
+    def record_failure(self, key: str) -> Optional[int]:
+        """Record a failed login attempt and return lockout Retry-After seconds if triggered."""
+        now = float(self._now_fn())
+        with self._lock:
+            self._prune_stale_locked(now)
+            rec = self._records.get(key)
+            if rec is None:
+                failures = 1
+            else:
+                prev_failures, last_ts, locked_until = rec
+                if now >= locked_until and (now - last_ts) >= self.window_seconds:
+                    failures = 1
+                else:
+                    failures = prev_failures + 1
+
+            locked_until = 0.0
+            retry_after: Optional[int] = None
+            if failures >= self.max_attempts:
+                exponent = min(failures - self.max_attempts, 10)
+                lockout = min(
+                    self.max_lockout_seconds,
+                    self.base_lockout_seconds * (2 ** exponent),
+                )
+                locked_until = now + lockout
+                retry_after = max(1, int(math.ceil(lockout)))
+
+            self._records[key] = (failures, now, locked_until)
+            return retry_after
+
+    def record_success(self, key: str) -> None:
+        """Clear failure tracking for key after a successful login."""
+        with self._lock:
+            self._records.pop(key, None)
+

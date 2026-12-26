@@ -71,6 +71,16 @@ def validate_bind_host(
     return h
 
 
+def format_http_host(host: str) -> str:
+    """Format a host for HTTP Host headers or URLs, bracketing IPv6 literals."""
+    h = (host or "").strip()
+    if h.startswith("[") and h.endswith("]"):
+        h = h[1:-1].strip()
+    if ":" in h:
+        return f"[{h}]"
+    return h
+
+
 def parse_host_header(host_header: object) -> Tuple[str, Optional[int]]:
     """Parse an HTTP Host header into ``(normalized_hostname, port)``.
 
@@ -125,6 +135,7 @@ _host_header_hostname = host_header_hostname
 __all__ = [
     "ct_eq",
     "_ct_eq",
+    "format_http_host",
     "is_loopback_host",
     "_is_loopback_bind",
     "validate_bind_host",

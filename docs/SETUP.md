@@ -27,7 +27,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass `
 
 This verifies Python 3.9+ (and Node.js 20+ when needed), copies the runtime files and Windows launchers into `%USERPROFILE%\services\mcp-auth-proxy`, updates `%USERPROFILE%\.config\mcp-auth-proxy\public_host` and `%USERPROFILE%\.config\mcp-auth-proxy\env` (preserving existing custom keys and `mcp_servers.json`), registers three logon tasks (`DesktopCommanderBridge`, `McpAuthProxy`, and `McpAdminGui`) using `pythonw.exe` + `run-service.pyw` (no console window, automatic process-tree cleanup on stop), starts them, and verifies local health.
 
-Optional flags: `-NoStart` (register tasks without starting), `-SkipAcl` (skip `icacls` tightening).
+Optional flags: `-ConfDir <path>`, `-BridgePort <port>`, `-ProxyPort <port>`, `-AdminPort <port>`, `-ChildCmd <cmd>`, `-NoStart` (register tasks without starting), `-SkipAcl` (skip `icacls` tightening), `-Help` (print usage and exit).
 
 To stop and remove the tasks later (secrets, `env`, and `mcp_servers.json` are preserved):
 
@@ -44,7 +44,7 @@ chmod +x deploy/launchd/install.sh deploy/launchd/uninstall.sh
 ./deploy/launchd/install.sh your-host.your-tailnet.ts.net
 ```
 
-Supported options: `--no-start`, `--conf-dir <path>`, `-h` / `--help`.
+Supported options: `--no-start`, `--conf-dir <path>`, `--bridge-port <port>`, `--proxy-port <port>`, `--admin-port <port>`, `--child-cmd <cmd>`, `-h` / `--help`.
 
 This generates `com.mcp.desktop-commander-bridge`, `com.mcp.auth-proxy`, and `com.mcp.admin-gui` in `~/Library/LaunchAgents` with `Umask` `63` (`0077` octal), separate `*.launchd.log` stdout/stderr files (preventing log rotation conflicts with `MCP_LOG_FILE`), and polls local health endpoints after `launchctl bootstrap`.
 
@@ -160,7 +160,7 @@ MCP_CHILD_POOL_SIZE=12
 
 - **Linux:** Loaded via `EnvironmentFile=-%h/.config/mcp-auth-proxy/env` in each systemd unit.
 - **macOS:** Merged into the LaunchAgent plist `EnvironmentVariables` on each `./deploy/launchd/install.sh` run.
-- **Windows:** Loaded automatically by `run-service.pyw`, `start-bridge.ps1`, and `start-proxy.ps1` (explicit `--env` or process environment variables still take precedence).
+- **Windows:** Loaded automatically by `run-service.pyw`, `start-bridge.ps1`, `start-proxy.ps1`, and `start-admin.ps1` (explicit `--env` or process environment variables still take precedence).
 - Re-running any OS installer merges `MCP_PUBLIC_HOST` and `MCP_PROXY_CONF` without clobbering your custom keys or comments.
 
 ### Multi-MCP Server Registry Schema (`mcp_servers.json`)
@@ -247,7 +247,7 @@ Configure `<MCP_PROXY_CONF>/mcp_servers.json` (overridable via `MCP_REGISTRY_FIL
   - `version` (required, int `1`)
   - `default_server` (required, must reference an enabled key in `servers`)
   - `servers` (required, non-empty map of `<server_id>` -> server object)
-  - `aggregate_mode` (optional, `"auto"` | `"default"` | `"aggregated"`; `"auto"` aggregates `/mcp` whenever 2+ servers are enabled)
+  - `aggregate_mode` (optional, `"auto"` | `"default"` | `"aggregated"`; `"auto"` aggregates `/mcp` whenever 2+ servers are enabled; `"default"` pins `/mcp` to the default server so adding servers never auto-switches the endpoint, and `"aggregated"` forces aggregation even with one enabled server)
   - `bundles` (optional, map of `<bundle_id>` -> bundle object; bundle IDs cannot collide with server IDs)
 - **Allowed server keys (`_ALLOWED_SERVER_KEYS`)**:
   - `command` (required, non-empty string executable)
@@ -302,8 +302,9 @@ Route `https://your-domain.example` (and optionally wildcard `https://*.mcp.exam
    - **Single server:** `https://your-host.your-tailnet.ts.net/mcp`
    - **Clients that support distinct paths on the same host (ChatGPT, Claude Desktop, Cursor, MCP Inspector):** `https://your-host.your-tailnet.ts.net/mcp` or `https://your-host.your-tailnet.ts.net/mcp/<server-id>` (or use `python3 src/registry.py snippets`).
    - **Gemini Web with multiple MCP servers:** Read the Gemini Web Multi-MCP section below — **do not** register multiple `https://same-host/mcp/<id>` connectors in Gemini Web.
-3. When the browser opens the **Approve MCP Access** page, paste your `owner_code` and click **Approve** (or approve the pending request inside the Local Admin GUI at `http://127.0.0.1:8030`).
+3. When the browser opens the **Approve MCP Access** page, paste your `owner_code` and click **Approve** — or approve the pending request inside the Local Admin GUI at `http://127.0.0.1:8030`. Both paths update the same pending state: the consent page polls `/oauth/authorize/status` and automatically redirects the browser once either side approves (no manual `Approved Redirect URL` copy needed). If the browser form is submitted after GUI approval, it idempotently returns the same redirect URL instead of `invalid_state`.
 4. After the first approval, the browser receives a signed 30-day `mcp_owner` cookie. Future re-approvals for trusted hosts (`oauth-redirect.googleusercontent.com`, `gemini.google.com`, `chatgpt.com`) are one-click.
+5. Cached registration recovery: if a client reuses an `mcp_cli_*` `client_id` whose registration was lost (for example after resetting `store.json`), `GET /oauth/authorize` auto-restores a PKCE-bound client record when the request has a valid redirect URI and `code_challenge_method=S256` (subject to the DCR rate limit and `MCP_DCR_MAX_CLIENTS`). Requests that do not qualify receive `400 invalid_client` with `reregister_required: true`, a `registration_endpoint`, and a hint to remove/re-add the connector so it re-runs DCR at `/oauth/register`.
 
 ### Gemini Web Multi-MCP Setup (Avoiding Same-Hostname Deduplication)
 
@@ -313,7 +314,7 @@ Choose one of these three supported multi-MCP architectures for Gemini Web:
 
 1. **Aggregated `/mcp` endpoint (recommended default — works with Tailscale Funnel):**
    - Connect a single URL in Gemini Web: `https://<MCP_PUBLIC_HOST>/mcp`.
-   - Set `"aggregate_mode": "auto"` (default when 2+ servers are enabled) or `"aggregated"` in `mcp_servers.json` (or `MCP_AGGREGATE_MODE=aggregated`).
+   - Set `"aggregate_mode": "auto"` (default when 2+ servers are enabled) or `"aggregated"` in `mcp_servers.json` (or `MCP_AGGREGATE_MODE=aggregated`). Set `"aggregate_mode": "default"` to pin `/mcp` to the default server permanently (adding another enabled server will not auto-switch tools/sessions; use `/mcp/<id>`, bundles, or subdomains for additional servers).
    - Optionally tune per-server `tools.prefix` (or `MCP_TOOL_SEPARATOR`, default `__`) and `tools.allow` / `tools.deny` globs to keep the exposed tool list focused and collision-free.
 2. **Virtual bundles (`/mcp/<bundle>`):**
    - Define a named bundle under `bundles` in `mcp_servers.json` combining a specific subset of servers (with optional per-member `tools` allow/deny/prefix filters).
@@ -398,6 +399,8 @@ Choose one of these three supported multi-MCP architectures for Gemini Web:
 | `MCP_AUTH_FAIL_WINDOW` | `300` | `server.py` | Sliding window in seconds for per-source `owner_code` failure rate limiting (minimum `1`). |
 | `MCP_AUTH_FAIL_MAX` | `5` | `server.py` | Maximum failed `owner_code` attempts per source IP within `MCP_AUTH_FAIL_WINDOW` (minimum `1`). |
 | `MCP_AUTH_FAIL_DELAY` | `0.0` | `server.py` | Optional delay in seconds added after failed `owner_code` attempts (`>= 0`). |
+| `MCP_AUTHORIZE_MAX_QUERY_LEN` | `16384` | `server.py` | Maximum raw query-string length accepted by `GET /oauth/authorize` before rejecting with `400 invalid_request` (minimum `1024`). |
+| `MCP_AUTHORIZE_MAX_STATE_LEN` | `4096` | `server.py` | Maximum OAuth `state` parameter length accepted by `GET /oauth/authorize` (minimum `64`); Gemini Web sends ~1.2 KiB opaque states. |
 | `MCP_DCR_WINDOW` | `3600` | `server.py` | Sliding window in seconds for Dynamic Client Registration rate limiting (minimum `1`). |
 | `MCP_DCR_MAX_PER_WINDOW` | `30` | `server.py` | Maximum `/oauth/register` calls per source IP within `MCP_DCR_WINDOW` (minimum `1`). |
 | `MCP_DCR_GLOBAL_MAX_PER_WINDOW` | `max(MCP_DCR_MAX_PER_WINDOW * 4, 120)` | `server.py` | Global `/oauth/register` cap across all sources within `MCP_DCR_WINDOW` (minimum `1`). |
@@ -455,7 +458,7 @@ py -3 src\approve_redirect.py
 ```
 
 ### End-to-end verification
-Run the included 14-step flow test locally:
+Run the included 16-step flow test locally:
 
 **macOS / Linux (bash):**
 ```bash

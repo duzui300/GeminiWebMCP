@@ -1,16 +1,90 @@
+<#
+.SYNOPSIS
+Install or upgrade GeminiWebMCP Windows Scheduled Tasks (bridge, proxy, and local admin GUI).
+
+.DESCRIPTION
+Copies the full GeminiWebMCP runtime and Windows launchers into %USERPROFILE%\services\mcp-auth-proxy,
+hardens ACLs on the configuration directory and secret/env files using SID-based icacls, preserves
+existing mcp_servers.json and custom overrides in <conf-dir>\env, and registers logon Scheduled Tasks
+for DesktopCommanderBridge, McpAuthProxy, and McpAdminGui.
+
+.PARAMETER PublicHost
+Public HTTPS hostname (without http:// or https:// scheme), e.g. my-pc.tailnet-name.ts.net. Required unless -Help is specified.
+
+.PARAMETER ConfDir
+Config directory (default: $env:MCP_PROXY_CONF or %USERPROFILE%\.config\mcp-auth-proxy).
+
+.PARAMETER BridgePort
+Bridge localhost port (1-65535; default: 8010 or existing env value). Also updates MCP_UPSTREAM_PORT.
+
+.PARAMETER ProxyPort
+Proxy localhost port (1-65535; default: 8020 or existing env value).
+
+.PARAMETER AdminPort
+Admin GUI localhost port (1-65535; default: 8030 or existing env value).
+
+.PARAMETER ChildCmd
+Custom stdio MCP command (sets MCP_CHILD_CMD in <conf-dir>\env).
+
+.PARAMETER NoStart
+Install files and register Scheduled Tasks without stopping/starting services.
+
+.PARAMETER SkipAcl
+Skip icacls permission tightening on the config directory and secret/env files.
+
+.PARAMETER Help
+Show usage information and exit with code 0 without making any changes.
+
+.EXAMPLE
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\deploy\windows\install-tasks.ps1 -PublicHost my-pc.tailnet-name.ts.net
+#>
 param(
-    [Parameter(Mandatory = $true)]
     [string]$PublicHost,
+    [string]$ConfDir,
+    [string]$BridgePort,
+    [string]$ProxyPort,
+    [string]$AdminPort,
+    [string]$ChildCmd,
     [switch]$NoStart,
-    [switch]$SkipAcl
+    [switch]$SkipAcl,
+    [switch]$Help
 )
 
 $ErrorActionPreference = "Stop"
 
-$PublicHost = $PublicHost.Trim()
-if ([string]::IsNullOrWhiteSpace($PublicHost)) {
-    throw "PublicHost cannot be empty or whitespace."
+function Show-Usage {
+    Write-Host @"
+Usage: .\deploy\windows\install-tasks.ps1 -PublicHost <host> [options]
+
+Install or upgrade GeminiWebMCP Windows Scheduled Tasks (bridge, proxy, and local admin GUI).
+Preserves existing <conf-dir>\mcp_servers.json and merges custom overrides in <conf-dir>\env.
+
+Options:
+  -PublicHost <host>     Public HTTPS hostname without scheme (required unless -Help)
+  -ConfDir <path>        Config directory (default: %USERPROFILE%\.config\mcp-auth-proxy)
+  -BridgePort <port>     Bridge localhost port 1-65535 (default: 8010, or existing env value)
+  -ProxyPort <port>      Proxy localhost port 1-65535 (default: 8020, or existing env value)
+  -AdminPort <port>      Admin GUI localhost port 1-65535 (default: 8030, or existing env value)
+  -ChildCmd <cmd>        Custom stdio MCP command (sets MCP_CHILD_CMD in env)
+  -NoStart               Install files and Scheduled Tasks without starting services
+  -SkipAcl               Skip icacls ACL tightening on config dir and secret/env files
+  -Help                  Show this help message and exit 0
+
+Example:
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\deploy\windows\install-tasks.ps1 -PublicHost my-pc.tailnet-name.ts.net
+"@
 }
+
+if ($Help) {
+    Show-Usage
+    exit 0
+}
+
+if ([string]::IsNullOrWhiteSpace($PublicHost)) {
+    Show-Usage
+    throw "PublicHost is required and cannot be empty or whitespace."
+}
+$PublicHost = $PublicHost.Trim()
 if ($PublicHost -match '^(?i)https?://') {
     throw "PublicHost must be a hostname without http:// or https:// scheme (got '$PublicHost')."
 }
@@ -18,11 +92,38 @@ if ($PublicHost -match '[\s/]') {
     throw "PublicHost must not contain whitespace or '/' (got '$PublicHost')."
 }
 
+function Assert-ValidPort {
+    param(
+        [string]$Label,
+        [string]$Value
+    )
+    if ([string]::IsNullOrEmpty($Value)) { return }
+    if ($Value -notmatch '^\d+$') {
+        throw "$Label must be an integer between 1 and 65535 (got '$Value')."
+    }
+    $num = [int]$Value
+    if ($num -lt 1 -or $num -gt 65535) {
+        throw "$Label must be an integer between 1 and 65535 (got '$Value')."
+    }
+}
+
+Assert-ValidPort -Label "-BridgePort" -Value $BridgePort
+Assert-ValidPort -Label "-ProxyPort" -Value $ProxyPort
+Assert-ValidPort -Label "-AdminPort" -Value $AdminPort
+
 $RepoDir = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $ServiceDir = Join-Path $HOME "services\mcp-auth-proxy"
-$ConfDir = if ($env:MCP_PROXY_CONF) { $env:MCP_PROXY_CONF } else { Join-Path $HOME ".config\mcp-auth-proxy" }
+$DefaultConfDir = Join-Path $HOME ".config\mcp-auth-proxy"
+if (-not [string]::IsNullOrWhiteSpace($ConfDir)) {
+    $ConfDir = $ConfDir.Trim()
+} elseif (-not [string]::IsNullOrWhiteSpace($env:MCP_PROXY_CONF)) {
+    $ConfDir = $env:MCP_PROXY_CONF.Trim()
+} else {
+    $ConfDir = $DefaultConfDir
+}
 $EnvFile = Join-Path $ConfDir "env"
 $RegistryFile = Join-Path $ConfDir "mcp_servers.json"
+$ChildCmdSet = $PSBoundParameters.ContainsKey("ChildCmd")
 
 function Read-EnvFileMap {
     param([string]$Path)
@@ -40,7 +141,7 @@ function Read-EnvFileMap {
             $q = $v[0]
             $v = $v.Substring(1, $v.Length - 2)
             if ($q -eq '"') {
-                $v = $v.Replace('\"', '"').Replace('\\', '\')
+                $v = [Regex]::Replace($v, '\\(["\\])', '$1')
             }
         }
         if ($k) { $map[$k] = $v }
@@ -248,7 +349,9 @@ $Pythonw = Resolve-PythonwExe
 
 # 2. Verify Node.js 20+ and npx when MCP_CHILD_CMD is unset (and not skipped by mcp_servers.json)
 $ExistingEnv = Read-EnvFileMap -Path $EnvFile
-$EffectiveChildCmd = if (-not [string]::IsNullOrWhiteSpace($env:MCP_CHILD_CMD)) {
+$EffectiveChildCmd = if ($ChildCmdSet) {
+    $ChildCmd.Trim()
+} elseif (-not [string]::IsNullOrWhiteSpace($env:MCP_CHILD_CMD)) {
     $env:MCP_CHILD_CMD.Trim()
 } elseif ($ExistingEnv.ContainsKey("MCP_CHILD_CMD")) {
     $ExistingEnv["MCP_CHILD_CMD"].Trim()
@@ -310,27 +413,47 @@ if ($NodeRequirement -eq "require" -or $NodeRequirement -eq "warn_registry") {
         if ($NodeRequirement -eq "warn_registry") {
             Write-Warning "$nodeMsg Continuing because $RegistryFile exists."
         } else {
-            throw "$nodeMsg Install Node.js 20+, or set MCP_CHILD_CMD for a non-Node MCP server."
+            throw "$nodeMsg Install Node.js 20+, or pass -ChildCmd (or set MCP_CHILD_CMD) for a non-Node MCP server."
         }
     }
 }
 
-# 3. Create directories and tighten ACLs
+# 3. Create directories and tighten ACLs using SID-based icacls
 New-Item -ItemType Directory -Force -Path $ServiceDir | Out-Null
 New-Item -ItemType Directory -Force -Path $ConfDir | Out-Null
-$CurrentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+$CurrentIdentity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+$CurrentUser = $CurrentIdentity.Name
+$CurrentUserSid = $CurrentIdentity.User.Value
 
-if (-not $SkipAcl) {
-    & icacls $ConfDir /inheritance:r /grant:r "${CurrentUser}:(OI)(CI)F" | Out-Null
+function Protect-ConfAcl {
+    param(
+        [string]$TargetDir,
+        [string]$UserSid
+    )
+    & icacls $TargetDir /inheritance:r /grant:r "*${UserSid}:(OI)(CI)F" | Out-Null
     if ($LASTEXITCODE -ne 0) {
-        throw "Failed to tighten ACL on ${ConfDir} (icacls exit code $LASTEXITCODE). Re-run with -SkipAcl to bypass."
+        throw "Failed to tighten ACL on ${TargetDir} (icacls exit code $LASTEXITCODE). Re-run with -SkipAcl to bypass."
     }
-    if (Get-ChildItem -Force -Path $ConfDir -ErrorAction SilentlyContinue | Select-Object -First 1) {
-        & icacls "$ConfDir\*" /reset /T | Out-Null
+    if (Get-ChildItem -Force -Path $TargetDir -ErrorAction SilentlyContinue | Select-Object -First 1) {
+        & icacls "$TargetDir\*" /reset /T | Out-Null
         if ($LASTEXITCODE -ne 0) {
-            throw "Failed to reset inherited ACLs under ${ConfDir} (icacls exit code $LASTEXITCODE). Re-run with -SkipAcl to bypass."
+            throw "Failed to reset inherited ACLs under ${TargetDir} (icacls exit code $LASTEXITCODE). Re-run with -SkipAcl to bypass."
         }
     }
+    $secretFiles = @("env", "public_host", "owner_code", "bridge_token", "master_bearer", "cookie_secret", "store.json", "mcp_servers.json")
+    foreach ($sf in $secretFiles) {
+        $sfPath = Join-Path $TargetDir $sf
+        if (Test-Path -LiteralPath $sfPath -PathType Leaf) {
+            & icacls $sfPath /inheritance:r /grant:r "*${UserSid}:F" | Out-Null
+            if ($LASTEXITCODE -ne 0) {
+                throw "Failed to tighten ACL on ${sfPath} (icacls exit code $LASTEXITCODE). Re-run with -SkipAcl to bypass."
+            }
+        }
+    }
+}
+
+if (-not $SkipAcl) {
+    Protect-ConfAcl -TargetDir $ConfDir -UserSid $CurrentUserSid
 }
 
 # 4. Stop existing tasks and clean up service processes before upgrading
@@ -355,7 +478,7 @@ if (-not $NoStart) {
         $allProcs | Where-Object {
             -not $protected.Contains([int]$_.ProcessId) -and
             $_.Name -in @("pythonw.exe", "python.exe", "powershell.exe", "wscript.exe") -and
-            $_.CommandLine -match "$escapedSvc\\(run-service\.pyw|bridge\.py|server\.py|admin\.py|start-(bridge|proxy)\.ps1|run-hidden\.vbs)"
+            $_.CommandLine -match "$escapedSvc\\(run-service\.pyw|bridge\.py|server\.py|admin\.py|start-(bridge|proxy|admin)\.ps1|run-hidden\.vbs)"
         }
     )
     $toKill = New-Object 'System.Collections.Generic.HashSet[int]'
@@ -379,11 +502,12 @@ if (-not $NoStart) {
 }
 
 # 5. Copy runtime files and launchers
-Sync-SrcTree -SourceDir (Join-Path $RepoDir "src") -DestinationDir $ServiceDir -PreserveFiles @("run-service.pyw", "start-bridge.ps1", "start-proxy.ps1")
+Sync-SrcTree -SourceDir (Join-Path $RepoDir "src") -DestinationDir $ServiceDir -PreserveFiles @("run-service.pyw", "start-bridge.ps1", "start-proxy.ps1", "start-admin.ps1")
 
 Copy-Item -Force (Join-Path $PSScriptRoot "run-service.pyw") (Join-Path $ServiceDir "run-service.pyw")
 Copy-Item -Force (Join-Path $PSScriptRoot "start-bridge.ps1") (Join-Path $ServiceDir "start-bridge.ps1")
 Copy-Item -Force (Join-Path $PSScriptRoot "start-proxy.ps1") (Join-Path $ServiceDir "start-proxy.ps1")
+Copy-Item -Force (Join-Path $PSScriptRoot "start-admin.ps1") (Join-Path $ServiceDir "start-admin.ps1")
 
 if (Test-Path $RegistryFile) {
     Write-Host "Preserving existing multi-MCP registry: $RegistryFile"
@@ -395,10 +519,25 @@ $EnvUpdates = @{
     "MCP_PUBLIC_HOST" = $PublicHost
     "MCP_PROXY_CONF"  = $ConfDir
 }
-if (-not [string]::IsNullOrWhiteSpace($env:MCP_CHILD_CMD)) {
+if (-not [string]::IsNullOrEmpty($BridgePort)) {
+    $EnvUpdates["MCP_BRIDGE_PORT"] = $BridgePort
+    $EnvUpdates["MCP_UPSTREAM_PORT"] = $BridgePort
+}
+if (-not [string]::IsNullOrEmpty($ProxyPort)) {
+    $EnvUpdates["MCP_PROXY_PORT"] = $ProxyPort
+}
+if (-not [string]::IsNullOrEmpty($AdminPort)) {
+    $EnvUpdates["MCP_ADMIN_PORT"] = $AdminPort
+}
+if ($ChildCmdSet) {
+    $EnvUpdates["MCP_CHILD_CMD"] = $ChildCmd
+} elseif (-not [string]::IsNullOrWhiteSpace($env:MCP_CHILD_CMD)) {
     $EnvUpdates["MCP_CHILD_CMD"] = $env:MCP_CHILD_CMD.Trim()
 }
 Merge-EnvFile -Path $EnvFile -Updates $EnvUpdates
+if (-not $SkipAcl) {
+    Protect-ConfAcl -TargetDir $ConfDir -UserSid $CurrentUserSid
+}
 $MergedEnv = Read-EnvFileMap -Path $EnvFile
 $EffBridgePort = if ($MergedEnv["MCP_BRIDGE_PORT"]) { $MergedEnv["MCP_BRIDGE_PORT"] } else { "8010" }
 $EffProxyPort = if ($MergedEnv["MCP_PROXY_PORT"]) { $MergedEnv["MCP_PROXY_PORT"] } else { "8020" }
@@ -415,14 +554,14 @@ $Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoi
 
 if ($Pythonw) {
     $Launcher = Join-Path $ServiceDir "run-service.pyw"
-    $BridgeAction = New-ScheduledTaskAction -Execute $Pythonw -Argument "`"$Launcher`" bridge"
-    $ProxyAction = New-ScheduledTaskAction -Execute $Pythonw -Argument "`"$Launcher`" proxy"
-    $AdminAction = New-ScheduledTaskAction -Execute $Pythonw -Argument "`"$Launcher`" admin"
+    $BridgeAction = New-ScheduledTaskAction -Execute $Pythonw -Argument "`"$Launcher`" bridge --env `"MCP_PROXY_CONF=$ConfDir`""
+    $ProxyAction = New-ScheduledTaskAction -Execute $Pythonw -Argument "`"$Launcher`" proxy --env `"MCP_PROXY_CONF=$ConfDir`""
+    $AdminAction = New-ScheduledTaskAction -Execute $Pythonw -Argument "`"$Launcher`" admin --env `"MCP_PROXY_CONF=$ConfDir`""
 } else {
     $Pwsh = (Get-Command powershell.exe).Source
-    $BridgeAction = New-ScheduledTaskAction -Execute $Pwsh -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$ServiceDir\start-bridge.ps1`""
-    $ProxyAction = New-ScheduledTaskAction -Execute $Pwsh -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$ServiceDir\start-proxy.ps1`""
-    $AdminAction = New-ScheduledTaskAction -Execute $PythonExe -Argument "`"$ServiceDir\admin.py`""
+    $BridgeAction = New-ScheduledTaskAction -Execute $Pwsh -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$ServiceDir\start-bridge.ps1`" -ConfDir `"$ConfDir`""
+    $ProxyAction = New-ScheduledTaskAction -Execute $Pwsh -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$ServiceDir\start-proxy.ps1`" -ConfDir `"$ConfDir`""
+    $AdminAction = New-ScheduledTaskAction -Execute $Pwsh -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$ServiceDir\start-admin.ps1`" -ConfDir `"$ConfDir`""
 }
 
 Register-ScheduledTask -TaskName "DesktopCommanderBridge" -Action $BridgeAction -Trigger $Trigger -Settings $Settings -Force | Out-Null
@@ -466,6 +605,13 @@ Write-Host "Proxy log: $ConfDir\proxy.log"
 $PublicHostDisplay = if (-not [string]::IsNullOrWhiteSpace($PublicHost)) { $PublicHost } else { "<your-tailscale-host>" }
 $OwnerCodeFile = Join-Path $ConfDir "owner_code"
 $RegistryScript = Join-Path $ServiceDir "registry.py"
+$NormConfDir = [System.IO.Path]::GetFullPath($ConfDir).TrimEnd('\', '/')
+$NormDefaultConfDir = [System.IO.Path]::GetFullPath($DefaultConfDir).TrimEnd('\', '/')
+$SnippetsConfArg = if (-not $NormConfDir.Equals($NormDefaultConfDir, [System.StringComparison]::OrdinalIgnoreCase)) {
+    " --conf-dir `"$ConfDir`""
+} else {
+    ""
+}
 Write-Host ""
 Write-Host "Next Steps:"
 Write-Host "  1. Expose the proxy over HTTPS with Tailscale Funnel:"
@@ -476,4 +622,4 @@ Write-Host "  3. Open the local Admin GUI to manage servers and OAuth:"
 Write-Host "       http://127.0.0.1:${EffAdminPort}"
 Write-Host "     Sign in using the owner_code stored in: $OwnerCodeFile"
 Write-Host "  4. Generate ready-to-paste client configs and smoke tests:"
-Write-Host "       & `"$PythonExe`" `"$RegistryScript`" snippets"
+Write-Host "       & `"$PythonExe`" `"$RegistryScript`" snippets${SnippetsConfArg}"

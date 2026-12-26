@@ -1,5 +1,7 @@
-import { state, $ } from "./state.js";
-import { apiFetch, showToast } from "./api.js";
+import { state, $, setState, appendLogEntries } from "./state.js";
+import { apiFetch } from "./api.js";
+import { showToast } from "./ui_helpers.js";
+import { downloadBlobFile, copyWithDownloadFallback } from "./dom_utils.js";
 
 let logsTabActivator = null;
 
@@ -7,16 +9,15 @@ export function setLogsTabActivator(fn) {
   logsTabActivator = typeof fn === "function" ? fn : null;
 }
 
-function downloadBlobFile(filename, content, mimeType) {
-  const blob = new Blob([content], { type: mimeType });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+export function normalizeLogLevel(level) {
+  const raw = String(level || "").trim().toUpperCase();
+  if (raw === "WARN") return "WARNING";
+  if (raw === "ERR") return "ERROR";
+  return raw;
+}
+
+function logEntryDedupKey(e) {
+  return `${e.service || ""}:${e.epoch || ""}:${e.seq !== undefined ? e.seq : ""}`;
 }
 
 export async function loadLogs() {
@@ -26,30 +27,49 @@ export async function loadLogs() {
     limit: "150",
     service: "all",
   });
+  if (state.bridgeEpoch) params.set("bridge_epoch", state.bridgeEpoch);
+  if (state.proxyEpoch) params.set("proxy_epoch", state.proxyEpoch);
   const res = await apiFetch(`/api/logs?${params.toString()}`);
-  if (!res.ok || !res.data) return;
+  if (res.networkError) return res;
+  if (!res.ok || !res.data) return res;
   if (typeof res.data.bridge_next_seq === "number") {
-    state.bridgeAfter = Math.max(state.bridgeAfter, res.data.bridge_next_seq);
+    setState("bridgeAfter", res.data.bridge_next_seq);
   }
   if (typeof res.data.proxy_next_seq === "number") {
-    state.proxyAfter = Math.max(state.proxyAfter, res.data.proxy_next_seq);
+    setState("proxyAfter", res.data.proxy_next_seq);
+  }
+  if (typeof res.data.bridge_epoch === "string") {
+    setState("bridgeEpoch", res.data.bridge_epoch);
+  }
+  if (typeof res.data.proxy_epoch === "string") {
+    setState("proxyEpoch", res.data.proxy_epoch);
   }
   if (Array.isArray(res.data.entries) && res.data.entries.length > 0) {
-    state.logEntries = state.logEntries.concat(res.data.entries);
-    if (state.logEntries.length > 400) {
-      state.logEntries = state.logEntries.slice(-400);
+    const seen = new Set(state.logEntries.map(logEntryDedupKey));
+    const fresh = [];
+    res.data.entries.forEach((entry) => {
+      const key = logEntryDedupKey(entry);
+      if (!seen.has(key)) {
+        seen.add(key);
+        fresh.push(entry);
+      }
+    });
+    if (fresh.length > 0) {
+      appendLogEntries(fresh, 400);
+      renderLogs();
     }
-    renderLogs();
   } else if (state.logEntries.length === 0) {
     renderLogs();
   }
+  return res;
 }
 
 export function getFilteredLogs() {
   const q = (state.logQuery || "").toLowerCase();
+  const targetLevel = normalizeLogLevel(state.logLevel);
   return state.logEntries.filter((e) => {
     if (state.logService !== "all" && e.service !== state.logService) return false;
-    if (state.logLevel && e.level !== state.logLevel) return false;
+    if (targetLevel && targetLevel !== "ALL" && normalizeLogLevel(e.level) !== targetLevel) return false;
     if (q) {
       const text = `${e.service} ${e.level} ${e.message}`.toLowerCase();
       if (!text.includes(q)) return false;
@@ -80,7 +100,7 @@ export function renderLogs() {
 
   filtered.forEach((e) => {
     const row = document.createElement("div");
-    const isErr = e.level === "ERROR" || e.level === "ERR";
+    const isErr = normalizeLogLevel(e.level) === "ERROR";
     row.className = "log-row" + (isErr ? " is-error" : "");
 
     const ts = document.createElement("span");
@@ -107,13 +127,13 @@ export function jumpToFaultLogs(slotNum, pid) {
   if (state.activeTab !== "workers" && logsTabActivator) {
     logsTabActivator("workers");
   }
-  state.logService = "bridge";
-  state.logLevel = "ERROR";
+  setState("logService", "bridge");
+  setState("logLevel", "ERROR");
 
   // Pre-fill query with PID or slot only when matching bridge ERROR entries exist;
   // otherwise show all bridge ERROR entries so the operator never lands on an empty pane.
   const bridgeErrs = state.logEntries.filter(
-    (e) => e.service === "bridge" && (e.level === "ERROR" || e.level === "ERR")
+    (e) => e.service === "bridge" && normalizeLogLevel(e.level) === "ERROR"
   );
   let nextQuery = "";
   if (pid && bridgeErrs.some((e) => String(e.message || "").includes(String(pid)))) {
@@ -128,7 +148,7 @@ export function jumpToFaultLogs(slotNum, pid) {
       nextQuery = matched;
     }
   }
-  state.logQuery = nextQuery;
+  setState("logQuery", nextQuery);
 
   document.querySelectorAll("[data-log-service]").forEach((b) => {
     const isAct = b.dataset.logService === "bridge";
@@ -163,30 +183,24 @@ export function copyVisibleLogs() {
     .map((e) => `${e.ts || ""} [${(e.service || "sys").toUpperCase()}:${e.level || "INFO"}] ${e.message || ""}`)
     .join("\n");
 
-  if (navigator.clipboard && navigator.clipboard.writeText) {
-    navigator.clipboard.writeText(text).then(
-      () => showToast(`Copied ${filtered.length} redacted log line${filtered.length === 1 ? "" : "s"}`),
-      () => {
-        downloadBlobFile("astrolabe-wire-logs.txt", text, "text/plain;charset=utf-8");
-        showToast("Clipboard unavailable — downloaded astrolabe-wire-logs.txt");
-      }
-    );
-  } else {
-    downloadBlobFile("astrolabe-wire-logs.txt", text, "text/plain;charset=utf-8");
-    showToast("Clipboard unavailable — downloaded astrolabe-wire-logs.txt");
-  }
+  copyWithDownloadFallback(
+    text,
+    `Copied ${filtered.length} redacted log line${filtered.length === 1 ? "" : "s"}`,
+    "astrolabe-wire-logs.txt",
+    "text/plain;charset=utf-8"
+  );
 }
 
 export async function exportDiagnosticsBundle() {
   const btn = $("btn-export-diagnostics");
   if (btn) btn.disabled = true;
   try {
-    let diag = state.diagnosticsData;
+    let diag = state.diagnosticsData || state.diagnosticsExportLocalData;
     if (!diag) {
       const res = await apiFetch("/api/diagnostics?local_only=1");
       if (res.ok && res.data) {
         diag = res.data;
-        state.diagnosticsData = diag;
+        setState("diagnosticsExportLocalData", diag);
       }
     }
     const bundle = {

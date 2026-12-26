@@ -509,7 +509,7 @@ def run_mcp_test(
     """Execute full MCP lifecycle diagnostic with guaranteed DELETE cleanup."""
     req, req_err = validate_mcp_test_request(body)
     if req_err is not None or req is None:
-        return req_err
+        return req_err if req_err is not None else (400, {"error": "invalid_request"})
 
     target_info, hdr_err = build_target_headers(
         req["target"], req["accept"],
@@ -517,7 +517,7 @@ def run_mcp_test(
         bridge_token=bridge_token, master_bearer=master_bearer,
     )
     if hdr_err is not None or target_info is None:
-        return hdr_err
+        return hdr_err if hdr_err is not None else (400, {"error": "invalid_target"})
     target_port, base_headers = target_info
 
     steps: List[Dict[str, Any]] = []
@@ -527,6 +527,7 @@ def run_mcp_test(
     discovered_tools: List[Dict[str, Any]] = []
     overall_ok = False
 
+    cleanup_step: Optional[Dict[str, Any]] = None
     try:
         ok1, session_id, server_info, negotiated_protocol, rec1 = step_initialize(
             target_port, req["mcp_path"], base_headers, req["protocol_version"],
@@ -540,10 +541,11 @@ def run_mcp_test(
             )
     finally:
         if session_id:
-            steps.append(step_cleanup_delete(
+            cleanup_step = step_cleanup_delete(
                 target_port, req["mcp_path"], base_headers, session_id,
                 known_secrets, target=req["target"], http_request=http_request,
-            ))
+            )
+            steps.append(cleanup_step)
 
     top_hint: Optional[str] = None
     if not overall_ok:
@@ -551,16 +553,18 @@ def run_mcp_test(
             if not st.get("ok") and st.get("hint"):
                 top_hint = str(st["hint"])
                 break
+    elif cleanup_step is not None and not cleanup_step.get("ok") and cleanup_step.get("hint"):
+        top_hint = str(cleanup_step["hint"])
 
     return 200, {
         "ok": overall_ok,
         "hint": top_hint,
         "target": req["target"],
         "endpoint": f"http://127.0.0.1:{target_port}{req['mcp_path']}",
-        "server_id": req["server_id"] or "default",
+        "server_id": req["server_id"] or "__aggregate__",
         "protocol_version": negotiated_protocol,
         "server_info": redact_obj(server_info, extra_secrets=known_secrets),
         "tools": discovered_tools,
-        "session_cleaned": bool(session_id),
+        "session_cleaned": bool(cleanup_step and cleanup_step.get("ok")),
         "steps": steps,
     }

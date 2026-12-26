@@ -241,9 +241,15 @@ class PosixInstallerSyncTests(unittest.TestCase):
             _write_file(src_dir / "bridge.py", "print('bridge')\n")
             _write_file(src_dir / "server.py", "import proxy.oauth\n")
             _write_file(src_dir / "admin.py", "print('admin')\n")
+            _write_file(src_dir / "registry.py", "import registry_pkg\n")
+            _write_file(src_dir / "doctor.py", "import doctor_pkg\n")
             _write_file(src_dir / "proxy" / "__init__.py", "")
             _write_file(src_dir / "proxy" / "oauth.py", "TOKEN = 'v2'\n")
             _write_file(src_dir / "proxy" / "nested" / "deep.py", "OK = True\n")
+            _write_file(src_dir / "registry_pkg" / "__init__.py", "")
+            _write_file(src_dir / "registry_pkg" / "models.py", "OK = True\n")
+            _write_file(src_dir / "doctor_pkg" / "__init__.py", "")
+            _write_file(src_dir / "doctor_pkg" / "probes.py", "OK = True\n")
             _write_file(src_dir / "proxy" / "__pycache__" / "oauth.cpython-312.pyc", "junk")
             _write_file(src_dir / "proxy" / "temp.pyo", "junk")
             _write_file(src_dir / "__pycache__" / "server.cpython-312.pyc", "junk")
@@ -287,6 +293,12 @@ class PosixInstallerSyncTests(unittest.TestCase):
             self.assertTrue((service_dir / "proxy" / "__init__.py").is_file())
             self.assertEqual((service_dir / "proxy" / "oauth.py").read_text(encoding="utf-8"), "TOKEN = 'v2'\n")
             self.assertTrue((service_dir / "proxy" / "nested" / "deep.py").is_file())
+            self.assertTrue((service_dir / "registry.py").is_file())
+            self.assertTrue((service_dir / "registry_pkg" / "__init__.py").is_file())
+            self.assertTrue((service_dir / "registry_pkg" / "models.py").is_file())
+            self.assertTrue((service_dir / "doctor.py").is_file())
+            self.assertTrue((service_dir / "doctor_pkg" / "__init__.py").is_file())
+            self.assertTrue((service_dir / "doctor_pkg" / "probes.py").is_file())
             self.assertTrue((service_dir / "admin_static" / "index.html").is_file())
             self.assertTrue((service_dir / "admin_static" / "sub" / "app.js").is_file())
 
@@ -342,9 +354,9 @@ class WindowsInstallerAndCiStagingTests(unittest.TestCase):
         self.assertIn(".pyc", text)
         self.assertIn(".pyo", text)
         self.assertNotIn('@("bridge.py", "server.py", "registry.py"', text)
-        self.assertIn('PreserveFiles @("run-service.pyw", "start-bridge.ps1", "start-proxy.ps1")', text)
+        self.assertIn('PreserveFiles @("run-service.pyw", "start-bridge.ps1", "start-proxy.ps1", "start-admin.ps1")', text)
         self.assertIn(
-            r'run-service\.pyw|bridge\.py|server\.py|admin\.py|start-(bridge|proxy)\.ps1|run-hidden\.vbs',
+            r'run-service\.pyw|bridge\.py|server\.py|admin\.py|start-(bridge|proxy|admin)\.ps1|run-hidden\.vbs',
             text,
         )
 
@@ -412,6 +424,24 @@ class WindowsInstallerAndCiStagingTests(unittest.TestCase):
             for p in dst_dir.rglob("*"):
                 self.assertNotEqual(p.name, "__pycache__")
                 self.assertFalse(p.name.lower().endswith((".pyc", ".pyo")))
+
+    def test_repo_src_contains_expected_subpackages(self):
+        """Repository src/ layout includes all expected modular subpackages with __init__.py."""
+        expected_packages = (
+            "admin_pkg",
+            "bridge_pkg",
+            "common",
+            "doctor_pkg",
+            "proxy",
+            "registry_pkg",
+        )
+        for pkg in expected_packages:
+            pkg_dir = ROOT / "src" / pkg
+            self.assertTrue(pkg_dir.is_dir(), f"Missing expected subpackage directory: {pkg_dir}")
+            self.assertTrue(
+                (pkg_dir / "__init__.py").is_file(),
+                f"Missing __init__.py in subpackage: {pkg_dir}",
+            )
 
 
 if __name__ == "__main__":

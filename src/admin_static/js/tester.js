@@ -1,31 +1,10 @@
-import { state, $ } from "./state.js";
-import { apiFetch, showToast } from "./api.js";
-
-function downloadTextFallback(filename, text, mimeType = "text/plain;charset=utf-8") {
-  const blob = new Blob([text], { type: mimeType });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
+import { state, $, setState } from "./state.js";
+import { apiFetch } from "./api.js";
+import { showToast } from "./ui_helpers.js";
+import { copyWithDownloadFallback } from "./dom_utils.js";
 
 function copyOrDownload(text, label, fallbackFilename, mimeType = "text/plain;charset=utf-8") {
-  if (navigator.clipboard && navigator.clipboard.writeText) {
-    navigator.clipboard.writeText(text).then(
-      () => showToast(`Copied ${label}`),
-      () => {
-        downloadTextFallback(fallbackFilename, text, mimeType);
-        showToast(`Clipboard unavailable — downloaded ${fallbackFilename}`);
-      }
-    );
-  } else {
-    downloadTextFallback(fallbackFilename, text, mimeType);
-    showToast(`Clipboard unavailable — downloaded ${fallbackFilename}`);
-  }
+  return copyWithDownloadFallback(text, `Copied ${label}`, fallbackFilename, mimeType);
 }
 
 export function updateTesterEndpointPreview() {
@@ -36,7 +15,35 @@ export function updateTesterEndpointPreview() {
   const path = state.selectedServerId === "__aggregate__"
     ? "/mcp"
     : `/mcp/${state.selectedServerId}`;
-  $("tester-endpoint-preview").textContent = `${bind}${path}`;
+  const preview = $("tester-endpoint-preview");
+  if (preview) preview.textContent = `${bind}${path}`;
+}
+
+export function resetTesterServerState() {
+  setState("discoveredTools", []);
+  setState("testerArgsDirty", false);
+  const countEl = $("tester-tools-count");
+  if (countEl) countEl.textContent = "0 tools discovered";
+  const sel = $("tester-tool-select");
+  if (sel) {
+    sel.textContent = "";
+    const opt = document.createElement("option");
+    opt.value = "";
+    opt.textContent = "-- Run Smoke Test to discover tools --";
+    sel.appendChild(opt);
+    sel.value = "";
+  }
+  const schemaBox = $("tester-tool-schema");
+  if (schemaBox) {
+    schemaBox.textContent = "";
+    schemaBox.classList.add("hidden");
+  }
+  const resetBtn = $("btn-reset-tool-args");
+  if (resetBtn) resetBtn.classList.add("hidden");
+  const argsEl = $("tester-tool-args");
+  if (argsEl) argsEl.value = "{}";
+  const confirmEl = $("tester-confirm-call");
+  if (confirmEl) confirmEl.checked = false;
 }
 
 function defaultValueForSchema(propSchema, depth = 0) {
@@ -93,6 +100,10 @@ export function renderSelectedToolSchema({ forceTemplate = false } = {}) {
   if (!tool) {
     box.classList.add("hidden");
     if (resetBtn) resetBtn.classList.add("hidden");
+    if (argsEl && forceTemplate) {
+      argsEl.value = "{}";
+      setState("testerArgsDirty", false);
+    }
     return;
   }
 
@@ -158,7 +169,7 @@ export function renderSelectedToolSchema({ forceTemplate = false } = {}) {
   if (argsEl && (forceTemplate || !state.testerArgsDirty)) {
     const template = buildStarterArgsFromSchema(schema);
     argsEl.value = JSON.stringify(template, null, 2);
-    state.testerArgsDirty = false;
+    setState("testerArgsDirty", false);
   }
 }
 
@@ -180,14 +191,18 @@ function renderHintBanner(hintText) {
   banner.classList.remove("hidden");
 }
 
-function buildCurlCommandForSelectedStep() {
-  const res = state.testResult;
-  if (!res || !Array.isArray(res.steps) || !res.steps[state.selectedStepIdx]) return "";
-  const step = res.steps[state.selectedStepIdx];
+export function buildCurlCommandForSelectedStep(
+  result = state.testResult,
+  stepIdx = state.selectedStepIdx
+) {
+  const res = result;
+  if (!res || !Array.isArray(res.steps) || !res.steps[stepIdx]) return "";
+  const step = res.steps[stepIdx];
   const method = step.method || "POST";
   const endpoint = res.endpoint || `http://127.0.0.1:8010${step.path || "/mcp"}`;
   const parts = [`curl -i -X ${method} '${endpoint}'`];
   const hdrs = step.request_headers || {};
+  let replacedClosedSession = false;
   Object.keys(hdrs).forEach((k) => {
     const low = k.toLowerCase();
     let val = hdrs[k];
@@ -195,6 +210,9 @@ function buildCurlCommandForSelectedStep() {
       val = "Bearer <ACCESS_TOKEN>";
     } else if (low === "x-bridge-token") {
       val = "<BRIDGE_TOKEN>";
+    } else if (low === "mcp-session-id" && res.session_cleaned === true) {
+      val = "<MCP_SESSION_ID>";
+      replacedClosedSession = true;
     }
     const safeVal = String(val).replace(/'/g, "'\\''");
     parts.push(`  -H '${k}: ${safeVal}'`);
@@ -203,7 +221,14 @@ function buildCurlCommandForSelectedStep() {
     const jsonBody = JSON.stringify(step.request_body).replace(/'/g, "'\\''");
     parts.push(`  -d '${jsonBody}'`);
   }
-  return parts.join(" \\\n");
+  const cmd = parts.join(" \\\n");
+  if (replacedClosedSession) {
+    return (
+      "# Note: The test session was closed via DELETE. Run initialize first and replace <MCP_SESSION_ID> with the live Mcp-Session-Id response header.\n" +
+      cmd
+    );
+  }
+  return cmd;
 }
 
 export async function runEndpointTest(withToolCall) {
@@ -248,9 +273,17 @@ export async function runEndpointTest(withToolCall) {
       showToast(errMsg, true);
       return;
     }
-    state.testResult = res.data;
-    const firstFailIdx = (res.data.steps || []).findIndex((s) => !s.ok);
-    state.selectedStepIdx = firstFailIdx >= 0 ? firstFailIdx : 0;
+    setState("testResult", res.data);
+    const steps = res.data.steps || [];
+    const firstFailIdx = steps.findIndex((s) => !s.ok);
+    if (firstFailIdx >= 0) {
+      setState("selectedStepIdx", firstFailIdx);
+    } else if (withToolCall) {
+      const callIdx = steps.findIndex((s) => String(s.step || "").startsWith("tools/call"));
+      setState("selectedStepIdx", callIdx >= 0 ? callIdx : 0);
+    } else {
+      setState("selectedStepIdx", 0);
+    }
     renderTestResult(res.data);
     if (res.data.ok) {
       showToast("MCP diagnostic succeeded");
@@ -267,9 +300,20 @@ export async function runEndpointTest(withToolCall) {
   }
 }
 
+function updateActiveStepSelection() {
+  const list = $("tester-steps-list");
+  if (!list) return;
+  const buttons = list.querySelectorAll(".step-item");
+  buttons.forEach((btn, idx) => {
+    const isAct = idx === state.selectedStepIdx;
+    btn.classList.toggle("active", isAct);
+    btn.setAttribute("aria-pressed", isAct ? "true" : "false");
+  });
+}
+
 export function renderTestResult(result) {
   const tools = Array.isArray(result.tools) ? result.tools : [];
-  state.discoveredTools = tools;
+  setState("discoveredTools", tools);
   $("tester-tools-count").textContent = `${tools.length} tools discovered`;
   const sel = $("tester-tool-select");
   const prevTool = sel.value;
@@ -290,7 +334,7 @@ export function renderTestResult(result) {
       sel.value = prevTool;
     }
   }
-  renderSelectedToolSchema({ forceTemplate: false });
+  renderSelectedToolSchema({ forceTemplate: sel.value !== prevTool });
 
   $("tester-cleanup-badge").classList.toggle("hidden", !result.session_cleaned);
 
@@ -300,7 +344,9 @@ export function renderTestResult(result) {
   steps.forEach((step, idx) => {
     const btn = document.createElement("button");
     btn.type = "button";
-    btn.className = "step-item" + (idx === state.selectedStepIdx ? " active" : "");
+    const isAct = idx === state.selectedStepIdx;
+    btn.className = "step-item" + (isAct ? " active" : "");
+    btn.setAttribute("aria-pressed", isAct ? "true" : "false");
 
     const left = document.createElement("span");
     const badge = document.createElement("span");
@@ -318,8 +364,9 @@ export function renderTestResult(result) {
     btn.appendChild(left);
     btn.appendChild(latency);
     btn.addEventListener("click", () => {
-      state.selectedStepIdx = idx;
-      renderTestResult(state.testResult);
+      setState("selectedStepIdx", idx);
+      updateActiveStepSelection();
+      renderInspector();
     });
     list.appendChild(btn);
   });
@@ -359,19 +406,20 @@ export function initTesterListeners() {
   const toolSelect = $("tester-tool-select");
   if (toolSelect) {
     toolSelect.addEventListener("change", () => {
-      renderSelectedToolSchema({ forceTemplate: false });
+      setState("testerArgsDirty", false);
+      renderSelectedToolSchema({ forceTemplate: true });
     });
   }
   const argsEl = $("tester-tool-args");
   if (argsEl) {
     argsEl.addEventListener("input", () => {
-      state.testerArgsDirty = true;
+      setState("testerArgsDirty", true);
     });
   }
   const resetBtn = $("btn-reset-tool-args");
   if (resetBtn) {
     resetBtn.addEventListener("click", () => {
-      state.testerArgsDirty = false;
+      setState("testerArgsDirty", false);
       renderSelectedToolSchema({ forceTemplate: true });
       showToast("Reset tool arguments to schema template");
     });

@@ -6,9 +6,13 @@ from __future__ import annotations
 
 import http
 import json
-import socket
-import time
+import threading
 from typing import Any, Dict, Mapping, Optional, Tuple
+
+from common.http_server import (
+    _drain_overload_socket as _common_drain_overload_socket,
+    send_overload_503 as _common_send_overload_503,
+)
 
 JSONRPC_INVALID_REQUEST: int = -32600
 JSONRPC_INTERNAL_ERROR: int = -32603
@@ -17,84 +21,20 @@ JSONRPC_AUTH_ERROR: int = -32003
 JSONRPC_NOT_FOUND: int = -32004
 
 _DEFAULT_HTTP_ERRORS: Dict[int, Tuple[str, str, str, bool]] = {
-    400: (
-        "invalid_request",
-        "Request is malformed or missing required parameters.",
-        "Check the HTTP method, headers, query parameters, and request body.",
-        False,
-    ),
-    401: (
-        "unauthorized",
-        "Authentication is required.",
-        "Provide valid credentials and retry the request.",
-        True,
-    ),
-    403: (
-        "forbidden",
-        "Request is not permitted for this host, origin, or scope.",
-        "Verify the Host/Origin headers and granted OAuth scopes.",
-        False,
-    ),
-    404: (
-        "not_found",
-        "The requested endpoint or resource was not found.",
-        "Verify the request path and target server ID.",
-        False,
-    ),
-    405: (
-        "method_not_allowed",
-        "HTTP method is not supported on this endpoint.",
-        "Use a supported HTTP method for this route.",
-        False,
-    ),
-    409: (
-        "invalid_state",
-        "Request conflicts with the current resource state.",
-        "Refresh the current state before retrying.",
-        False,
-    ),
-    413: (
-        "too_large",
-        "Request body exceeds the configured size limit.",
-        "Reduce the request payload size and retry.",
-        False,
-    ),
-    415: (
-        "unsupported_media_type",
-        "Unsupported Content-Type header.",
-        "Send the request with the expected Content-Type header.",
-        False,
-    ),
-    429: (
-        "too_many_requests",
-        "Rate limit exceeded.",
-        "Wait for the Retry-After interval before retrying.",
-        True,
-    ),
-    500: (
-        "server_error",
-        "Internal proxy error.",
-        "Inspect proxy logs and verify store/registry files are readable.",
-        True,
-    ),
-    501: (
-        "method_not_implemented",
-        "HTTP method is not implemented by this server.",
-        "Use a standard supported HTTP method such as GET, POST, HEAD, DELETE, or OPTIONS.",
-        False,
-    ),
-    502: (
-        "upstream_unavailable",
-        "Upstream MCP bridge is unreachable or returned an error.",
-        "Verify the local MCP bridge is running and retry shortly.",
-        True,
-    ),
-    503: (
-        "server_busy",
-        "Proxy connection limit reached.",
-        "Wait for the Retry-After interval and retry the request.",
-        True,
-    ),
+    400: ("invalid_request", "Request is malformed or missing required parameters.", "Check the HTTP method, headers, query parameters, and request body.", False),
+    401: ("unauthorized", "Authentication is required.", "Provide valid credentials and retry the request.", True),
+    403: ("forbidden", "Request is not permitted for this host, origin, or scope.", "Verify the Host/Origin headers and granted OAuth scopes.", False),
+    404: ("not_found", "The requested endpoint or resource was not found.", "Verify the request path and target server ID.", False),
+    405: ("method_not_allowed", "HTTP method is not supported on this endpoint.", "Use a supported HTTP method for this route.", False),
+    408: ("request_timeout", "Request body read timed out.", "Send the complete HTTP request body within the configured timeout.", True),
+    409: ("invalid_state", "Request conflicts with the current resource state.", "Refresh the current state before retrying.", False),
+    413: ("too_large", "Request body exceeds the configured size limit.", "Reduce the request payload size and retry.", False),
+    415: ("unsupported_media_type", "Unsupported Content-Type header.", "Send the request with the expected Content-Type header.", False),
+    429: ("too_many_requests", "Rate limit exceeded.", "Wait for the Retry-After interval before retrying.", True),
+    500: ("server_error", "Internal proxy error.", "Inspect proxy logs and verify store/registry files are readable.", True),
+    501: ("method_not_implemented", "HTTP method is not implemented by this server.", "Use a standard supported HTTP method such as GET, POST, HEAD, DELETE, or OPTIONS.", False),
+    502: ("upstream_unavailable", "Upstream MCP bridge is unreachable or returned an error.", "Verify the local MCP bridge is running and retry shortly.", True),
+    503: ("server_busy", "Proxy connection limit reached.", "Wait for the Retry-After interval and retry the request.", True),
 }
 
 _ERROR_CODE_DEFAULTS: Dict[str, Tuple[str, str, Optional[bool]]] = {
@@ -163,11 +103,8 @@ _ERROR_CODE_DEFAULTS: Dict[str, Tuple[str, str, Optional[bool]]] = {
         "Wait for the Retry-After interval before retrying.",
         True,
     ),
-    "too_large": (
-        "Request payload exceeds the maximum allowed size.",
-        "Reduce the request body size and retry.",
-        False,
-    ),
+    "too_large": ("Request payload exceeds the maximum allowed size.", "Reduce the request body size and retry.", False),
+    "request_timeout": ("Request body read timed out.", "Send the complete request body promptly and retry.", True),
     "unsupported_media_type": (
         "Unsupported Content-Type header.",
         "Send Content-Type: application/json for this endpoint.",
@@ -356,21 +293,20 @@ def send_handler_send_error_json(
 
 
 def mcp_body_error_payload(err_status: int) -> Dict[str, Any]:
-    """Return canonical JSON-RPC 2.0 payload for HTTP 400 or 413 body read errors."""
+    """Return canonical JSON-RPC 2.0 payload for HTTP 400, 408, or 413 body read errors."""
     if err_status == 413:
         return jsonrpc_error_payload(
-            JSONRPC_INVALID_REQUEST,
-            "Request body exceeds maximum allowed size.",
-            reason="payload_too_large",
-            hint="Reduce the MCP request payload size and retry.",
-            retryable=False,
+            JSONRPC_INVALID_REQUEST, "Request body exceeds maximum allowed size.",
+            reason="payload_too_large", hint="Reduce the MCP request payload size and retry.", retryable=False,
+        )
+    if err_status == 408:
+        return jsonrpc_error_payload(
+            JSONRPC_INVALID_REQUEST, "Timed out reading HTTP request body.",
+            reason="request_timeout", hint="Send the complete MCP request body promptly and retry.", retryable=True,
         )
     return jsonrpc_error_payload(
-        JSONRPC_INVALID_REQUEST,
-        "Malformed HTTP request body or framing.",
-        reason="invalid_request",
-        hint="Send a valid Content-Length or chunked HTTP request body.",
-        retryable=False,
+        JSONRPC_INVALID_REQUEST, "Malformed HTTP request body or framing.",
+        reason="invalid_request", hint="Send a valid Content-Length or chunked HTTP request body.", retryable=False,
     )
 
 
@@ -392,24 +328,11 @@ def _drain_overload_socket(
     max_drain_bytes: int = 65536,
 ) -> None:
     """Half-close write side and drain unread peer bytes/EOF to avoid TCP RST."""
-    try:
-        request.shutdown(socket.SHUT_WR)
-    except (AttributeError, OSError):
-        pass
-    deadline = time.monotonic() + max(0.0, drain_timeout)
-    drained = 0
-    while drained < max_drain_bytes:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            break
-        try:
-            request.settimeout(remaining)
-            chunk = request.recv(min(4096, max_drain_bytes - drained))
-        except (AttributeError, OSError):
-            break
-        if not chunk:
-            break
-        drained += len(chunk)
+    _common_drain_overload_socket(
+        request,
+        drain_timeout=drain_timeout,
+        max_drain_bytes=max_drain_bytes,
+    )
 
 
 def send_overload_503(
@@ -425,19 +348,37 @@ def send_overload_503(
         retryable=True,
         reason="connection_limit_reached",
     )
-    body = json.dumps(payload).encode("utf-8")
-    raw_resp = (
-        "HTTP/1.1 503 Service Unavailable\r\n"
-        "Content-Type: application/json\r\n"
-        f"Retry-After: {int(retry_after)}\r\n"
-        f"Content-Length: {len(body)}\r\n"
-        "Cache-Control: no-store\r\n"
-        "Connection: close\r\n"
-        "\r\n"
-    ).encode("ascii") + body
-    try:
-        request.settimeout(0.5)
-        request.sendall(raw_resp)
-    except OSError:
+    _common_send_overload_503(
+        request,
+        retry_after=retry_after,
+        drain_timeout=drain_timeout,
+        write_timeout=0.5,
+        payload=payload,
+        drain_fn=_drain_overload_socket,
+    )
+
+
+def dispatch_overload_503(
+    server: Any,
+    request: Any,
+    overload_sem: threading.BoundedSemaphore,
+) -> None:
+    """Send 503 overload response off the accept loop using a bounded daemon worker."""
+    if not overload_sem.acquire(blocking=False):
+        server.shutdown_request(request)
         return
-    _drain_overload_socket(request, drain_timeout=drain_timeout)
+
+    def _worker() -> None:
+        try:
+            send_overload_503(request)
+        finally:
+            try:
+                server.shutdown_request(request)
+            finally:
+                overload_sem.release()
+
+    try:
+        threading.Thread(target=_worker, daemon=True).start()
+    except Exception:
+        overload_sem.release()
+        server.shutdown_request(request)

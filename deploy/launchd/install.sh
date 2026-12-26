@@ -3,15 +3,19 @@ set -euo pipefail
 
 usage() {
   cat >&2 <<EOF
-Usage: $0 [--no-start] [--conf-dir <path>] <public-host>
+Usage: $0 [options] <public-host>
 
 Install or upgrade GeminiWebMCP macOS LaunchAgents (bridge, proxy, and local admin GUI).
 Preserves existing <conf-dir>/mcp_servers.json and merges custom overrides in <conf-dir>/env.
 
 Options:
-  --no-start          Install files and plist definitions without calling launchctl
-  --conf-dir <path>   Config directory (default: ~/.config/mcp-auth-proxy)
-  -h, --help          Show this help message
+  --no-start             Install files and plist definitions without calling launchctl
+  --conf-dir <path>      Config directory (default: ~/.config/mcp-auth-proxy)
+  --bridge-port <port>   Bridge localhost port (default: 8010, or existing env value)
+  --proxy-port <port>    Proxy localhost port (default: 8020, or existing env value)
+  --admin-port <port>    Admin GUI localhost port (default: 8030, or existing env value)
+  --child-cmd <cmd>      Custom stdio MCP command (sets MCP_CHILD_CMD in env)
+  -h, --help             Show this help message
 
 Example:
   $0 my-mac.tailnet-name.ts.net
@@ -20,6 +24,11 @@ EOF
 
 NO_START=0
 CONF_DIR_ARG=""
+BRIDGE_PORT_ARG=""
+PROXY_PORT_ARG=""
+ADMIN_PORT_ARG=""
+CHILD_CMD_ARG=""
+CHILD_CMD_SET=0
 PUBLIC_HOST_RAW=""
 
 while [ $# -gt 0 ]; do
@@ -31,6 +40,27 @@ while [ $# -gt 0 ]; do
     --conf-dir)
       [ $# -ge 2 ] || { echo "Error: --conf-dir requires a value." >&2; exit 1; }
       CONF_DIR_ARG="$2"
+      shift 2
+      ;;
+    --bridge-port)
+      [ $# -ge 2 ] || { echo "Error: --bridge-port requires a value." >&2; exit 1; }
+      BRIDGE_PORT_ARG="$2"
+      shift 2
+      ;;
+    --proxy-port)
+      [ $# -ge 2 ] || { echo "Error: --proxy-port requires a value." >&2; exit 1; }
+      PROXY_PORT_ARG="$2"
+      shift 2
+      ;;
+    --admin-port)
+      [ $# -ge 2 ] || { echo "Error: --admin-port requires a value." >&2; exit 1; }
+      ADMIN_PORT_ARG="$2"
+      shift 2
+      ;;
+    --child-cmd)
+      [ $# -ge 2 ] || { echo "Error: --child-cmd requires a value." >&2; exit 1; }
+      CHILD_CMD_ARG="$2"
+      CHILD_CMD_SET=1
       shift 2
       ;;
     -h|--help)
@@ -71,6 +101,22 @@ if printf '%s' "$PUBLIC_HOST" | grep -q '[[:space:]/]'; then
   exit 1
 fi
 
+validate_port() {
+  local label="$1"
+  local val="$2"
+  if [ -z "$val" ]; then
+    return 0
+  fi
+  if ! printf '%s' "$val" | grep -Eq '^[0-9]+$' || [ "$val" -lt 1 ] || [ "$val" -gt 65535 ]; then
+    echo "Error: ${label} must be an integer between 1 and 65535 (got '${val}')." >&2
+    exit 1
+  fi
+}
+
+validate_port "--bridge-port" "$BRIDGE_PORT_ARG"
+validate_port "--proxy-port" "$PROXY_PORT_ARG"
+validate_port "--admin-port" "$ADMIN_PORT_ARG"
+
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
@@ -86,23 +132,70 @@ if ! "$PYTHON_BIN" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3,
   exit 1
 fi
 
+DEFAULT_CONF_DIR="$HOME/.config/mcp-auth-proxy"
 SERVICE_DIR="$HOME/services/mcp-auth-proxy"
-CONF_DIR="${CONF_DIR_ARG:-${MCP_PROXY_CONF:-$HOME/.config/mcp-auth-proxy}}"
+CONF_DIR="${CONF_DIR_ARG:-${MCP_PROXY_CONF:-$DEFAULT_CONF_DIR}}"
 LOG_DIR="$HOME/Library/Logs"
 AGENT_DIR="$HOME/Library/LaunchAgents"
 ENV_FILE="$CONF_DIR/env"
 REGISTRY_FILE="$CONF_DIR/mcp_servers.json"
 
-# 2. Auto-detect Node/npx (PATH, Homebrew, nvm, fnm, volta)
+# 2. Auto-detect Node 20+/npx (PATH, Homebrew, nvm, fnm, volta)
+check_node_version() {
+  local node_bin="$1"
+  local npx_bin="$2"
+  if [ -z "$node_bin" ] || [ ! -x "$node_bin" ] || [ -z "$npx_bin" ] || [ ! -x "$npx_bin" ]; then
+    return 1
+  fi
+  local ver major
+  ver="$("$node_bin" -v 2>/dev/null || true)"
+  major="$(printf '%s' "$ver" | sed -n 's/^v\([0-9][0-9]*\).*/\1/p')"
+  if [ -z "$major" ] || [ "$major" -lt 20 ]; then
+    return 2
+  fi
+  return 0
+}
+
+list_versioned_node_bins() {
+  local base_dir="$1"
+  local rel_bin="$2"
+  [ -d "$base_dir" ] || return 0
+  "$PYTHON_BIN" - "$base_dir" "$rel_bin" <<'PY'
+import os
+import re
+import sys
+
+base_dir, rel_bin = sys.argv[1], sys.argv[2]
+
+def semver_key(name):
+    m = re.match(r'^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?', name)
+    if m:
+        nums = tuple(int(g) if g is not None else 0 for g in m.groups())
+        return (1, nums, name)
+    return (0, (0, 0, 0), name)
+
+try:
+    entries = os.listdir(base_dir)
+except OSError:
+    entries = []
+
+for name in sorted(entries, key=semver_key, reverse=True):
+    bin_dir = os.path.join(base_dir, name, rel_bin)
+    npx_path = os.path.join(bin_dir, "npx")
+    if os.path.isfile(npx_path) and os.access(npx_path, os.X_OK):
+        print(bin_dir)
+PY
+}
+
 detect_node_dir() {
+  local candidates=()
   local npx_in_path
   npx_in_path="$(command -v npx || true)"
   if [ -n "$npx_in_path" ] && [ -x "$npx_in_path" ]; then
-    dirname "$npx_in_path"
-    return 0
+    candidates+=("$(dirname "$npx_in_path")")
   fi
 
-  local candidates=()
+  local std_dir
   for std_dir in /opt/homebrew/bin /usr/local/bin; do
     [ -x "$std_dir/npx" ] && candidates+=("$std_dir")
   done
@@ -110,16 +203,17 @@ detect_node_dir() {
   local nvm_root="${NVM_DIR:-$HOME/.nvm}"
   if [ -d "$nvm_root/versions/node" ]; then
     while IFS= read -r d; do
-      [ -x "$d/npx" ] && candidates+=("$d")
-    done < <(ls -1d "$nvm_root"/versions/node/*/bin 2>/dev/null | sort -r)
+      [ -n "$d" ] && candidates+=("$d")
+    done < <(list_versioned_node_bins "$nvm_root/versions/node" "bin")
   fi
 
   local fnm_roots=("${FNM_DIR:-$HOME/.local/share/fnm}" "$HOME/Library/Application Support/fnm" "$HOME/.fnm")
+  local fnm_root
   for fnm_root in "${fnm_roots[@]}"; do
     if [ -d "$fnm_root/node-versions" ]; then
       while IFS= read -r d; do
-        [ -x "$d/npx" ] && candidates+=("$d")
-      done < <(ls -1d "$fnm_root"/node-versions/*/installation/bin 2>/dev/null | sort -r)
+        [ -n "$d" ] && candidates+=("$d")
+      done < <(list_versioned_node_bins "$fnm_root/node-versions" "installation/bin")
     fi
   done
 
@@ -127,6 +221,14 @@ detect_node_dir() {
   if [ -x "$volta_bin/npx" ]; then
     candidates+=("$volta_bin")
   fi
+
+  local dir
+  for dir in "${candidates[@]}"; do
+    if check_node_version "${dir}/node" "${dir}/npx"; then
+      printf '%s' "$dir"
+      return 0
+    fi
+  done
 
   if [ ${#candidates[@]} -gt 0 ]; then
     printf '%s' "${candidates[0]}"
@@ -148,10 +250,13 @@ fi
 
 # Determine whether Node 20+ / npx is required based on MCP_CHILD_CMD and mcp_servers.json
 EFFECTIVE_CHILD_CMD=""
-if [ -n "${MCP_CHILD_CMD:-}" ]; then
+if [ "$CHILD_CMD_SET" -eq 1 ]; then
+  EFFECTIVE_CHILD_CMD="$CHILD_CMD_ARG"
+elif [ -n "${MCP_CHILD_CMD:-}" ]; then
   EFFECTIVE_CHILD_CMD="$MCP_CHILD_CMD"
 elif [ -f "$ENV_FILE" ]; then
   EFFECTIVE_CHILD_CMD="$("$PYTHON_BIN" - "$ENV_FILE" <<'PY'
+import re
 import sys
 
 val = ""
@@ -169,7 +274,10 @@ try:
             k = k.strip()
             v = v.strip()
             if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+                quote = v[0]
                 v = v[1:-1]
+                if quote == '"':
+                    v = re.sub(r'\\(["\\])', r'\1', v)
             if k == "MCP_CHILD_CMD":
                 val = v
 except OSError:
@@ -227,21 +335,6 @@ print("require")
 PY
 )"
 
-check_node_version() {
-  local node_bin="$1"
-  local npx_bin="$2"
-  if [ -z "$node_bin" ] || [ ! -x "$node_bin" ] || [ -z "$npx_bin" ] || [ ! -x "$npx_bin" ]; then
-    return 1
-  fi
-  local ver major
-  ver="$("$node_bin" -v 2>/dev/null || true)"
-  major="$(printf '%s' "$ver" | sed -n 's/^v\([0-9][0-9]*\).*/\1/p')"
-  if [ -z "$major" ] || [ "$major" -lt 20 ]; then
-    return 2
-  fi
-  return 0
-}
-
 if [ "$NODE_REQUIREMENT" = "require" ] || [ "$NODE_REQUIREMENT" = "warn_registry" ]; then
   node_rc=0
   check_node_version "$NODE_BIN" "$NPX_BIN" || node_rc=$?
@@ -255,7 +348,7 @@ if [ "$NODE_REQUIREMENT" = "require" ] || [ "$NODE_REQUIREMENT" = "warn_registry
     if [ "$NODE_REQUIREMENT" = "warn_registry" ]; then
       echo "Warning: ${msg} Continuing because ${REGISTRY_FILE} exists." >&2
     else
-      echo "Error: ${msg} Install Node.js 20+, or set MCP_CHILD_CMD for a non-Node MCP server." >&2
+      echo "Error: ${msg} Install Node.js 20+, or pass --child-cmd (or set MCP_CHILD_CMD) for a non-Node MCP server." >&2
       exit 1
     fi
   fi
@@ -334,17 +427,36 @@ if [ -f "$REGISTRY_FILE" ]; then
 fi
 
 # 4. Safely merge/update <CONF_DIR>/env (chmod 600) without sourcing it
-"$PYTHON_BIN" - "$ENV_FILE" "$PUBLIC_HOST" "$CONF_DIR" "${MCP_CHILD_CMD:-}" <<'PY'
+"$PYTHON_BIN" - "$ENV_FILE" "$PUBLIC_HOST" "$CONF_DIR" "$BRIDGE_PORT_ARG" "$PROXY_PORT_ARG" "$ADMIN_PORT_ARG" "$CHILD_CMD_SET" "$CHILD_CMD_ARG" "${MCP_CHILD_CMD:-}" <<'PY'
 import os
 import sys
 
-env_path, public_host, conf_dir, child_cmd_env = sys.argv[1:5]
+(
+    env_path,
+    public_host,
+    conf_dir,
+    bridge_port,
+    proxy_port,
+    admin_port,
+    child_cmd_set,
+    child_cmd_arg,
+    child_cmd_env,
+) = sys.argv[1:10]
 
 updates = {
     "MCP_PUBLIC_HOST": public_host,
     "MCP_PROXY_CONF": conf_dir,
 }
-if child_cmd_env:
+if bridge_port:
+    updates["MCP_BRIDGE_PORT"] = bridge_port
+    updates["MCP_UPSTREAM_PORT"] = bridge_port
+if proxy_port:
+    updates["MCP_PROXY_PORT"] = proxy_port
+if admin_port:
+    updates["MCP_ADMIN_PORT"] = admin_port
+if child_cmd_set == "1":
+    updates["MCP_CHILD_CMD"] = child_cmd_arg
+elif child_cmd_env:
     updates["MCP_CHILD_CMD"] = child_cmd_env
 
 def format_value(val):
@@ -410,6 +522,7 @@ read -r EFF_BRIDGE_PORT EFF_PROXY_PORT EFF_ADMIN_PORT < <("$PYTHON_BIN" - \
   "$ENV_FILE" "$PYTHON_BIN" "$LAUNCH_PATH" "$SERVICE_DIR" "$CONF_DIR" "$LOG_DIR" "$PUBLIC_HOST" \
   "$BRIDGE_PLIST" "$PROXY_PLIST" "$ADMIN_PLIST" <<'PY'
 import os
+import re
 import sys
 from xml.sax.saxutils import escape
 
@@ -445,7 +558,10 @@ def parse_env_file(path):
                 continue
             v = v.strip()
             if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+                quote = v[0]
                 v = v[1:-1]
+                if quote == '"':
+                    v = re.sub(r'\\(["\\])', r'\1', v)
             result[k] = v
     return result
 
@@ -502,8 +618,22 @@ def write_plist(path, label, script_name, base_env, launchd_log_name):
 </dict>
 </plist>
 """
-    with open(path, "w", encoding="utf-8") as fh:
-        fh.write(plist_xml)
+    tmp_path = f"{path}.tmp.{os.getpid()}"
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(plist_xml)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, path)
+        os.chmod(path, 0o600)
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 bridge_env = {
     "PATH": launch_path,
@@ -542,6 +672,7 @@ write_plist(
 )
 
 admin_env = {
+    "PATH": launch_path,
     "PYTHONUNBUFFERED": "1",
     "PYTHONUTF8": "1",
     "MCP_ADMIN_HOST": "127.0.0.1",
@@ -616,6 +747,17 @@ echo "Logs: ${LOG_DIR}/mcp-auth-proxy.log"
 
 PUBLIC_HOST_DISPLAY="${PUBLIC_HOST:-<your-tailscale-host>}"
 OWNER_CODE_FILE="${CONF_DIR}/owner_code"
+SNIPPETS_CONF_ARG="$("$PYTHON_BIN" - "$CONF_DIR" "$DEFAULT_CONF_DIR" <<'PY'
+import os
+import shlex
+import sys
+
+conf_dir = os.path.abspath(os.path.expanduser(sys.argv[1]))
+default_dir = os.path.abspath(os.path.expanduser(sys.argv[2]))
+if conf_dir != default_dir:
+    print(f" --conf-dir {shlex.quote(sys.argv[1])}")
+PY
+)"
 echo ""
 echo "Next Steps:"
 echo "  1. Expose the proxy over HTTPS with Tailscale Funnel:"
@@ -626,4 +768,4 @@ echo "  3. Open the local Admin GUI to manage servers and OAuth:"
 echo "       http://127.0.0.1:${EFF_ADMIN_PORT}"
 echo "     Sign in using the owner_code stored in: ${OWNER_CODE_FILE}"
 echo "  4. Generate ready-to-paste client configs and smoke tests:"
-echo "       ${PYTHON_BIN} \"${SERVICE_DIR}/registry.py\" snippets"
+echo "       ${PYTHON_BIN} \"${SERVICE_DIR}/registry.py\" snippets${SNIPPETS_CONF_ARG}"

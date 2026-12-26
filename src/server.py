@@ -9,37 +9,26 @@ from __future__ import annotations
 import os
 import re
 import sys
+import threading
 import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Type
 
-try:
-    from common.env import env_float as _env_float, env_int as _env_int
-    from common.files import write_secret_file as _write_secret_file
-    from common.http_server import BoundedThreadingHTTPServer
-    from common.logging import LogRingBuffer, _RotatingLogStream
-    from common.net import (
-        ct_eq as _ct_eq, host_header_hostname as _host_header_hostname, is_loopback_host as _is_loopback_bind,
-    )
-    from proxy import (
-        cli as _cli, config as _config, errors as _errors, internal_api as _internal_api,
-        log_summary as _log_summary, mcp_proxy as _mcp_proxy, oauth as _oauth,
-        origin as _origin, routing as _routing, security as _security, store as _store,
-    )
-except ImportError:
-    from .common.env import env_float as _env_float, env_int as _env_int  # type: ignore[no-redef]
-    from .common.files import write_secret_file as _write_secret_file  # type: ignore[no-redef]
-    from .common.http_server import BoundedThreadingHTTPServer  # type: ignore[no-redef]
-    from .common.logging import LogRingBuffer, _RotatingLogStream  # type: ignore[no-redef]
-    from .common.net import (  # type: ignore[no-redef]
-        ct_eq as _ct_eq, host_header_hostname as _host_header_hostname, is_loopback_host as _is_loopback_bind,
-    )
-    from .proxy import (  # type: ignore[no-redef]
-        cli as _cli, config as _config, errors as _errors, internal_api as _internal_api,
-        log_summary as _log_summary, mcp_proxy as _mcp_proxy, oauth as _oauth,
-        origin as _origin, routing as _routing, security as _security, store as _store,
-    )
+from common.cli import emit_startup_error as _emit_startup_error
+from common.env import env_float as _env_float, env_int as _env_int
+from common.files import write_secret_file as _write_secret_file
+from common.http_server import BoundedThreadingHTTPServer
+from common.logging import LogRingBuffer, RotatingLogStream
+_RotatingLogStream = RotatingLogStream
+from common.net import (
+    ct_eq as _ct_eq, host_header_hostname as _host_header_hostname, is_loopback_host as _is_loopback_bind,
+)
+from proxy import (
+    cli as _cli, config as _config, errors as _errors, internal_api as _internal_api,
+    log_summary as _log_summary, mcp_proxy as _mcp_proxy, oauth as _oauth,
+    origin as _origin, routing as _routing, security as _security, store as _store,
+)
 
 # Refresh config and reset mutable caches on import / importlib.reload(server).
 _config.bind_facade(None)
@@ -186,36 +175,41 @@ class ProxyServer(BoundedThreadingHTTPServer):
         max_connections: Optional[int] = None,
     ) -> None:
         cap = int(_config.get_setting("MAX_CONNECTIONS")) if max_connections is None else max(1, int(max_connections))
-        super().__init__(server_address, handler_cls, max_connections=cap)
-
-    def process_request(self, request: Any, client_address: Any) -> None:
-        if not self._conn_sem.acquire(blocking=False):
-            _errors.send_overload_503(request)
-            self.shutdown_request(request)
-            return
-        try:
-            ThreadingHTTPServer.process_request(self, request, client_address)
-        except Exception:
-            self._conn_sem.release()
-            raise
+        self._overload_sem: threading.BoundedSemaphore = threading.BoundedSemaphore(max(4, min(32, cap)))
+        super().__init__(
+            server_address,
+            handler_cls,
+            max_connections=cap,
+            overload_handler=lambda srv, req: _errors.dispatch_overload_503(srv, req, self._overload_sem),
+        )
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    args = _cli.build_parser().parse_args(argv)
+    parser = _cli.build_parser()
+    args = parser.parse_args(argv)
     if args.check_config:
-        return _cli.emit_check_config(as_json=bool(args.json))
-    if _CONFIG_LOAD_ERROR is not None:
-        print(f"Error: {_CONFIG_LOAD_ERROR}", file=sys.stderr)
+        return _cli.emit_check_config(as_json=bool(args.json), conf_dir=args.conf_dir)
+    try:
+        effective_env = _cli.prepare_startup_env(args.conf_dir)
+        _config.reload_config(env=effective_env)
+        _store.reset_state()
+        _security.reset_state()
+        listen_host = str(_config.get_setting("LISTEN_HOST"))
+        listen_port = int(_config.get_setting("LISTEN_PORT"))
+        _security._validate_bind_host(listen_host)
+        srv = ProxyServer((listen_host, listen_port), Handler)
+    except (ValueError, SystemExit) as exc:
+        _emit_startup_error("proxy", str(exc), as_json=bool(args.json), prog=parser.prog)
+        return 1
+    except OSError as exc:
+        _emit_startup_error("proxy", f"Error binding proxy server: {exc}", as_json=bool(args.json), prog=parser.prog)
         return 1
 
-    listen_host = str(_config.get_setting("LISTEN_HOST"))
-    listen_port = int(_config.get_setting("LISTEN_PORT"))
-    _security._validate_bind_host(listen_host)
     log_file = str(_config.get_setting("LOG_FILE"))
     if log_file:
-        log_fh = _RotatingLogStream(log_file, max_bytes=int(_config.get_setting("LOG_MAX_BYTES")))
-        sys.stdout = log_fh  # type: ignore[assignment]
-        sys.stderr = log_fh  # type: ignore[assignment]
+        log_fh = RotatingLogStream(log_file, max_bytes=int(_config.get_setting("LOG_MAX_BYTES")))
+        sys.stdout = log_fh
+        sys.stderr = log_fh
     conf_dir = str(_config.get_setting("CONF_DIR"))
     os.makedirs(conf_dir, mode=0o700, exist_ok=True)
     try:
@@ -229,7 +223,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             _security._log(f"generated {name}")
     with _store._lock, _store.store_file_lock():
         _store._save_store(_store._load_store())
-    srv = ProxyServer((listen_host, listen_port), Handler)
     _security._log(
         f"mcp-auth-proxy listening on {listen_host}:{listen_port} -> upstream "
         f"{_config.get_setting('UPSTREAM_HOST')}:{_config.get_setting('UPSTREAM_PORT')}"

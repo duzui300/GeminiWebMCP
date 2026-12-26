@@ -4,11 +4,31 @@ Python 3.9+ standard library only.
 """
 from __future__ import annotations
 
-from typing import Mapping, Optional, Sequence
+from typing import Mapping, Optional, Sequence, Set, Tuple
 import math
 import os
 
 DEFAULT_CONF_DIR = "~/.config/mcp-auth-proxy"
+DEFAULT_PUBLIC_HOST = "mcp.example.com"
+DEFAULT_TRUSTED_REDIRECT_HOSTS: Tuple[str, ...] = (
+    "oauth-redirect.googleusercontent.com",
+    "gemini.google.com",
+    "chatgpt.com",
+)
+DEFAULT_TRUSTED_REDIRECT_HOSTS_CSV: str = ",".join(DEFAULT_TRUSTED_REDIRECT_HOSTS)
+
+
+def parse_trusted_redirect_hosts(
+    raw: Optional[str] = None,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+) -> Set[str]:
+    """Parse comma-separated exact trusted OAuth redirect hostnames (lowercased)."""
+    if raw is None:
+        raw = env_lookup(env).get(
+            "MCP_TRUSTED_REDIRECT_HOSTS", DEFAULT_TRUSTED_REDIRECT_HOSTS_CSV
+        )
+    return {h.strip().lower() for h in str(raw).split(",") if h.strip()}
 
 
 def env_lookup(env: Optional[Mapping[str, str]] = None) -> Mapping[str, str]:
@@ -101,9 +121,13 @@ get_conf_dir = resolve_conf_dir
 
 __all__ = [
     "DEFAULT_CONF_DIR",
+    "DEFAULT_PUBLIC_HOST",
+    "DEFAULT_TRUSTED_REDIRECT_HOSTS",
+    "DEFAULT_TRUSTED_REDIRECT_HOSTS_CSV",
     "env_lookup",
     "env_int",
     "env_float",
+    "parse_trusted_redirect_hosts",
     "resolve_conf_dir",
     "get_conf_dir",
     "_env_lookup",

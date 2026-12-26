@@ -102,7 +102,7 @@ class Wave7BProxyTests(unittest.TestCase):
         _StubUpstreamHandler.requests_seen = []
         self.upstream = HTTPServer(("127.0.0.1", 0), _StubUpstreamHandler)
         self.upstream_port = self.upstream.server_address[1]
-        threading.Thread(target=self.upstream.serve_forever, daemon=True).start()
+        threading.Thread(target=self.upstream.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
         self.addCleanup(lambda: (self.upstream.shutdown(), self.upstream.server_close()))
 
         self.master_bearer = "master_wave7b_secret_0123456789"
@@ -153,7 +153,7 @@ class Wave7BProxyTests(unittest.TestCase):
 
         self.proxy = self.server_mod.ProxyServer(("127.0.0.1", 0), self.server_mod.Handler)
         self.port = self.proxy.server_address[1]
-        threading.Thread(target=self.proxy.serve_forever, daemon=True).start()
+        threading.Thread(target=self.proxy.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
         self.addCleanup(lambda: (self.proxy.shutdown(), self.proxy.server_close()))
 
     def _restore_env(self):
@@ -274,10 +274,14 @@ class Wave7BProxyTests(unittest.TestCase):
         )
         self.assertIn(b"403", raw2.splitlines()[0])
 
-        # Comma-separated, port, userinfo, nested subdomain, disabled server, unknown label -> all 403
+        # Valid explicit :port on X-Forwarded-Host is stripped cleanly and accepted (200)
+        st_port, _, _ = self._req("GET", "/healthz", headers={"X-Forwarded-Host": "alpha.mcp.example.com:443"})
+        self.assertEqual(st_port, 200)
+
+        # Comma-separated, invalid port, userinfo, nested subdomain, disabled server, unknown label -> all 403
         bad_xfh_values = [
             "alpha.mcp.example.com, primary.example.com",
-            "alpha.mcp.example.com:443",
+            "alpha.mcp.example.com:99999",
             "user@alpha.mcp.example.com",
             "a.b.mcp.example.com",
             "disabled_srv.mcp.example.com",
@@ -654,6 +658,7 @@ class Wave7BProxyTests(unittest.TestCase):
         errors.send_overload_503(sock, retry_after=7, drain_timeout=0.2)
 
         self.assertIn(b"HTTP/1.1 503 Service Unavailable\r\n", sock.sent)
+        self.assertIn(b"X-Content-Type-Options: nosniff\r\n", sock.sent)
         self.assertIn(b"Retry-After: 7\r\n", sock.sent)
         self.assertIn(("shutdown", socket.SHUT_WR), events)
         shutdown_idx = events.index(("shutdown", socket.SHUT_WR))

@@ -11,7 +11,19 @@ import secrets
 import threading
 import time
 
+from .win_acl import harden_windows_acl as _harden_windows_acl
+
 MIN_REPLACE_RETRIES = 5
+
+
+def _maybe_harden_windows_acl(path: str, *, is_dir: bool = False) -> None:
+    """Apply restrictive NTFS ACLs on Windows (no-op on POSIX)."""
+    if os.name != "nt":
+        return
+    try:
+        _harden_windows_acl(path, is_dir=is_dir)
+    except OSError:
+        pass
 
 
 def write_secret_file(path: str, text: str) -> None:
@@ -23,6 +35,7 @@ def write_secret_file(path: str, text: str) -> None:
             os.chmod(parent, 0o700)
         except OSError:
             pass
+        _maybe_harden_windows_acl(parent, is_dir=True)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(text)
@@ -35,6 +48,7 @@ def write_secret_file(path: str, text: str) -> None:
         os.chmod(path, 0o600)
     except OSError:
         pass
+    _maybe_harden_windows_acl(path, is_dir=False)
 
 
 def ensure_secret_file(
@@ -54,6 +68,7 @@ def ensure_secret_file(
             os.chmod(parent, 0o700)
         except OSError:
             pass
+        _maybe_harden_windows_acl(parent, is_dir=True)
     gen = factory or (lambda: secrets.token_urlsafe(32))
     write_fn = write_secret_file if writer is None else writer
     for _ in range(40):
@@ -81,6 +96,7 @@ def ensure_secret_file(
             os.chmod(path, 0o600)
         except OSError:
             pass
+        _maybe_harden_windows_acl(path, is_dir=False)
         return tok, True
     # File existed but remained empty after waiting; populate atomically via temp + replace.
     tok = gen()
@@ -95,6 +111,7 @@ def ensure_secret_file(
         except OSError:
             pass
         raise
+    _maybe_harden_windows_acl(path, is_dir=False)
     with open(path, "r", encoding="utf-8") as f:
         return (f.read().strip() or tok), True
 
@@ -147,6 +164,18 @@ def atomic_write_json(
         os.chmod(abs_path, 0o600)
     except OSError:
         pass
+    _maybe_harden_windows_acl(abs_path, is_dir=False)
+
+
+def read_single_line_file(path: str) -> str:
+    """Read and return the first stripped line of *path*, or ``""`` if missing/unreadable."""
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            for line in fh:
+                return line.strip()
+        return ""
+    except OSError:
+        return ""
 
 
 _write_secret_file = write_secret_file
@@ -159,6 +188,7 @@ __all__ = [
     "write_secret_file",
     "ensure_secret_file",
     "atomic_write_json",
+    "read_single_line_file",
     "_write_secret_file",
     "_write_file_0600",
     "_ensure_secret_file",

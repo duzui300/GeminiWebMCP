@@ -19,6 +19,7 @@ import ctypes
 from ctypes import wintypes
 import datetime
 import os
+import re
 import subprocess
 import sys
 
@@ -200,7 +201,7 @@ def _load_env_file(env_path):
                     quote = v[0]
                     v = v[1:-1]
                     if quote == '"':
-                        v = v.replace('\\"', '"').replace("\\\\", "\\")
+                        v = re.sub(r'\\(["\\])', r'\1', v)
                 loaded[k] = v
     except OSError:
         pass
@@ -271,7 +272,8 @@ def _build_env(service, overrides):
         env["MCP_PUBLIC_HOST"] = pub
         env["MCP_PROXY_CONF"] = conf_dir
         env.setdefault("MCP_PROXY_PORT", "8020")
-        env.setdefault("MCP_UPSTREAM_PORT", "8010")
+        if not (env.get("MCP_UPSTREAM_PORT") or "").strip():
+            env["MCP_UPSTREAM_PORT"] = (env.get("MCP_BRIDGE_PORT") or "").strip() or "8010"
         env.setdefault("MCP_LOG_FILE", os.path.join(conf_dir, "proxy.log"))
         script_name = "server.py"
 

@@ -234,6 +234,35 @@ class TestSrcTypingCoverage(unittest.TestCase):
         with self.assertRaises(dataclasses.FrozenInstanceError):
             setattr(cfg, "cwd", "/tmp")
 
+    def test_common_types_exports_all_referenced_in_src(self) -> None:
+        """Every symbol exported in src/common/types.py:__all__ must be referenced elsewhere in src/."""
+        import common.types as common_types
+
+        exported = list(getattr(common_types, "__all__", ()))
+        self.assertGreater(len(exported), 0, "src/common/types.py must define a non-empty __all__")
+
+        types_path = (SRC_ROOT / "common" / "types.py").resolve()
+        referenced: set[str] = set()
+        for path in _iter_src_python_files():
+            if path.resolve() == types_path:
+                continue
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom):
+                    for alias in node.names:
+                        referenced.add(alias.name)
+                elif isinstance(node, ast.Name):
+                    referenced.add(node.id)
+                elif isinstance(node, ast.Attribute):
+                    referenced.add(node.attr)
+
+        unreferenced = [sym for sym in exported if sym not in referenced]
+        self.assertEqual(
+            unreferenced,
+            [],
+            f"Unused dead export(s) in src/common/types.py:__all__: {unreferenced}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

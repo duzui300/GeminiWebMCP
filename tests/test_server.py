@@ -94,7 +94,7 @@ class ServerUnitTests(unittest.TestCase):
 
         self.upstream = ThreadingHTTPServer(("127.0.0.1", 0), MockUpstream)
         self.upstream.daemon_threads = True
-        threading.Thread(target=self.upstream.serve_forever, daemon=True).start()
+        threading.Thread(target=self.upstream.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
         self.addCleanup(lambda: (self.upstream.shutdown(), self.upstream.server_close()))
 
         self._old_env = {}
@@ -125,7 +125,7 @@ class ServerUnitTests(unittest.TestCase):
 
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), self.server_mod.Handler)
         self.httpd.daemon_threads = True
-        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        threading.Thread(target=self.httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
         self.addCleanup(lambda: (self.httpd.shutdown(), self.httpd.server_close()))
         self.port = self.httpd.server_address[1]
 
@@ -1160,11 +1160,18 @@ class ServerUnitTests(unittest.TestCase):
             self.assertEqual(rec["bridge_token"], self.bridge_token)
             self.assertIsNone(rec["origin"])
 
-        # Default /mcp forwards to /mcp/<default_server> when explicit registry exists
+        # Bare /mcp auto-aggregates when >=2 servers are enabled and aggregate_mode is omitted (aligned with bridge)
         self.upstream_seen.clear()
         st, _, _ = self._req("GET", "/mcp?q=1", headers=auth)
         self.assertEqual(st, 200)
-        self.assertEqual(self.upstream_seen[0]["path"], "/mcp/alpha?q=1")
+        self.assertEqual(self.upstream_seen[0]["path"], "/mcp?q=1")
+
+        # When aggregate_mode="default", bare /mcp forwards to /mcp/<default_server>
+        self.upstream_seen.clear()
+        with mock.patch.object(self.server_mod, "AGGREGATE_MODE", "default"):
+            st, _, _ = self._req("GET", "/mcp?q=1", headers=auth)
+            self.assertEqual(st, 200)
+            self.assertEqual(self.upstream_seen[0]["path"], "/mcp/alpha?q=1")
 
         # Unknown, disabled, reserved, and malformed paths return 404 BEFORE auth and without upstream call
         self.upstream_seen.clear()
@@ -2196,7 +2203,7 @@ class ServerUnitTests(unittest.TestCase):
 
         srv = self.server_mod.ProxyServer(("127.0.0.1", 0), BlockingHandler, max_connections=2)
         port = srv.server_address[1]
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
         self.addCleanup(lambda: (release.set(), srv.shutdown(), srv.server_close()))
 
         results = []

@@ -7,7 +7,7 @@ from __future__ import annotations
 import queue
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 import uuid
 
 from .config import BridgeConfig, resolve_cfg_value
@@ -103,6 +103,10 @@ class SessionManager:
         with self._lock:
             self._on_close = callback
 
+    @staticmethod
+    def _has_active_sse_queues(queues: Sequence[QueueLike]) -> bool:
+        return any(bool(getattr(q, "blocks_eviction", True)) for q in queues)
+
     def _evict_locked(
         self,
         now: float,
@@ -113,7 +117,7 @@ class SessionManager:
         closed_sessions: List[Tuple[str, int]] = []
         expired = [
             sid for sid, s in self._sessions.items()
-            if (now - s["last_used"] > self._ttl) and not s["queues"]
+            if (now - s["last_used"] > self._ttl) and not self._has_active_sse_queues(s["queues"])
         ]
         for sid in expired:
             s = self._sessions.pop(sid, None)
@@ -123,7 +127,7 @@ class SessionManager:
             # Prefer evicting sessions without active SSE streams, oldest first.
             victim = min(
                 self._sessions.items(),
-                key=lambda kv: (1 if kv[1]["queues"] else 0, kv[1]["last_used"]),
+                key=lambda kv: (1 if self._has_active_sse_queues(kv[1]["queues"]) else 0, kv[1]["last_used"]),
             )[0]
             s = self._sessions.pop(victim, None)
             if s:
@@ -209,10 +213,15 @@ class SessionManager:
         counts: Dict[int, int] = {}
         with self._lock:
             for s in self._sessions.values():
-                if s["queues"] or (now - s["last_used"]) <= eff_window:
+                if self._has_active_sse_queues(s["queues"]) or (now - s["last_used"]) <= eff_window:
                     wid = int(s["worker_id"])
                     counts[wid] = counts.get(wid, 0) + 1
         return counts
+
+    def worker_session_count(self, worker_id: int) -> int:
+        """Return the number of active sessions currently attached to *worker_id*."""
+        with self._lock:
+            return sum(1 for s in self._sessions.values() if int(s["worker_id"]) == worker_id)
 
     def delete(self, sid: str) -> bool:
         with self._lock:

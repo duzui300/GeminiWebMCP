@@ -1,23 +1,52 @@
-import { state, $ } from "./state.js";
-import { apiFetch, showToast, armOrConfirmAction } from "./api.js";
-import { loadOverview } from "./overview.js";
+import { state, $, setState } from "./state.js";
+import { initRovingTablist, registerEscapeHandler } from "./ui_helpers.js";
+import { copyTextWithToast, getPrimaryEndpointUrl } from "./dom_utils.js";
+import {
+  renderBundleMemberCheckboxes,
+  renderBundlesList,
+  populateBundleForm,
+  resetBundleForm,
+  saveBundleForm,
+  deleteBundle,
+  setServersReloadCallback,
+  setReloadBannerCallback,
+  invokeServersReloadCallback,
+  hasReloadBannerCallback,
+  invokeReloadBannerCallback,
+} from "./bundles.js";
+import {
+  renderConnectDrawerContent,
+  openConnectDrawer,
+  closeConnectDrawer,
+} from "./connect_drawer.js";
 
-let serversReloadCallback = null;
+export {
+  copyTextWithToast,
+  renderBundleMemberCheckboxes,
+  renderBundlesList,
+  populateBundleForm,
+  resetBundleForm,
+  saveBundleForm,
+  deleteBundle,
+  setServersReloadCallback,
+  setReloadBannerCallback,
+  invokeServersReloadCallback,
+  hasReloadBannerCallback,
+  invokeReloadBannerCallback,
+  openConnectDrawer,
+  closeConnectDrawer,
+};
 
-export function setServersReloadCallback(fn) {
-  serversReloadCallback = typeof fn === "function" ? fn : null;
+let serverEditCallback = null;
+
+const DNS_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+
+export function isValidDnsLabel(label) {
+  return Boolean(label && DNS_LABEL_RE.test(String(label).trim().toLowerCase()));
 }
 
-export function copyTextWithToast(text, label = "") {
-  const msg = label ? `Copied ${label}` : `Copied ${text}`;
-  if (navigator.clipboard && navigator.clipboard.writeText) {
-    navigator.clipboard.writeText(text).then(
-      () => showToast(msg),
-      () => showToast(text)
-    );
-  } else {
-    showToast(text);
-  }
+export function setServerEditCallback(fn) {
+  serverEditCallback = typeof fn === "function" ? fn : null;
 }
 
 export function getAggregatedUrl(data = state.serversData) {
@@ -25,14 +54,41 @@ export function getAggregatedUrl(data = state.serversData) {
   return data.aggregated_public_url || data.aggregated_local_url || "http://127.0.0.1:8020/mcp";
 }
 
-export function showGeminiConflictWarning(copiedServerId) {
+export function isAggregateModeActive(data = state.serversData, enabledCountOverride = null) {
+  if (!data) return true;
+  if (typeof data.aggregate_active === "boolean") {
+    return data.aggregate_active;
+  }
+  const effectiveMode = String(data.effective_aggregate_mode || data.aggregate_mode || "auto").toLowerCase();
+  if (effectiveMode === "default") return false;
+  if (effectiveMode === "aggregated") return true;
+  if (typeof enabledCountOverride === "number") return enabledCountOverride >= 2;
+  if (typeof data.enabled_count === "number") return data.enabled_count >= 2;
+  if (Array.isArray(data.servers)) {
+    return data.servers.filter((s) => s.enabled !== false).length >= 2;
+  }
+  return true;
+}
+
+export function showGeminiConflictWarning(copiedServerId, data = state.serversData) {
   const banner = $("gemini-conflict-warning");
   if (!banner) return;
+  const aggActive = isAggregateModeActive(data);
   const msg = $("gemini-conflict-msg");
   if (msg) {
-    msg.textContent =
-      `Copied /mcp/${copiedServerId}, but multiple MCP servers are enabled on the same host. ` +
-      "Gemini Web deduplicates connectors that share a hostname — use Aggregated /mcp, a Virtual Bundle, or Subdomains instead.";
+    if (!aggActive) {
+      msg.textContent =
+        `Copied /mcp/${copiedServerId}, but multiple MCP servers are enabled on the same host and Aggregated /mcp is inactive. ` +
+        "Gemini Web deduplicates connectors that share a hostname — use a Virtual Bundle or dedicated Subdomains instead.";
+    } else {
+      msg.textContent =
+        `Copied /mcp/${copiedServerId}, but multiple MCP servers are enabled on the same host. ` +
+        "Gemini Web deduplicates connectors that share a hostname — use Aggregated /mcp, a Virtual Bundle, or Subdomains instead.";
+    }
+  }
+  const copyAggBtn = $("btn-conflict-copy-aggregated");
+  if (copyAggBtn) {
+    copyAggBtn.classList.toggle("hidden", !aggActive);
   }
   banner.classList.remove("hidden");
 }
@@ -50,20 +106,35 @@ function getEffectiveBaseDomain(data = state.serversData) {
   return "";
 }
 
-function buildReverseProxySnippet(provider, baseDomain, servers, proxyPort) {
+export function buildReverseProxySnippet(provider, baseDomain, servers, proxyPort, bundles = []) {
   const domain = baseDomain || "mcp.example.com";
-  const enabled = (servers || []).filter((s) => s.enabled !== false);
-  const targets = enabled.length > 0 ? enabled : [{ id: "default", host_alias: null }];
+  const validTargets = [];
+  (servers || [])
+    .filter((s) => s.enabled !== false)
+    .forEach((srv) => {
+      const label = (srv.host_alias || srv.id || "").trim().toLowerCase();
+      if (isValidDnsLabel(label)) {
+        validTargets.push({ label });
+      }
+    });
+  (bundles || [])
+    .filter((b) => b.has_enabled_member !== false)
+    .forEach((b) => {
+      const label = (b.host_alias || b.id || "").trim().toLowerCase();
+      if (isValidDnsLabel(label)) {
+        validTargets.push({ label });
+      }
+    });
+  const targets = validTargets.length > 0 ? validTargets : [{ label: "default" }];
   const port = Number(proxyPort) || 8020;
 
   if (provider === "cloudflare") {
     const lines = [
-      "# cloudflared config.yml — wildcard or per-server ingress to local OAuth proxy",
+      "# cloudflared config.yml — wildcard or per-server/bundle ingress to local OAuth proxy",
       "ingress:",
     ];
-    targets.forEach((srv) => {
-      const label = srv.host_alias || srv.id;
-      lines.push(`  - hostname: ${label}.${domain}`);
+    targets.forEach((t) => {
+      lines.push(`  - hostname: ${t.label}.${domain}`);
       lines.push(`    service: http://127.0.0.1:${port}`);
     });
     lines.push("  - service: http_status:404");
@@ -71,10 +142,9 @@ function buildReverseProxySnippet(provider, baseDomain, servers, proxyPort) {
   }
 
   if (provider === "caddy") {
-    const blocks = targets.map((srv) => {
-      const label = srv.host_alias || srv.id;
+    const blocks = targets.map((t) => {
       return [
-        `${label}.${domain} {`,
+        `${t.label}.${domain} {`,
         `  reverse_proxy 127.0.0.1:${port} {`,
         "    header_up Host {host}",
         "    header_up X-Forwarded-Host {host}",
@@ -86,7 +156,7 @@ function buildReverseProxySnippet(provider, baseDomain, servers, proxyPort) {
   }
 
   // nginx
-  const hosts = targets.map((srv) => `${srv.host_alias || srv.id}.${domain}`).join(" ");
+  const hosts = targets.map((t) => `${t.label}.${domain}`).join(" ");
   return [
     "server {",
     "  listen 443 ssl http2;",
@@ -103,18 +173,23 @@ function buildReverseProxySnippet(provider, baseDomain, servers, proxyPort) {
   ].join("\n");
 }
 
-function createCopyUrlRow(labelText, urlText, subText = "") {
+function createCopyUrlRow(labelText, urlText, subText = "", extraAction = null, badgeText = "") {
   const row = document.createElement("div");
   row.className = "connect-url-row";
 
   const info = document.createElement("div");
-  info.style.minWidth = "0";
-  info.style.flex = "1";
+  info.className = "connect-url-info";
 
   const lbl = document.createElement("div");
-  lbl.className = "mono text-muted";
-  lbl.style.fontSize = "10px";
+  lbl.className = "mono text-muted connect-url-label";
   lbl.textContent = labelText;
+
+  if (badgeText) {
+    const badge = document.createElement("span");
+    badge.className = "state-pill is-error";
+    badge.textContent = badgeText;
+    lbl.appendChild(badge);
+  }
 
   const code = document.createElement("code");
   code.className = "connect-url-code mono";
@@ -130,14 +205,54 @@ function createCopyUrlRow(labelText, urlText, subText = "") {
     info.appendChild(sub);
   }
 
+  const actions = document.createElement("div");
+  actions.className = "action-row";
+
+  if (extraAction) {
+    actions.appendChild(extraAction);
+  }
+
   const copyBtn = document.createElement("button");
   copyBtn.type = "button";
   copyBtn.className = "btn btn-outline-sm mono";
   copyBtn.textContent = "Copy URL";
   copyBtn.addEventListener("click", () => copyTextWithToast(urlText));
+  actions.appendChild(copyBtn);
 
   row.appendChild(info);
-  row.appendChild(copyBtn);
+  row.appendChild(actions);
+  return row;
+}
+
+function createSubdomainWarningRow(kindLabel, targetObj, onSetAlias) {
+  const row = document.createElement("div");
+  row.className = "connect-url-row connect-subdomain-warning";
+  row.setAttribute("role", "status");
+
+  const info = document.createElement("div");
+  info.className = "connect-url-info";
+
+  const lbl = document.createElement("div");
+  lbl.className = "mono text-eclipse connect-url-label";
+  lbl.textContent = `${kindLabel}: ${targetObj.id} · INVALID DNS LABEL`;
+
+  const msg = document.createElement("div");
+  msg.className = "help-text mono";
+  msg.textContent =
+    `ID "${targetObj.id}" cannot be used as a subdomain label (RFC 1123 requires lowercase letters, digits, and hyphens only). Set a Host Alias to enable subdomain routing.`;
+
+  info.appendChild(lbl);
+  info.appendChild(msg);
+  row.appendChild(info);
+
+  if (typeof onSetAlias === "function") {
+    const aliasBtn = document.createElement("button");
+    aliasBtn.type = "button";
+    aliasBtn.className = "btn btn-brass-outline-sm mono";
+    aliasBtn.textContent = "Set Alias";
+    aliasBtn.addEventListener("click", onSetAlias);
+    row.appendChild(aliasBtn);
+  }
   return row;
 }
 
@@ -149,6 +264,7 @@ export function renderGeminiConnectPanel(data = state.serversData) {
     const isAct = btn.dataset.connectMode === state.connectMode;
     btn.classList.toggle("active", isAct);
     btn.setAttribute("aria-selected", isAct ? "true" : "false");
+    btn.setAttribute("tabindex", isAct ? "0" : "-1");
   });
   ["aggregated", "bundles", "subdomains"].forEach((mode) => {
     const pane = $(`connect-pane-${mode}`);
@@ -159,15 +275,30 @@ export function renderGeminiConnectPanel(data = state.serversData) {
   const aggUrl = getAggregatedUrl(data);
   const aggEl = $("connect-aggregated-url");
   if (aggEl) aggEl.textContent = aggUrl;
+  const enabledCount = data.enabled_count !== undefined
+    ? data.enabled_count
+    : (data.servers || []).filter((s) => s.enabled !== false).length;
+  const effectiveMode = String(data.effective_aggregate_mode || data.aggregate_mode || "auto").toLowerCase();
+  const aggActive = isAggregateModeActive(data, enabledCount);
   const aggMeta = $("connect-aggregated-meta");
   if (aggMeta) {
-    const enabledCount = data.enabled_count !== undefined
-      ? data.enabled_count
-      : (data.servers || []).filter((s) => s.enabled !== false).length;
     const hostNote = data.public_host
       ? `Public host: ${data.public_host}`
       : "MCP_PUBLIC_HOST unset (local loopback URL shown)";
-    aggMeta.textContent = `${enabledCount} enabled server(s) · aggregate_mode=${data.aggregate_mode || "auto"} · ${hostNote}`;
+    const statusNote = aggActive ? "" : " · INACTIVE (routes to default server)";
+    aggMeta.textContent = `${enabledCount} enabled server(s) · aggregate_mode=${effectiveMode}${statusNote} · ${hostNote}`;
+  }
+  const aggInactiveBanner = $("connect-aggregated-inactive-banner");
+  if (aggInactiveBanner) {
+    if (!aggActive) {
+      aggInactiveBanner.textContent =
+        `Aggregated /mcp is currently inactive (aggregate_mode=${effectiveMode}). ` +
+        "Requests to /mcp route to the default server — use Virtual Bundles or Subdomains for multi-server access.";
+      aggInactiveBanner.classList.remove("hidden");
+    } else {
+      aggInactiveBanner.textContent = "";
+      aggInactiveBanner.classList.add("hidden");
+    }
   }
 
   // 2. Virtual Bundles pane
@@ -182,10 +313,26 @@ export function renderGeminiConnectPanel(data = state.serversData) {
       bundlesWrap.appendChild(empty);
     } else {
       bundles.forEach((b) => {
-        const url = b.public_url || b.local_url || b.endpoint_path;
+        const url = getPrimaryEndpointUrl(b);
         const members = (b.servers || []).join(", ");
+        const isDisabled = b.has_enabled_member === false;
+        const subText = isDisabled
+          ? (b.description ? `${b.description} · ` : "") + "Disabled: no member servers are enabled."
+          : (b.description || "");
+        const connectBtn = document.createElement("button");
+        connectBtn.type = "button";
+        connectBtn.className = "btn btn-brass-outline-sm mono";
+        connectBtn.textContent = "Connect";
+        connectBtn.dataset.connectBundle = b.id;
+        connectBtn.addEventListener("click", () => openConnectDrawer(b.id, connectBtn, "bundle"));
         bundlesWrap.appendChild(
-          createCopyUrlRow(`BUNDLE: ${b.id} (${members})`, url, b.description || "")
+          createCopyUrlRow(
+            `BUNDLE: ${b.id} (${members})`,
+            url,
+            subText,
+            connectBtn,
+            isDisabled ? "DISABLED" : ""
+          )
         );
       });
     }
@@ -197,27 +344,63 @@ export function renderGeminiConnectPanel(data = state.serversData) {
     baseInput.value = data.public_base_domain;
   }
   const baseDomain = getEffectiveBaseDomain(data);
+  const hasCustomOverride = Boolean((state.customBaseDomain || "").trim());
   const subWrap = $("connect-subdomains-urls");
   if (subWrap) {
     subWrap.textContent = "";
     const servers = (data.servers || []).filter((s) => s.enabled !== false);
+    const activeBundles = (data.bundles || []).filter((b) => b.has_enabled_member !== false);
     if (!baseDomain) {
       const empty = document.createElement("div");
       empty.className = "empty-cell mono";
-      empty.textContent = "Enter a Base Domain (or set MCP_PUBLIC_BASE_DOMAIN) to compute per-server <id>.<base_domain>/mcp subdomain URLs.";
+      empty.textContent = "Enter a Base Domain (or set MCP_PUBLIC_BASE_DOMAIN) to compute per-server and per-bundle <label>.<base_domain>/mcp subdomain URLs.";
       subWrap.appendChild(empty);
-    } else if (servers.length === 0) {
+    } else if (servers.length === 0 && activeBundles.length === 0) {
       const empty = document.createElement("div");
       empty.className = "empty-cell mono";
-      empty.textContent = "No enabled servers available.";
+      empty.textContent = "No enabled servers or active virtual bundles available.";
       subWrap.appendChild(empty);
     } else {
       const scheme = "https:" + "//";
+      const resolveUrl = (target) => {
+        if (!hasCustomOverride && target.subdomain_url) {
+          return target.subdomain_url;
+        }
+        const label = (target.host_alias || target.id || "").trim().toLowerCase();
+        return isValidDnsLabel(label) ? `${scheme}${label}.${baseDomain}/mcp` : "";
+      };
+
       servers.forEach((srv) => {
-        const label = srv.host_alias || srv.id;
-        const url = `${scheme}${label}.${baseDomain}/mcp`;
-        const tag = srv.host_alias ? `SERVER: ${srv.id} (alias: ${srv.host_alias})` : `SERVER: ${srv.id}`;
-        subWrap.appendChild(createCopyUrlRow(tag, url));
+        const url = resolveUrl(srv);
+        if (url) {
+          const tag = srv.host_alias ? `SERVER: ${srv.id} (alias: ${srv.host_alias})` : `SERVER: ${srv.id}`;
+          subWrap.appendChild(createCopyUrlRow(tag, url));
+        } else {
+          subWrap.appendChild(
+            createSubdomainWarningRow("SERVER", srv, serverEditCallback ? () => serverEditCallback(srv) : null)
+          );
+        }
+      });
+
+      activeBundles.forEach((bundle) => {
+        const url = resolveUrl(bundle);
+        if (url) {
+          const tag = bundle.host_alias
+            ? `BUNDLE: ${bundle.id} (alias: ${bundle.host_alias})`
+            : `BUNDLE: ${bundle.id}`;
+          subWrap.appendChild(createCopyUrlRow(tag, url, `members: ${(bundle.servers || []).join(", ")}`));
+        } else {
+          subWrap.appendChild(
+            createSubdomainWarningRow("BUNDLE", bundle, () => {
+              populateBundleForm(bundle);
+              const aliasEl = $("bundle-host-alias");
+              if (aliasEl) {
+                aliasEl.focus();
+                aliasEl.scrollIntoView({ behavior: "smooth", block: "center" });
+              }
+            })
+          );
+        }
       });
     }
   }
@@ -227,305 +410,87 @@ export function renderGeminiConnectPanel(data = state.serversData) {
     const isAct = btn.dataset.proxyTab === state.proxySnippetTab;
     btn.classList.toggle("active", isAct);
     btn.setAttribute("aria-selected", isAct ? "true" : "false");
+    btn.setAttribute("tabindex", isAct ? "0" : "-1");
   });
   const snippetPre = $("proxy-snippet-code");
   if (snippetPre) {
+    snippetPre.setAttribute("aria-labelledby", `proxy-tab-${state.proxySnippetTab}`);
     const iso = (state.overview && state.overview.isolation) || {};
     const proxyPort = (iso.proxy_bind || "127.0.0.1:8020").split(":").pop();
     snippetPre.textContent = buildReverseProxySnippet(
       state.proxySnippetTab,
       baseDomain,
       data.servers || [],
-      proxyPort
+      proxyPort,
+      data.bundles || []
     );
   }
 }
 
-// ---------------------------------------------------------------------------
-// Virtual Bundles Editor
-// ---------------------------------------------------------------------------
-
-export function renderBundleMemberCheckboxes(servers, selectedIds = []) {
-  const container = $("bundle-members-list");
-  if (!container) return;
-  container.textContent = "";
-  const selectedSet = new Set(selectedIds);
-  if (!servers || servers.length === 0) {
-    const span = document.createElement("span");
-    span.className = "text-muted";
-    span.textContent = "No registered servers available.";
-    container.appendChild(span);
-    return;
-  }
-  servers.forEach((srv) => {
-    const lbl = document.createElement("label");
-    lbl.className = "check-label";
-    const cb = document.createElement("input");
-    cb.type = "checkbox";
-    cb.className = "bundle-member-checkbox";
-    cb.value = srv.id;
-    cb.checked = selectedSet.has(srv.id);
-    const txt = document.createElement("span");
-    txt.textContent = srv.id + (srv.enabled === false ? " (disabled)" : "");
-    lbl.appendChild(cb);
-    lbl.appendChild(txt);
-    container.appendChild(lbl);
-  });
-}
-
-export function renderBundlesList(data = state.serversData) {
-  const list = $("bundles-list");
-  if (!list || !data) return;
-  list.textContent = "";
-  const bundles = data.bundles || [];
-  if (bundles.length === 0) {
-    const empty = document.createElement("div");
-    empty.className = "empty-cell mono";
-    empty.textContent = "No virtual bundles configured.";
-    list.appendChild(empty);
-  } else {
-    bundles.forEach((bundle) => {
-      const item = document.createElement("div");
-      item.className = "bundle-item";
-
-      const info = document.createElement("div");
-      const title = document.createElement("div");
-      title.className = "server-item-title mono";
-      title.textContent = bundle.endpoint_path;
-
-      const tag = document.createElement("span");
-      tag.className = "badge-tag";
-      tag.textContent = `${(bundle.servers || []).length} SERVERS`;
-      title.appendChild(tag);
-
-      const sub = document.createElement("div");
-      sub.className = "server-item-sub mono";
-      sub.textContent = `members: ${(bundle.servers || []).join(", ")}` + (bundle.description ? ` · ${bundle.description}` : "");
-      info.appendChild(title);
-      info.appendChild(sub);
-
-      const actions = document.createElement("div");
-      actions.className = "action-row";
-
-      const copyBtn = document.createElement("button");
-      copyBtn.type = "button";
-      copyBtn.className = "btn btn-outline-sm mono";
-      copyBtn.textContent = "Copy URL";
-      copyBtn.addEventListener("click", () => {
-        copyTextWithToast(bundle.public_url || bundle.local_url || bundle.endpoint_path);
-      });
-
-      const editBtn = document.createElement("button");
-      editBtn.type = "button";
-      editBtn.className = "btn btn-brass-outline-sm mono";
-      editBtn.textContent = "Edit";
-      editBtn.addEventListener("click", () => populateBundleForm(bundle));
-
-      const delBtn = document.createElement("button");
-      delBtn.type = "button";
-      delBtn.className = "btn btn-eclipse-sm mono";
-      delBtn.textContent = "Delete";
-      delBtn.addEventListener("click", () => deleteBundle(bundle.id, delBtn));
-
-      actions.appendChild(copyBtn);
-      actions.appendChild(editBtn);
-      actions.appendChild(delBtn);
-
-      item.appendChild(info);
-      item.appendChild(actions);
-      list.appendChild(item);
-    });
-  }
-
-  // Refresh member checkboxes preserving current selections when editing
-  const currentlyChecked = Array.from(document.querySelectorAll(".bundle-member-checkbox:checked")).map((el) => el.value);
-  renderBundleMemberCheckboxes(data.servers || [], currentlyChecked);
-}
-
-export function populateBundleForm(bundle) {
-  state.editingBundleId = bundle.id;
-  $("bundle-form-title").textContent = `EDIT VIRTUAL BUNDLE: /mcp/${bundle.id}`;
-  $("bundle-form-mode-badge").textContent = "EDIT";
-  $("bundle-id").value = bundle.id;
-  $("bundle-id").disabled = true;
-  $("bundle-description").value = bundle.description || "";
-  $("bundle-form-error").classList.add("hidden");
-  $("bundle-form-error").textContent = "";
-  renderBundleMemberCheckboxes((state.serversData && state.serversData.servers) || [], bundle.servers || []);
-}
-
-export function resetBundleForm() {
-  state.editingBundleId = null;
-  $("bundle-form-title").textContent = "CREATE VIRTUAL BUNDLE";
-  $("bundle-form-mode-badge").textContent = "CREATE";
-  $("bundle-id").disabled = false;
-  $("bundle-id").value = "";
-  $("bundle-description").value = "";
-  $("bundle-form-error").classList.add("hidden");
-  $("bundle-form-error").textContent = "";
-  renderBundleMemberCheckboxes((state.serversData && state.serversData.servers) || [], []);
-}
-
-export async function saveBundleForm(evt) {
-  evt.preventDefault();
-  const errEl = $("bundle-form-error");
-  errEl.classList.add("hidden");
-  errEl.textContent = "";
-
-  const id = $("bundle-id").value.trim();
-  const description = $("bundle-description").value.trim();
-  const servers = Array.from(document.querySelectorAll(".bundle-member-checkbox:checked")).map((cb) => cb.value);
-
-  if (!id) {
-    errEl.textContent = "Bundle ID is required (e.g. dev-kit).";
-    errEl.classList.remove("hidden");
-    return;
-  }
-  if (servers.length === 0) {
-    errEl.textContent = "Select at least one member server for this bundle.";
-    errEl.classList.remove("hidden");
-    return;
-  }
-
-  const isEdit = Boolean(state.editingBundleId);
-  const url = isEdit ? `/api/bundles/${encodeURIComponent(state.editingBundleId)}` : "/api/bundles";
-  const method = isEdit ? "PUT" : "POST";
-  const res = await apiFetch(url, { method, body: { id, description, servers } });
-
-  if (res.ok && res.data) {
-    showToast(isEdit ? `Bundle ${id} updated` : `Bundle ${id} created`);
-    resetBundleForm();
-    if (serversReloadCallback) await serversReloadCallback();
-    await loadOverview();
-  } else {
-    errEl.textContent = (res.data && (res.data.detail || res.data.error)) || "Failed to save bundle";
-    errEl.classList.remove("hidden");
-  }
-}
-
-export async function deleteBundle(bundleId, buttonEl = null) {
-  const execute = async () => {
-    const res = await apiFetch(`/api/bundles/${encodeURIComponent(bundleId)}`, { method: "DELETE" });
-    if (res.ok && res.data) {
-      showToast(`Deleted bundle /mcp/${bundleId}`);
-      if (state.editingBundleId === bundleId) resetBundleForm();
-      if (serversReloadCallback) await serversReloadCallback();
-      await loadOverview();
-    } else {
-      showToast((res.data && (res.data.detail || res.data.error)) || "Failed to delete bundle", true);
-    }
-  };
-  if (buttonEl) {
-    await armOrConfirmAction(buttonEl, {
-      confirmLabel: "Confirm Delete?",
-      busyLabel: "Deleting...",
-      announceText: `Confirm deleting virtual bundle ${bundleId}. Click again to confirm or press Escape to cancel.`,
-      onConfirm: execute,
-    });
-  } else {
-    await execute();
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Connect Client Slide-Over Drawer
-// ---------------------------------------------------------------------------
-
-function renderConnectDrawerContent() {
-  const data = state.connectDrawerData;
-  if (!data) return;
-
-  $("connect-drawer-server").textContent = `${data.endpoint_path} · ${data.primary_url}`;
-  const hostBanner = $("connect-drawer-host-banner");
-  if (hostBanner) {
-    hostBanner.classList.toggle("hidden", Boolean(data.public_host_configured));
-  }
-
-  const tabsWrap = $("connect-drawer-tabs");
-  tabsWrap.textContent = "";
-  const clients = data.clients || [];
-  if (!clients.some((c) => c.id === state.connectDrawerClient) && clients.length > 0) {
-    state.connectDrawerClient = clients[0].id;
-  }
-
-  let activeClient = clients[0] || null;
-  clients.forEach((c) => {
-    const isAct = c.id === state.connectDrawerClient;
-    if (isAct) activeClient = c;
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.role = "tab";
-    btn.className = "drawer-tab-btn mono" + (isAct ? " active" : "");
-    btn.setAttribute("aria-selected", isAct ? "true" : "false");
-    btn.dataset.drawerClient = c.id;
-    btn.textContent = c.label;
-    btn.addEventListener("click", () => {
-      state.connectDrawerClient = c.id;
-      renderConnectDrawerContent();
-    });
-    tabsWrap.appendChild(btn);
-  });
-
-  if (activeClient) {
-    $("connect-drawer-client-label").textContent = activeClient.label.toUpperCase();
-    $("connect-drawer-code").textContent = activeClient.snippet || "";
-  }
-  const cliEl = $("connect-drawer-cli");
-  if (cliEl) {
-    cliEl.textContent = data.cli_command || `python3 src/registry.py snippets ${data.server_id}`;
-  }
-}
-
-export async function openConnectDrawer(serverId, triggerEl = null) {
-  state.connectDrawerTriggerEl = triggerEl || document.activeElement;
-  const res = await apiFetch(`/api/servers/${encodeURIComponent(serverId)}/snippets`);
-  if (!res.ok || !res.data) {
-    showToast((res.data && (res.data.detail || res.data.error)) || "Failed to load client snippets", true);
-    return;
-  }
-  state.connectDrawerServerId = serverId;
-  state.connectDrawerData = res.data;
-  state.connectDrawerClient = "gemini_web";
-  renderConnectDrawerContent();
-
-  $("connect-drawer-backdrop").classList.remove("hidden");
-  const drawer = $("connect-drawer");
-  drawer.classList.remove("hidden");
-  drawer.focus();
-}
-
-export function closeConnectDrawer() {
-  const drawer = $("connect-drawer");
-  const backdrop = $("connect-drawer-backdrop");
-  if (drawer) drawer.classList.add("hidden");
-  if (backdrop) backdrop.classList.add("hidden");
-  state.connectDrawerServerId = null;
-  if (state.connectDrawerTriggerEl && typeof state.connectDrawerTriggerEl.focus === "function") {
-    state.connectDrawerTriggerEl.focus();
-  }
-  state.connectDrawerTriggerEl = null;
-}
 
 export function initConnectListeners() {
   document.querySelectorAll("[data-connect-mode]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      state.connectMode = btn.dataset.connectMode;
+      setState("connectMode", btn.dataset.connectMode);
       renderGeminiConnectPanel();
     });
   });
 
+  const modeTablist = $("connect-mode-tablist");
+  if (modeTablist) {
+    initRovingTablist(modeTablist, {
+      onActivate: (tabBtn) => {
+        if (tabBtn.dataset.connectMode) {
+          setState("connectMode", tabBtn.dataset.connectMode);
+          renderGeminiConnectPanel();
+        }
+      },
+    });
+  }
+
   document.querySelectorAll("[data-proxy-tab]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      state.proxySnippetTab = btn.dataset.proxyTab;
+      setState("proxySnippetTab", btn.dataset.proxyTab);
       renderGeminiConnectPanel();
     });
   });
+
+  const proxyTablist = $("proxy-provider-tablist");
+  if (proxyTablist) {
+    initRovingTablist(proxyTablist, {
+      onActivate: (tabBtn) => {
+        if (tabBtn.dataset.proxyTab) {
+          setState("proxySnippetTab", tabBtn.dataset.proxyTab);
+          renderGeminiConnectPanel();
+        }
+      },
+    });
+  }
+
+  const drawerTabs = $("connect-drawer-tabs");
+  if (drawerTabs) {
+    initRovingTablist(drawerTabs, {
+      onActivate: (tabBtn) => {
+        if (tabBtn.dataset.drawerClient) {
+          setState("connectDrawerClient", tabBtn.dataset.drawerClient);
+          renderConnectDrawerContent();
+        }
+      },
+    });
+  }
 
   const baseInput = $("connect-base-domain");
   if (baseInput) {
     baseInput.addEventListener("input", () => {
-      state.customBaseDomain = baseInput.value;
+      setState("customBaseDomain", baseInput.value);
       renderGeminiConnectPanel();
+    });
+  }
+
+  const connectAggBtn = $("btn-connect-aggregated");
+  if (connectAggBtn) {
+    connectAggBtn.addEventListener("click", () => {
+      openConnectDrawer("aggregated", connectAggBtn, "aggregated");
     });
   }
 
@@ -591,13 +556,12 @@ export function initConnectListeners() {
     });
   }
 
-  document.addEventListener("keydown", (evt) => {
-    if (evt.key === "Escape") {
-      const drawer = $("connect-drawer");
-      if (drawer && !drawer.classList.contains("hidden")) {
-        evt.preventDefault();
-        closeConnectDrawer();
-      }
+  registerEscapeHandler("connect-drawer", 60, () => {
+    const drawer = $("connect-drawer");
+    if (drawer && !drawer.classList.contains("hidden")) {
+      closeConnectDrawer();
+      return true;
     }
+    return false;
   });
 }

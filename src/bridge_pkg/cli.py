@@ -8,20 +8,28 @@ import argparse
 import json
 import os
 import sys
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Tuple
+
+from common.cli import JsonArgumentParser
+from common.envfile import bootstrap_runtime_env as _bootstrap_runtime_env
 
 from .config import BridgeConfig, _validate_bind_host, mcp_registry
 
 
 def build_parser() -> argparse.ArgumentParser:
     """Build the stdlib argparse CLI parser for src/bridge.py."""
-    parser = argparse.ArgumentParser(
+    parser = JsonArgumentParser(
         prog="bridge.py",
         description=(
             "Bounded-pool stdio-to-Streamable-HTTP MCP bridge. "
             "Configured via environment variables (MCP_BRIDGE_HOST, MCP_BRIDGE_PORT, "
             "MCP_BRIDGE_PATH, MCP_PROXY_CONF, MCP_REGISTRY_FILE, MCP_ALLOW_REMOTE, etc.)."
         ),
+    )
+    parser.add_argument(
+        "--conf-dir",
+        default=None,
+        help="Override MCP_PROXY_CONF config directory for both --check-config and daemon startup.",
     )
     parser.add_argument(
         "--check-config",
@@ -31,13 +39,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--json",
         action="store_true",
-        help="Emit machine-readable JSON output (for use with --check-config).",
+        help="Emit machine-readable JSON output for --check-config and startup errors.",
     )
     return parser
 
 
-def _validate_port_env(errors: List[str]) -> None:
-    raw_port = os.environ.get("MCP_BRIDGE_PORT", "").strip()
+def _validate_port_env(errors: List[str], env: Mapping[str, str]) -> None:
+    raw_port = env.get("MCP_BRIDGE_PORT", "").strip()
     if not raw_port:
         return
     try:
@@ -48,13 +56,53 @@ def _validate_port_env(errors: List[str]) -> None:
         errors.append(f"Invalid integer for MCP_BRIDGE_PORT: {raw_port!r}")
 
 
-def check_bridge_config() -> Tuple[bool, Dict[str, Any]]:
+def _build_bridge_config_dict(
+    cfg: BridgeConfig,
+    parsed_env: Any,
+    reg_path: str,
+    registry_exists: bool,
+) -> Dict[str, Any]:
+    return {
+        "listen_host": cfg.listen_host,
+        "listen_port": cfg.listen_port,
+        "mcp_path": cfg.mcp_path,
+        "allow_remote": cfg.allow_remote,
+        "conf_dir": cfg.conf_dir,
+        "conf_dir_exists": os.path.isdir(cfg.conf_dir),
+        "env_file": parsed_env.path,
+        "env_file_exists": parsed_env.exists,
+        "bridge_token_file": cfg.bridge_token_file,
+        "bridge_token_exists": os.path.isfile(cfg.bridge_token_file),
+        "registry_file": reg_path,
+        "registry_exists": registry_exists,
+        "log_file": cfg.log_file,
+        "child_pool_size": cfg.child_pool_size,
+        "child_idle_ttl": cfg.child_idle_ttl,
+        "aggregate_mode": cfg.aggregate_mode,
+    }
+
+
+def validate_startup_ports(env: Mapping[str, str]) -> None:
+    """Validate bridge port bounds strictly, raising ValueError on invalid values."""
+    errors: List[str] = []
+    _validate_port_env(errors, env)
+    if errors:
+        raise ValueError(errors[0])
+
+
+def check_bridge_config(
+    conf_dir: Optional[str] = None,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+) -> Tuple[bool, Dict[str, Any]]:
     """Validate bridge configuration read-only with zero side effects."""
     errors: List[str] = []
-    _validate_port_env(errors)
+    _, effective_env, parsed_env = _bootstrap_runtime_env(conf_dir, base_env=env)
+
+    _validate_port_env(errors, effective_env)
     cfg: Optional[BridgeConfig] = None
     try:
-        cfg = BridgeConfig.from_env()
+        cfg = BridgeConfig.from_env(env=effective_env)
     except ValueError as exc:
         if str(exc) not in errors:
             errors.append(str(exc))
@@ -68,40 +116,25 @@ def check_bridge_config() -> Tuple[bool, Dict[str, Any]]:
         if os.path.exists(cfg.conf_dir) and not os.path.isdir(cfg.conf_dir):
             errors.append(f"conf_dir exists but is not a directory: {cfg.conf_dir}")
         reg_path = (
-            mcp_registry.get_registry_path(env=os.environ)
+            mcp_registry.get_registry_path(env=effective_env)
             if mcp_registry is not None
             else os.path.join(cfg.conf_dir, "mcp_servers.json")
         )
         registry_exists = os.path.exists(reg_path)
         if registry_exists and mcp_registry is not None:
             try:
-                mcp_registry.ServerRegistry(path=reg_path, env=os.environ).load()
+                mcp_registry.ServerRegistry(path=reg_path, env=effective_env).load()
             except mcp_registry.RegistryError as exc:
                 errors.append(f"registry invalid ({reg_path}): {exc}")
-        config_dict = {
-            "listen_host": cfg.listen_host,
-            "listen_port": cfg.listen_port,
-            "mcp_path": cfg.mcp_path,
-            "allow_remote": cfg.allow_remote,
-            "conf_dir": cfg.conf_dir,
-            "conf_dir_exists": os.path.isdir(cfg.conf_dir),
-            "bridge_token_file": cfg.bridge_token_file,
-            "bridge_token_exists": os.path.isfile(cfg.bridge_token_file),
-            "registry_file": reg_path,
-            "registry_exists": registry_exists,
-            "log_file": cfg.log_file,
-            "child_pool_size": cfg.child_pool_size,
-            "child_idle_ttl": cfg.child_idle_ttl,
-            "aggregate_mode": cfg.aggregate_mode,
-        }
+        config_dict = _build_bridge_config_dict(cfg, parsed_env, reg_path, registry_exists)
 
     ok = len(errors) == 0
     return ok, {"ok": ok, "service": "bridge", "config": config_dict, "errors": errors}
 
 
-def emit_check_config(as_json: bool) -> int:
+def emit_check_config(as_json: bool, *, conf_dir: Optional[str] = None) -> int:
     """Run check_bridge_config and print human or JSON output."""
-    ok, payload = check_bridge_config()
+    ok, payload = check_bridge_config(conf_dir=conf_dir)
     if as_json:
         print(json.dumps(payload, indent=2))
     elif ok:

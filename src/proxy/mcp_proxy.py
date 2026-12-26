@@ -9,12 +9,15 @@ import time
 import urllib.parse
 from typing import Any, Dict, Optional, Set, Tuple
 
-from . import config, errors, log_summary, origin as origin_mod, routing, security, store
+from . import body_reader, config, errors, log_summary, origin as origin_mod, routing, security, store
 
 _MCP_CORS_HEADERS: Dict[str, str] = {
     "Access-Control-Allow-Origin": "*",
     "Access-Control-Expose-Headers": "WWW-Authenticate, Mcp-Session-Id",
 }
+
+read_request_body = body_reader.read_request_body
+read_chunked_body = body_reader.read_chunked_body
 
 
 def _unpack_auth_result(res: Tuple[Any, ...]) -> Tuple[bool, Optional[str], Set[str], Optional[str]]:
@@ -24,84 +27,18 @@ def _unpack_auth_result(res: Tuple[Any, ...]) -> Tuple[bool, Optional[str], Set[
     return bool(ok), who, scopes, (None if ok else "invalid_token")
 
 
-def read_request_body(
-    handler: Any,
-    max_bytes: Optional[int] = None,
-) -> Tuple[Optional[bytes], int]:
-    """Read Content-Length or chunked Transfer-Encoding request body with strict limits."""
-    limit = int(config.get_setting("MAX_BODY_BYTES")) if max_bytes is None else max_bytes
-    te_vals = handler.headers.get_all("Transfer-Encoding") or []
-    cl_vals = handler.headers.get_all("Content-Length") or []
-    if te_vals and cl_vals:
-        handler.close_connection = True
-        return None, 400
-    if te_vals:
-        tokens = [t.strip().lower() for v in te_vals for t in v.split(",") if t.strip()]
-        if tokens != ["chunked"]:
-            handler.close_connection = True
-            return None, 400
-        res, err = handler._read_chunked(limit)
-        if res is None:
-            handler.close_connection = True
-            return None, err
-        return res, 0
-    if len(cl_vals) > 1:
-        handler.close_connection = True
-        return None, 400
-    if cl_vals:
-        raw_cl = cl_vals[0].strip()
-        if not (raw_cl.isascii() and raw_cl.isdigit()) or len(raw_cl) > 16:
-            handler.close_connection = True
-            return None, 400
-        length = int(raw_cl)
-        if length > limit:
-            handler.close_connection = True
-            return None, 413
-        if length == 0:
-            return b"", 0
-        data = handler.rfile.read(length)
-        if len(data) != length:
-            handler.close_connection = True
-            return None, 400
-        return data, 0
-    return b"", 0
-
-
-def read_chunked_body(
-    handler: Any,
-    max_bytes: Optional[int] = None,
-) -> Tuple[Optional[bytes], int]:
-    """Decode HTTP/1.1 chunked Transfer-Encoding body with strict framing checks."""
-    limit = int(config.get_setting("MAX_BODY_BYTES")) if max_bytes is None else max_bytes
-    out = bytearray()
-    chunks = 0
-    while True:
-        chunks += 1
-        if chunks > 4096:
-            return None, 400
-        line = handler.rfile.readline(4096)
-        if not line or not line.endswith(b"\r\n"):
-            return None, 400
-        size_tok = line[:-2].split(b";", 1)[0].strip()
-        if not config._HEX_CHUNK_RE.match(size_tok):
-            return None, 400
-        size = int(size_tok, 16)
-        if size == 0:
-            for _ in range(64):
-                trailer = handler.rfile.readline(4096)
-                if trailer == b"\r\n":
-                    return bytes(out), 0
-                if not trailer or not trailer.endswith(b"\r\n"):
-                    return None, 400
-            return None, 400
-        if len(out) + size > limit:
-            return None, 413
-        chunk = handler.rfile.read(size)
-        if len(chunk) != size:
-            return None, 400
-        out += chunk
-        if handler.rfile.read(2) != b"\r\n":
-            return None, 400
+def _call_check_mcp_auth(handler: Any, route: routing._McpRoute) -> Tuple[bool, Optional[str], Set[str], Optional[str]]:
+    check_auth = config.resolve_attr("_check_mcp_auth", routing._check_mcp_auth)
+    try:
+        res = check_auth(
+            handler,
+            expected_resource=route.resource,
+            allowed_scopes=route.scopes,
+            expected_route=route,
+        )
+    except TypeError:
+        res = check_auth(handler, expected_resource=route.resource, allowed_scopes=route.scopes)
+    return _unpack_auth_result(res)
 
 
 def _send_empty_head(
@@ -152,11 +89,8 @@ def handle_head(handler: Any) -> None:
         return _send_empty_head(handler, 500)
     if route is None:
         return _send_empty_head(handler, 404)
-    check_auth = config.resolve_attr("_check_mcp_auth", routing._check_mcp_auth)
     try:
-        ok, who, scopes, _ = _unpack_auth_result(
-            check_auth(handler, expected_resource=route.resource, allowed_scopes=route.scopes)
-        )
+        ok, who, scopes, _ = _call_check_mcp_auth(handler, route)
     except store.StoreCorruptError as e:
         security._log(f"{security._client_ip(handler)} store error: {e}")
         return _send_empty_head(handler, 500)
@@ -171,7 +105,10 @@ def handle_head(handler: Any) -> None:
     if missing_scope:
         return _send_empty_head(
             handler, 403, cors=True,
-            www_authenticate=f'Bearer error="insufficient_scope", scope="{missing_scope}"',
+            www_authenticate=(
+                f'Bearer error="insufficient_scope", scope="{missing_scope}", '
+                f'resource_metadata="{route.metadata_url}"'
+            ),
         )
     return _send_empty_head(handler, 200, close=False, cors=True)
 
@@ -268,6 +205,41 @@ def _resolve_dispatch_mcp_route(
     return routing._resolve_mcp_route_with_reason(path, origin=req_origin)
 
 
+def _dispatch_oauth_endpoint(
+    handler: Any,
+    parsed: urllib.parse.ParseResult,
+) -> bool:
+    """Handle /oauth/* routes; return True if path was handled."""
+    path = parsed.path
+    if path == "/oauth/register":
+        if handler.command == "POST":
+            handler._dcr()
+        else:
+            security._send_json(handler, 405, {"error": "method_not_allowed"})
+        return True
+    if path == "/oauth/authorize":
+        if handler.command == "GET":
+            handler._authorize_form(parsed)
+        elif handler.command == "POST":
+            handler._authorize_submit()
+        else:
+            security._send_json(handler, 405, {"error": "method_not_allowed"})
+        return True
+    if path == "/oauth/authorize/status":
+        if handler.command == "GET":
+            handler._authorize_status(parsed)
+        else:
+            security._send_json(handler, 405, {"error": "method_not_allowed"})
+        return True
+    if path == "/oauth/token":
+        if handler.command == "POST":
+            handler._token()
+        else:
+            security._send_json(handler, 405, {"error": "method_not_allowed"})
+        return True
+    return False
+
+
 def dispatch_route(
     handler: Any,
     parsed: urllib.parse.ParseResult,
@@ -276,7 +248,8 @@ def dispatch_route(
     """Dispatch validated HTTP requests to health, metadata, OAuth, internal, or MCP handlers."""
     path = parsed.path
     if path.startswith("/internal/"):
-        return handler._handle_internal(parsed)
+        handler._handle_internal(parsed)
+        return
     resolved = req_origin if req_origin is not None else origin_mod._resolve_request_context(handler)
     if resolved is None:
         return security._send_json(handler, 403, {"error": "forbidden_host"})
@@ -296,18 +269,8 @@ def dispatch_route(
         })
     if path in ("/.well-known/oauth-authorization-server", "/.well-known/openid-configuration"):
         return _send_well_known_oauth(handler, resolved)
-    if path == "/oauth/register":
-        return handler._dcr() if handler.command == "POST" else security._send_json(handler, 405, {"error": "method_not_allowed"})
-    if path == "/oauth/authorize":
-        if handler.command == "GET":
-            return handler._authorize_form(parsed)
-        if handler.command == "POST":
-            return handler._authorize_submit()
-        return security._send_json(handler, 405, {"error": "method_not_allowed"})
-    if path == "/oauth/authorize/status":
-        return handler._authorize_status(parsed) if handler.command == "GET" else security._send_json(handler, 405, {"error": "method_not_allowed"})
-    if path == "/oauth/token":
-        return handler._token() if handler.command == "POST" else security._send_json(handler, 405, {"error": "method_not_allowed"})
+    if _dispatch_oauth_endpoint(handler, parsed):
+        return
     pr_route = routing._resolve_protected_resource_route(path, origin=resolved)
     if pr_route is not None:
         return security._send_json(handler, 200, {
@@ -343,7 +306,7 @@ def _dispatch_mcp_path(
             retryable=False,
         )
         return security._send_json(handler, 405, payload, _MCP_CORS_HEADERS)
-    return handler._proxy_mcp(parsed, mcp_route)
+    handler._proxy_mcp(parsed, mcp_route)
 
 
 def _authorize_mcp_request(
@@ -352,10 +315,7 @@ def _authorize_mcp_request(
     req_origin: Optional[origin_mod._RequestOrigin],
 ) -> Tuple[Optional[bytes], str, int, Optional[int]]:
     """Check bearer token, read body, and verify scope; return (body, who, err_status, rpc_err)."""
-    check_auth = config.resolve_attr("_check_mcp_auth", routing._check_mcp_auth)
-    ok, who, scopes, reason = _unpack_auth_result(
-        check_auth(handler, expected_resource=route.resource, allowed_scopes=route.scopes)
-    )
+    ok, who, scopes, reason = _call_check_mcp_auth(handler, route)
     if not ok:
         auth_reason = reason or "invalid_token"
         base = req_origin.base_url if req_origin is not None else str(config.get_setting("PUBLIC_BASE"))
@@ -378,7 +338,10 @@ def _authorize_mcp_request(
     )
     if missing_scope:
         security._send_json(handler, 403, errors.mcp_scope_error_payload(missing_scope), {
-            "WWW-Authenticate": f'Bearer error="insufficient_scope", scope="{missing_scope}"',
+            "WWW-Authenticate": (
+                f'Bearer error="insufficient_scope", scope="{missing_scope}", '
+                f'resource_metadata="{route.metadata_url}"'
+            ),
             **_MCP_CORS_HEADERS,
         })
         return None, who or "?", 403, errors.JSONRPC_AUTH_ERROR

@@ -27,26 +27,34 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Collection, Dict, Optional, Sequence
+from typing import Any, Collection, Dict, Mapping, Optional, Sequence
+
+_SRC_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SRC_DIR not in sys.path:
+    sys.path.insert(0, _SRC_DIR)
+
+from common.cli import JsonArgumentParser
+from common.env import (
+    DEFAULT_TRUSTED_REDIRECT_HOSTS_CSV as _DEFAULT_TRUSTED_HOSTS,
+    parse_trusted_redirect_hosts as _parse_trusted_redirect_hosts,
+    resolve_conf_dir as _common_resolve_conf_dir,
+)
+from common.envfile import load_merged_env as _load_merged_env
+from common.net import (
+    format_http_host as _common_format_http_host,
+    is_loopback_host as _is_loopback_host,
+)
 
 CONF = os.path.expanduser(os.environ.get("MCP_PROXY_CONF",
                                          "~/.config/mcp-auth-proxy"))
 UNIT = os.environ.get("MCP_PROXY_UNIT", "gemini-web-mcp-proxy")
 LOG_FILE = os.environ.get("MCP_PROXY_LOG", "")
-BASE = f"http://127.0.0.1:{os.environ.get('MCP_PROXY_PORT', '8020')}"
+_INITIAL_BASE = f"http://127.0.0.1:{os.environ.get('MCP_PROXY_PORT', '8020')}"
+BASE = _INITIAL_BASE
 
 # Exact match only: never wildcard *.googleusercontent.com.
-# Aligned with src/server.py defaults; override via MCP_TRUSTED_REDIRECT_HOSTS.
-_DEFAULT_TRUSTED_HOSTS = (
-    "oauth-redirect.googleusercontent.com,"
-    "gemini.google.com,"
-    "chatgpt.com"
-)
-_TRUSTED_HOSTS = {
-    h.strip().lower()
-    for h in os.environ.get("MCP_TRUSTED_REDIRECT_HOSTS", _DEFAULT_TRUSTED_HOSTS).split(",")
-    if h.strip()
-}
+# Aligned with src/proxy/config.py defaults; override via MCP_TRUSTED_REDIRECT_HOSTS.
+_TRUSTED_HOSTS = _parse_trusted_redirect_hosts()
 
 # Only match line-anchored successful 200 responses from /oauth/authorize
 # (rejects 400/404 spoofing and crafted/unanchored log lines).
@@ -216,8 +224,100 @@ def _load_log_text(
     return out
 
 
+def _format_http_host(host: str) -> str:
+    return _common_format_http_host(host)
+
+
+def _validate_target_host(raw: str) -> str:
+    """Validate and normalize a forwarded Host header hostname."""
+    if not isinstance(raw, str) or not raw:
+        raise ValueError("target host must be a non-empty hostname")
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+        raise ValueError(f"invalid target host {raw!r}: contains whitespace or control characters")
+    if "://" in raw or "/" in raw or "\\" in raw or "@" in raw or "?" in raw or "#" in raw or "," in raw:
+        raise ValueError(f"invalid target host {raw!r}: must be a bare hostname without scheme or path")
+    norm = raw.lower().rstrip(".")
+    if not norm:
+        raise ValueError(f"invalid target host {raw!r}")
+    return norm
+
+
+def _lookup_pending_origin_host(conf_dir: str, params: Mapping[str, str]) -> Optional[str]:
+    """Find the latest matching pending record in store.json and return its origin_host."""
+    store_path = os.path.join(conf_dir, "store.json")
+    try:
+        with open(store_path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (FileNotFoundError, OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    pending = data.get("pending")
+    if not isinstance(pending, dict):
+        return None
+    client_id = params.get("client_id", "")
+    redirect_uri = params.get("redirect_uri", "")
+    state = params.get("state", "")
+    challenge = params.get("code_challenge", "")
+    best_ts = -1.0
+    best_host: Optional[str] = None
+    for rec in pending.values():
+        if not isinstance(rec, dict):
+            continue
+        if rec.get("status", "pending") != "pending":
+            continue
+        if rec.get("client_id") != client_id or rec.get("redirect_uri") != redirect_uri:
+            continue
+        if state and (rec.get("state") or "") != state:
+            continue
+        if challenge and (rec.get("code_challenge") or "") != challenge:
+            continue
+        cand_host = str(rec.get("origin_host") or "").strip()
+        if not cand_host:
+            rec_res = str(rec.get("resource") or "").strip()
+            if rec_res:
+                try:
+                    cand_host = str(urllib.parse.urlsplit(rec_res).hostname or "").strip()
+                except ValueError:
+                    cand_host = ""
+        if not cand_host:
+            continue
+        ts = float(rec.get("created_at") or 0.0)
+        if ts >= best_ts:
+            best_ts = ts
+            best_host = cand_host
+    if best_host:
+        try:
+            return _validate_target_host(best_host)
+        except ValueError:
+            return None
+    return None
+
+
+def _resolve_target_host(
+    params: Mapping[str, str],
+    *,
+    target_host_override: Optional[str] = None,
+    conf_dir: Optional[str] = None,
+) -> Optional[str]:
+    """Derive the forwarded Host header from --target-host, resource param, or store.json."""
+    if target_host_override is not None:
+        return _validate_target_host(target_host_override)
+    raw_res = (params.get("resource") or "").strip()
+    if raw_res:
+        try:
+            u = urllib.parse.urlsplit(raw_res)
+            if u.hostname:
+                return _validate_target_host(u.hostname)
+        except ValueError:
+            return None
+    if conf_dir:
+        return _lookup_pending_origin_host(conf_dir, params)
+    return None
+
+
 def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = JsonArgumentParser(
         prog="approve_latest.py",
         description="Approve the latest pending OAuth authorize request server-side.",
     )
@@ -229,12 +329,17 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--conf-dir",
         default=None,
-        help="Config directory containing owner_code and proxy.log (default: MCP_PROXY_CONF or ~/.config/mcp-auth-proxy).",
+        help="Config directory containing owner_code, env, and proxy.log (default: MCP_PROXY_CONF or ~/.config/mcp-auth-proxy).",
     )
     parser.add_argument(
         "--log-file",
         default=None,
         help="Path to proxy log file (default: MCP_PROXY_LOG, journalctl, or <conf-dir>/proxy.log).",
+    )
+    parser.add_argument(
+        "--host",
+        default=None,
+        help="Local auth proxy loopback host (default: MCP_PROXY_HOST or 127.0.0.1).",
     )
     parser.add_argument(
         "--port",
@@ -245,6 +350,11 @@ def _build_parser() -> argparse.ArgumentParser:
         "--unit",
         default=None,
         help="Systemd user unit name for journalctl lookup (default: MCP_PROXY_UNIT or gemini-web-mcp-proxy).",
+    )
+    parser.add_argument(
+        "--target-host",
+        default=None,
+        help="Optional target OAuth Host header override for subdomain approvals (e.g. sub.mcp.example.com).",
     )
     return parser
 
@@ -298,21 +408,57 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
 
-    conf_dir = os.path.expanduser(args.conf_dir) if args.conf_dir is not None else CONF
-    log_file = args.log_file if args.log_file is not None else LOG_FILE
-    unit = args.unit if args.unit is not None else UNIT
+    if args.conf_dir is not None:
+        conf_dir = os.path.expanduser(args.conf_dir)
+    elif os.environ.get("MCP_PROXY_CONF", "").strip():
+        conf_dir = _common_resolve_conf_dir(None)
+    else:
+        conf_dir = CONF
+
+    effective_env, _parsed_env = _load_merged_env(conf_dir)
+
+    if args.log_file is not None:
+        log_file = args.log_file
+    elif LOG_FILE:
+        log_file = LOG_FILE
+    else:
+        log_file = effective_env.get("MCP_PROXY_LOG", "").strip()
+
+    if args.unit is not None:
+        unit = args.unit
+    else:
+        unit = effective_env.get("MCP_PROXY_UNIT", "").strip() or UNIT
+
+    raw_trusted = effective_env.get("MCP_TRUSTED_REDIRECT_HOSTS", "").strip()
+    trusted_hosts = (
+        {h.strip().lower() for h in raw_trusted.split(",") if h.strip()}
+        if raw_trusted
+        else _TRUSTED_HOSTS
+    )
 
     try:
-        if args.port is not None:
-            port = _parse_port_value(args.port, "--port")
-            base_url = f"http://127.0.0.1:{port}"
+        raw_host = (
+            args.host.strip()
+            if args.host is not None and str(args.host).strip()
+            else effective_env.get("MCP_PROXY_HOST", "").strip()
+        )
+        raw_port = (
+            args.port
+            if args.port is not None
+            else effective_env.get("MCP_PROXY_PORT", "").strip()
+        )
+        if not raw_host and not raw_port and BASE != _INITIAL_BASE:
+            base_url = BASE
         else:
-            env_port = os.environ.get("MCP_PROXY_PORT", "").strip()
-            if env_port:
-                port = _parse_port_value(env_port, "MCP_PROXY_PORT")
-                base_url = f"http://127.0.0.1:{port}"
-            else:
-                base_url = BASE
+            host = raw_host or "127.0.0.1"
+            if not _is_loopback_host(host):
+                label = "--host" if args.host is not None else "MCP_PROXY_HOST"
+                raise ValueError(
+                    f"Refusing non-loopback {label} {host!r}; auth proxy must be loopback (127.0.0.1 / ::1 / localhost)."
+                )
+            port_label = "--port" if args.port is not None else "MCP_PROXY_PORT"
+            port = _parse_port_value(raw_port, port_label) if raw_port else 8020
+            base_url = f"http://{_format_http_host(host)}:{port}"
     except ValueError as exc:
         return _emit_result(args.json, ok=False, error=str(exc))
 
@@ -324,7 +470,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except (FileNotFoundError, OSError) as exc:
         return _emit_result(args.json, ok=False, error=f"failed to read proxy log: {exc}")
 
-    params = extract_latest_authorize_params(out)
+    params = extract_latest_authorize_params(out, trusted_hosts=trusted_hosts)
     if not params:
         return _emit_result(
             args.json,
@@ -352,6 +498,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             error=f"owner_code file is empty ({owner_code_path})",
         )
 
+    try:
+        target_host = _resolve_target_host(
+            params,
+            target_host_override=args.target_host,
+            conf_dir=conf_dir,
+        )
+    except ValueError as exc:
+        return _emit_result(args.json, ok=False, client_id=client_id, error=str(exc))
+
     post_params = dict(params)
     post_params["owner_code"] = owner_code
     data = urllib.parse.urlencode(post_params).encode()
@@ -361,6 +516,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         data=data,
         method="POST",
     )
+    if target_host:
+        req.add_header("Host", target_host)
     try:
         with opener.open(req, timeout=15) as resp:
             status_code = getattr(resp, "status", None) or resp.getcode()

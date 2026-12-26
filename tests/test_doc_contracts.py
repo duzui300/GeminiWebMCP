@@ -9,10 +9,17 @@ environment variables and HTTP routes, then verifies that ``docs/SETUP.md``,
 from __future__ import annotations
 
 import ast
+import http.client
+import json
+import os
 import pathlib
 import re
+import subprocess
+import sys
+import tempfile
+import threading
 import unittest
-from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 SRC_ROOT = REPO_ROOT / "src"
@@ -217,6 +224,7 @@ def extract_http_routes(src_root: pathlib.Path = SRC_ROOT) -> Dict[str, Set[str]
         ),
         "admin": (
             src_root / "admin.py",
+            src_root / "admin_pkg" / "http_handler.py",
         ),
     }
 
@@ -404,6 +412,260 @@ class TestDocContracts(unittest.TestCase):
         stripped_agents = self.agents_md.replace("/internal/reload", "")
         missing_routes = find_missing_routes(["/internal/reload", "/healthz"], stripped_agents)
         self.assertEqual(missing_routes, ["/internal/reload"])
+
+
+class TestCliAndLogsRuntimeContracts(unittest.TestCase):
+    """Verify real CLI flag/output behavior and /api/logs source/after filtering contracts."""
+
+    def _run_cli(self, script_name: str, args: Sequence[str], *, env_extra: Optional[Dict[str, str]] = None) -> subprocess.CompletedProcess:
+        env = os.environ.copy()
+        if env_extra:
+            env.update(env_extra)
+        return subprocess.run(
+            [sys.executable, str(SRC_ROOT / script_name), *args],
+            cwd=str(REPO_ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+
+    def test_all_seven_cli_entrypoints_support_help_without_side_effects(self) -> None:
+        scripts = (
+            "bridge.py",
+            "server.py",
+            "admin.py",
+            "registry.py",
+            "doctor.py",
+            "approve_latest.py",
+            "approve_redirect.py",
+        )
+        with tempfile.TemporaryDirectory() as td:
+            nonexistent_conf = os.path.join(td, "no_conf")
+            for script in scripts:
+                with self.subTest(script=script):
+                    proc = self._run_cli(
+                        script,
+                        ["--help"],
+                        env_extra={"MCP_PROXY_CONF": nonexistent_conf, "MCP_CONF_DIR": nonexistent_conf},
+                    )
+                    self.assertEqual(proc.returncode, 0, f"{script} --help failed: {proc.stderr}")
+                    self.assertIn("usage:", proc.stdout.lower())
+                    self.assertFalse(
+                        os.path.exists(nonexistent_conf),
+                        f"{script} --help unexpectedly created {nonexistent_conf}",
+                    )
+
+    def test_read_only_check_config_and_diagnostics_json_contracts(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            conf_dir = os.path.join(td, "readonly_conf")
+            env_extra = {
+                "MCP_PROXY_CONF": conf_dir,
+                "MCP_CONF_DIR": conf_dir,
+                "MCP_PUBLIC_HOST": "contract-test.example.ts.net",
+            }
+            for script, expected_service in (
+                ("bridge.py", "bridge"),
+                ("server.py", "proxy"),
+                ("admin.py", "admin"),
+            ):
+                with self.subTest(script=script):
+                    proc = self._run_cli(
+                        script,
+                        ["--check-config", "--json", "--conf-dir", conf_dir],
+                        env_extra=env_extra,
+                    )
+                    self.assertEqual(proc.returncode, 0, f"{script} --check-config --json failed: {proc.stderr}")
+                    payload = json.loads(proc.stdout)
+                    self.assertTrue(payload["ok"])
+                    self.assertEqual(payload["service"], expected_service)
+                    self.assertFalse(os.path.exists(conf_dir), f"{script} --check-config mutated {conf_dir}")
+
+            # doctor.py --local-only --json is read-only and returns JSON
+            doc_proc = self._run_cli(
+                "doctor.py",
+                ["--local-only", "--json", "--conf-dir", conf_dir],
+                env_extra=env_extra,
+            )
+            self.assertIn(doc_proc.returncode, (0, 1))
+            doc_payload = json.loads(doc_proc.stdout)
+            self.assertIn("checks", doc_payload)
+            self.assertFalse(os.path.exists(conf_dir))
+
+            # registry.py list/validate --json are read-only
+            reg_path = os.path.join(td, "mcp_servers.json")
+            with open(reg_path, "w", encoding="utf-8") as fh:
+                json.dump(
+                    {
+                        "version": 1,
+                        "default_server": "alpha",
+                        "servers": {
+                            "alpha": {
+                                "command": sys.executable,
+                                "args": ["-c", "pass"],
+                                "enabled": True,
+                            }
+                        },
+                    },
+                    fh,
+                )
+            for subcmd in ("list", "validate"):
+                with self.subTest(subcmd=subcmd):
+                    reg_proc = self._run_cli(
+                        "registry.py",
+                        [subcmd, "--file", reg_path, "--json"],
+                        env_extra=env_extra,
+                    )
+                    self.assertEqual(reg_proc.returncode, 0, f"registry.py {subcmd} failed: {reg_proc.stderr}")
+                    reg_payload = json.loads(reg_proc.stdout)
+                    self.assertTrue(isinstance(reg_payload, dict))
+
+    def test_helper_clis_emit_structured_json_errors_when_prereqs_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            missing_conf = os.path.join(td, "missing_conf")
+            missing_loc = os.path.join(td, "missing_loc.txt")
+
+            p_latest = self._run_cli(
+                "approve_latest.py",
+                ["--json", "--conf-dir", missing_conf],
+            )
+            self.assertNotEqual(p_latest.returncode, 0)
+            latest_obj = json.loads(p_latest.stdout)
+            self.assertFalse(latest_obj["ok"])
+            self.assertTrue(latest_obj.get("error"))
+            self.assertFalse(os.path.exists(missing_conf))
+
+            p_redir = self._run_cli(
+                "approve_redirect.py",
+                [missing_loc, "0", "1", "--json"],
+            )
+            self.assertNotEqual(p_redir.returncode, 0)
+            redir_obj = json.loads(p_redir.stdout)
+            self.assertFalse(redir_obj["ok"])
+            self.assertTrue(redir_obj.get("error"))
+
+    def test_api_logs_source_and_after_query_contract_http(self) -> None:
+        if str(SRC_ROOT) not in sys.path:
+            sys.path.insert(0, str(SRC_ROOT))
+        import admin as admin_mod
+        from admin_pkg import logs_service
+
+        calls: List[Tuple[str, str]] = []
+
+        def fake_bridge(method: str, path: str, **kwargs: Any) -> Tuple[int, Dict[str, Any], None]:
+            calls.append(("bridge", path))
+            return 200, {
+                "epoch": "b-ep",
+                "next_seq": 12,
+                "entries": [
+                    {"seq": 11, "ts": "2026-01-01T00:00:01Z", "level": "INFO", "message": "bridge eleven"},
+                    {"seq": 12, "ts": "2026-01-01T00:00:03Z", "level": "WARNING", "message": "bridge twelve"},
+                ],
+            }, None
+
+        def fake_proxy(method: str, path: str, **kwargs: Any) -> Tuple[int, Dict[str, Any], None]:
+            calls.append(("proxy", path))
+            return 200, {
+                "epoch": "p-ep",
+                "next_seq": 12,
+                "entries": [
+                    {"seq": 11, "ts": "2026-01-01T00:00:02Z", "level": "ERROR", "message": "proxy eleven"},
+                ],
+            }, None
+
+        # Unit check: source=bridge&after=10&limit=5 only queries bridge with after=10
+        st, body = logs_service.get_logs(
+            "source=bridge&after=10&limit=5",
+            known_secrets=(),
+            bridge_caller=fake_bridge,
+            proxy_caller=fake_proxy,
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(calls, [("bridge", "/internal/logs?after=10&limit=5")])
+        self.assertEqual([e["service"] for e in body["entries"]], ["bridge", "bridge"])
+
+        # Unit check: source=proxy&after=10 only queries proxy with after=10
+        calls.clear()
+        st, body = logs_service.get_logs(
+            "source=proxy&after=10&limit=5",
+            known_secrets=(),
+            bridge_caller=fake_bridge,
+            proxy_caller=fake_proxy,
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(calls, [("proxy", "/internal/logs?after=10&limit=5")])
+        self.assertEqual([e["service"] for e in body["entries"]], ["proxy"])
+
+        # Unit check: invalid after returns 400
+        st, err_body = logs_service.get_logs(
+            "source=bridge&after=notanint",
+            known_secrets=(),
+            bridge_caller=fake_bridge,
+            proxy_caller=fake_proxy,
+        )
+        self.assertEqual(st, 400)
+        self.assertEqual(err_body["error"], "invalid_query")
+
+        # End-to-end HTTP check against AdminServer /api/logs?source=bridge&after=5&limit=10
+        with tempfile.TemporaryDirectory() as td:
+            for name, val in (
+                ("owner_code", "doc-contract-owner"),
+                ("cookie_secret", "doc-contract-cookie"),
+                ("bridge_token", "doc-contract-bridge"),
+            ):
+                with open(os.path.join(td, name), "w", encoding="utf-8") as fh:
+                    fh.write(val)
+            srv = admin_mod.AdminServer(("127.0.0.1", 0), conf_dir=td, bridge_port=1, proxy_port=1)
+            port = srv.bound_port
+            t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            t.start()
+            try:
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                try:
+                    # Login to obtain session cookie
+                    conn.request(
+                        "POST",
+                        "/api/auth/login",
+                        body=json.dumps({"owner_code": "doc-contract-owner"}).encode("utf-8"),
+                        headers={
+                            "Host": f"127.0.0.1:{port}",
+                            "Origin": f"http://127.0.0.1:{port}",
+                            "Content-Type": "application/json",
+                        },
+                    )
+                    login_resp = conn.getresponse()
+                    _ = login_resp.read()
+                    self.assertEqual(login_resp.status, 200)
+                    cookie = login_resp.getheader("Set-Cookie", "").split(";", 1)[0]
+
+                    # Valid ?source=bridge&after=5&limit=10 returns 200 JSON
+                    conn.request(
+                        "GET",
+                        "/api/logs?source=bridge&after=5&limit=10",
+                        headers={"Host": f"127.0.0.1:{port}", "Cookie": cookie},
+                    )
+                    resp = conn.getresponse()
+                    data = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(data["bridge_next_seq"], 5)
+                    self.assertEqual(data["proxy_next_seq"], 5)
+
+                    # Invalid ?after=abc returns 400 JSON
+                    conn.request(
+                        "GET",
+                        "/api/logs?source=bridge&after=abc",
+                        headers={"Host": f"127.0.0.1:{port}", "Cookie": cookie},
+                    )
+                    bad_resp = conn.getresponse()
+                    bad_data = json.loads(bad_resp.read().decode("utf-8"))
+                    self.assertEqual(bad_resp.status, 400)
+                    self.assertEqual(bad_data["error"], "invalid_query")
+                finally:
+                    conn.close()
+            finally:
+                srv.shutdown()
+                srv.server_close()
 
 
 if __name__ == "__main__":

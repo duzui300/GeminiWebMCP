@@ -14,6 +14,7 @@ if _SRC_DIR not in sys.path:
     sys.path.insert(0, _SRC_DIR)
 
 from .auth import (  # noqa: E402
+    LoginRateLimiter,
     SECURITY_HEADERS,
     SESSION_COOKIE_NAME,
     SESSION_TTL_SECONDS,
@@ -36,6 +37,7 @@ from .servers_service import (  # noqa: E402
 
 __all__ = [
     "ACCEPTED_MASKED_PLACEHOLDERS",
+    "LoginRateLimiter",
     "MASKED_ENV_PLACEHOLDER",
     "MAX_MCP_TEST_BODY_BYTES",
     "MCP_TEST_STEP_TIMEOUT",

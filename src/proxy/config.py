@@ -4,24 +4,20 @@ Python 3.9+ standard library only.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 import os
 import re
 import sys
 from types import ModuleType
 from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Set, Tuple, TypeVar
 
-try:
-    from common.env import (
-        env_float as _env_float,
-        env_int as _env_int,
-        resolve_conf_dir as _common_resolve_conf_dir,
-    )
-except ImportError:
-    from ..common.env import (  # type: ignore[no-redef]
-        env_float as _env_float,
-        env_int as _env_int,
-        resolve_conf_dir as _common_resolve_conf_dir,
-    )
+from common.env import (
+    DEFAULT_PUBLIC_HOST,
+    env_float as _env_float,
+    env_int as _env_int,
+    parse_trusted_redirect_hosts as _parse_trusted_redirect_hosts,
+    resolve_conf_dir as _common_resolve_conf_dir,
+)
 
 _T = TypeVar("_T")
 _SENTINEL: Any = object()
@@ -111,7 +107,13 @@ OWNER_COOKIE_TTL: int = 30 * 86400
 
 AUTH_FAIL_WINDOW: int = 300
 AUTH_FAIL_MAX: int = 5
+AUTH_FAIL_GLOBAL_MAX: int = 20
 AUTH_FAIL_DELAY: float = 0.0
+AUTHORIZE_WINDOW: int = 60
+AUTHORIZE_MAX_PER_WINDOW: int = 30
+AUTHORIZE_GLOBAL_MAX_PER_WINDOW: int = 120
+AUTHORIZE_MAX_QUERY_LEN: int = 16384
+AUTHORIZE_MAX_STATE_LEN: int = 4096
 DCR_WINDOW: int = 3600
 DCR_MAX_PER_WINDOW: int = 30
 DCR_GLOBAL_MAX_PER_WINDOW: int = 120
@@ -125,6 +127,7 @@ FORM_MAX_BYTES: int = 65536
 MAX_CONNECTIONS: int = 64
 CLIENT_IP_HEADER: str = ""
 CLIENT_SOCKET_TIMEOUT: float = 30.0
+BODY_READ_TIMEOUT: float = 30.0
 UPSTREAM_TIMEOUT: float = 135.0
 UPSTREAM_SSE_TIMEOUT: float = 600.0
 
@@ -139,12 +142,14 @@ CONFIG_NAMES: Tuple[str, ...] = (
     "ACCESS_TTL", "REFRESH_TTL", "REFRESH_ROTATE",
     "CODE_TTL", "PENDING_TTL", "MAX_PENDING_REQUESTS", "CSRF_TTL",
     "TRUSTED_REDIRECT_HOSTS", "OWNER_COOKIE_NAME", "OWNER_COOKIE_TTL",
-    "AUTH_FAIL_WINDOW", "AUTH_FAIL_MAX", "AUTH_FAIL_DELAY",
+    "AUTH_FAIL_WINDOW", "AUTH_FAIL_MAX", "AUTH_FAIL_GLOBAL_MAX", "AUTH_FAIL_DELAY",
+    "AUTHORIZE_WINDOW", "AUTHORIZE_MAX_PER_WINDOW", "AUTHORIZE_GLOBAL_MAX_PER_WINDOW",
+    "AUTHORIZE_MAX_QUERY_LEN", "AUTHORIZE_MAX_STATE_LEN",
     "DCR_WINDOW", "DCR_MAX_PER_WINDOW", "DCR_GLOBAL_MAX_PER_WINDOW",
     "DCR_MAX_CLIENTS", "DCR_MAX_REDIRECT_URIS", "DCR_MAX_REDIRECT_URI_LEN",
     "MAX_ACCESS_PER_CLIENT", "MAX_REFRESH_PER_CLIENT",
     "MAX_BODY_BYTES", "FORM_MAX_BYTES", "MAX_CONNECTIONS",
-    "CLIENT_IP_HEADER", "CLIENT_SOCKET_TIMEOUT",
+    "CLIENT_IP_HEADER", "CLIENT_SOCKET_TIMEOUT", "BODY_READ_TIMEOUT",
     "UPSTREAM_TIMEOUT", "UPSTREAM_SSE_TIMEOUT",
     "HOP_BY_HOP", "RESPONSE_HOP_BY_HOP",
     "LOG_RING_MAX_ENTRIES", "LOG_RING_MAX_LINE_LEN",
@@ -170,7 +175,7 @@ def _parse_network_and_paths(env_map: Mapping[str, str]) -> Dict[str, Any]:
         or os.path.join(conf_dir, "mcp_servers.json")
     )
     pub_host = (
-        env_map.get("MCP_PUBLIC_HOST", "mcp.example.com").strip() or "mcp.example.com"
+        env_map.get("MCP_PUBLIC_HOST", DEFAULT_PUBLIC_HOST).strip() or DEFAULT_PUBLIC_HOST
     ).lower().rstrip(".")
     pub_base = f"https://{pub_host}"
     pub_base_domain = (
@@ -205,12 +210,10 @@ def _parse_network_and_paths(env_map: Mapping[str, str]) -> Dict[str, Any]:
 
 def _parse_oauth_and_limits(env_map: Mapping[str, str]) -> Dict[str, Any]:
     """Parse OAuth TTLs, trusted redirect hosts, rate limits, and body/timeout caps."""
+    auth_fail_max = _env_int("MCP_AUTH_FAIL_MAX", 5, minimum=1, env=env_map)
     dcr_per = _env_int("MCP_DCR_MAX_PER_WINDOW", 30, minimum=1, env=env_map)
-    trusted_raw = env_map.get(
-        "MCP_TRUSTED_REDIRECT_HOSTS",
-        "oauth-redirect.googleusercontent.com,gemini.google.com,chatgpt.com",
-    )
-    trusted = {h.strip().lower() for h in trusted_raw.split(",") if h.strip()}
+    client_timeout = _env_float("MCP_CLIENT_TIMEOUT", 30.0, minimum=0.0, env=env_map)
+    trusted = _parse_trusted_redirect_hosts(env_map.get("MCP_TRUSTED_REDIRECT_HOSTS"))
     return {
         "ACCESS_TTL": _env_int("MCP_ACCESS_TTL", 30 * 86400, minimum=60, env=env_map),
         "REFRESH_TTL": _env_int("MCP_REFRESH_TTL", 0, minimum=0, env=env_map),
@@ -219,8 +222,18 @@ def _parse_oauth_and_limits(env_map: Mapping[str, str]) -> Dict[str, Any]:
         "TRUSTED_REDIRECT_HOSTS": trusted,
         "OWNER_COOKIE_TTL": _env_int("MCP_OWNER_COOKIE_TTL", 30 * 86400, minimum=60, env=env_map),
         "AUTH_FAIL_WINDOW": _env_int("MCP_AUTH_FAIL_WINDOW", 300, minimum=1, env=env_map),
-        "AUTH_FAIL_MAX": _env_int("MCP_AUTH_FAIL_MAX", 5, minimum=1, env=env_map),
+        "AUTH_FAIL_MAX": auth_fail_max,
+        "AUTH_FAIL_GLOBAL_MAX": max(auth_fail_max * 4, 20),
         "AUTH_FAIL_DELAY": _env_float("MCP_AUTH_FAIL_DELAY", 0.0, minimum=0.0, env=env_map),
+        "AUTHORIZE_WINDOW": 60,
+        "AUTHORIZE_MAX_PER_WINDOW": 30,
+        "AUTHORIZE_GLOBAL_MAX_PER_WINDOW": 120,
+        "AUTHORIZE_MAX_QUERY_LEN": _env_int(
+            "MCP_AUTHORIZE_MAX_QUERY_LEN", 16384, minimum=1024, env=env_map
+        ),
+        "AUTHORIZE_MAX_STATE_LEN": _env_int(
+            "MCP_AUTHORIZE_MAX_STATE_LEN", 4096, minimum=64, env=env_map
+        ),
         "DCR_WINDOW": _env_int("MCP_DCR_WINDOW", 3600, minimum=1, env=env_map),
         "DCR_MAX_PER_WINDOW": dcr_per,
         "DCR_GLOBAL_MAX_PER_WINDOW": _env_int(
@@ -235,7 +248,8 @@ def _parse_oauth_and_limits(env_map: Mapping[str, str]) -> Dict[str, Any]:
         "FORM_MAX_BYTES": _env_int("MCP_FORM_MAX_BYTES", 65536, minimum=1024, env=env_map),
         "MAX_CONNECTIONS": _env_int("MCP_MAX_CONNECTIONS", 64, minimum=4, env=env_map),
         "CLIENT_IP_HEADER": env_map.get("MCP_CLIENT_IP_HEADER", "").strip(),
-        "CLIENT_SOCKET_TIMEOUT": _env_float("MCP_CLIENT_TIMEOUT", 30.0, minimum=0.0, env=env_map),
+        "CLIENT_SOCKET_TIMEOUT": client_timeout,
+        "BODY_READ_TIMEOUT": client_timeout,
         "UPSTREAM_TIMEOUT": _env_float("MCP_UPSTREAM_TIMEOUT", 135.0, minimum=1.0, env=env_map),
         "UPSTREAM_SSE_TIMEOUT": _env_float("MCP_UPSTREAM_SSE_TIMEOUT", 600.0, minimum=1.0, env=env_map),
     }
@@ -253,6 +267,62 @@ def reload_config(env: Optional[Mapping[str, str]] = None) -> Dict[str, Any]:
         if _facade_mod is not None:
             setattr(_facade_mod, name, val)
     return values
+
+
+@dataclass(frozen=True)
+class ProxyConfig:
+    """Immutable typed snapshot of the current proxy runtime configuration."""
+
+    listen_host: str
+    listen_port: int
+    upstream_host: str
+    upstream_port: int
+    upstream_path: str
+    allow_remote: bool
+    conf_dir: str
+    store_file: str
+    registry_file: str
+    public_host: str
+    public_base: str
+    resource_url: str
+    public_base_domain: str
+    trust_forwarded_host: bool
+    aggregate_mode: str
+    max_body_bytes: int
+    form_max_bytes: int
+    max_connections: int
+    client_socket_timeout: float
+    body_read_timeout: float
+    upstream_timeout: float
+    upstream_sse_timeout: float
+
+
+def get_config() -> ProxyConfig:
+    """Return a typed ProxyConfig snapshot reflecting active settings (and facade patches)."""
+    return ProxyConfig(
+        listen_host=str(get_setting("LISTEN_HOST")),
+        listen_port=int(get_setting("LISTEN_PORT")),
+        upstream_host=str(get_setting("UPSTREAM_HOST")),
+        upstream_port=int(get_setting("UPSTREAM_PORT")),
+        upstream_path=str(get_setting("UPSTREAM_PATH")),
+        allow_remote=bool(get_setting("ALLOW_REMOTE")),
+        conf_dir=str(get_setting("CONF_DIR")),
+        store_file=str(get_setting("STORE_FILE")),
+        registry_file=str(get_setting("REGISTRY_FILE")),
+        public_host=str(get_setting("PUBLIC_HOST")),
+        public_base=str(get_setting("PUBLIC_BASE")),
+        resource_url=str(get_setting("RESOURCE_URL")),
+        public_base_domain=str(get_setting("PUBLIC_BASE_DOMAIN")),
+        trust_forwarded_host=bool(get_setting("TRUST_FORWARDED_HOST")),
+        aggregate_mode=str(get_setting("AGGREGATE_MODE")),
+        max_body_bytes=int(get_setting("MAX_BODY_BYTES")),
+        form_max_bytes=int(get_setting("FORM_MAX_BYTES")),
+        max_connections=int(get_setting("MAX_CONNECTIONS")),
+        client_socket_timeout=float(get_setting("CLIENT_SOCKET_TIMEOUT")),
+        body_read_timeout=float(get_setting("BODY_READ_TIMEOUT")),
+        upstream_timeout=float(get_setting("UPSTREAM_TIMEOUT")),
+        upstream_sse_timeout=float(get_setting("UPSTREAM_SSE_TIMEOUT")),
+    )
 
 
 def current_config() -> Dict[str, Any]:

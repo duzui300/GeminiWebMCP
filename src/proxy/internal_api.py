@@ -9,7 +9,7 @@ import time
 import urllib.parse
 from typing import Any, Dict, Tuple
 
-from . import config, routing, security, store
+from . import config, oauth_approval, routing, security, store, target_binding
 
 
 def handle_internal(handler: Any, parsed: urllib.parse.ParseResult) -> None:
@@ -89,39 +89,31 @@ def _approve_pending_record(
         return 404, {"error": "not_found", "error_description": "pending request not found or expired"}, "", ""
     if rec.get("status") != "pending":
         return 409, {"error": "invalid_state", "error_description": f"request already {rec.get('status')}"}, "", ""
-    client_id = rec.get("client_id", "")
-    redirect_uri = rec.get("redirect_uri", "")
-    cli = data["clients"].get(client_id)
-    if cli is None or redirect_uri not in cli.get("redirect_uris", []):
-        return 400, {"error": "invalid_client"}, "", ""
+    client_id = str(rec.get("client_id", ""))
+    redirect_uri = str(rec.get("redirect_uri", ""))
     route = routing._resolve_target_resource(store._record_resource(rec))
-    if route is None:
+    if route is None or not target_binding.record_matches_route(rec, route):
         return 400, {"error": "invalid_target"}, "", ""
-    challenge = rec.get("code_challenge")
-    method = rec.get("code_challenge_method") or "S256"
-    if (challenge and method != "S256") or (not (cli.get("secret") or "").strip() and not challenge):
-        return 400, {"error": "invalid_request"}, "", ""
     norm_scope = routing._normalize_scope(
         rec.get("scope", " ".join(route.scopes)), allowed_scopes=route.scopes
     )
     if norm_scope is None:
         return 400, {"error": "invalid_scope"}, "", ""
-    new_id = config.resolve_attr("_new_id", store._new_id)
-    code = new_id("mcp_code", 24)
-    data["codes"][code] = {
-        "client_id": client_id, "redirect_uri": redirect_uri,
-        "challenge": challenge or None, "method": method, "scope": norm_scope,
-        "resource": route.resource, "server_id": route.server_id,
-        "exp": time.time() + config.CODE_TTL,
-    }
-    state = rec.get("state") or ""
-    q_params = {"code": code, "state": state} if state else {"code": code}
-    redirect_url = (
-        redirect_uri + ("&" if "?" in redirect_uri else "?") + urllib.parse.urlencode(q_params)
+    challenge = str(rec.get("code_challenge") or "")
+    method = str(rec.get("code_challenge_method") or "S256")
+    status, payload, _redirect_url = oauth_approval.issue_code_for_pending(
+        data,
+        rec,
+        client_id=client_id,
+        redirect_uri=redirect_uri,
+        state=str(rec.get("state") or ""),
+        challenge=challenge,
+        method=method,
+        norm_scope=norm_scope,
+        route=route,
+        via="admin",
     )
-    rec["status"] = "approved"
-    rec["redirect_url"] = redirect_url
-    return 200, {"ok": True, "status": "approved", "redirect_url": redirect_url}, client_id, redirect_uri
+    return status, payload, client_id, redirect_uri
 
 
 def handle_internal_oauth_pending_approve(handler: Any, request_id: str) -> None:
@@ -159,6 +151,7 @@ def handle_internal_oauth_pending_deny(handler: Any, request_id: str) -> None:
             })
         rec["status"] = "denied"
         rec["redirect_url"] = None
+        rec["expires_at"] = max(float(rec.get("expires_at", 0)), time.time() + config.CSRF_TTL)
         client_id = rec.get("client_id", "")
         store._save_store(data)
     security._log(
@@ -192,9 +185,8 @@ def handle_internal_oauth_tokens_revoke(handler: Any) -> None:
     """Revoke all tokens or a single token by hashed token_id."""
     raw, err = handler._body(max_bytes=int(config.get_setting("FORM_MAX_BYTES")))
     if raw is None:
-        return security._send_json(
-            handler, err, {"error": "too_large" if err == 413 else "invalid_request"}
-        )
+        err_code = "too_large" if err == 413 else ("request_timeout" if err == 408 else "invalid_request")
+        return security._send_json(handler, err, {"error": err_code})
     try:
         req = json.loads(raw.decode("utf-8") or "{}")
     except (ValueError, UnicodeDecodeError, RecursionError):

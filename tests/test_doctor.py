@@ -23,6 +23,7 @@ if _SRC_DIR not in sys.path:
     sys.path.insert(0, _SRC_DIR)
 
 import doctor  # noqa: E402
+from common import win_acl  # noqa: E402
 
 
 class _MockLocalHTTPServer:
@@ -55,7 +56,7 @@ class _MockLocalHTTPServer:
 
         self._httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
         self.port = self._httpd.server_address[1]
-        self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
+        self._thread = threading.Thread(target=self._httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
         self._thread.start()
 
     def close(self):
@@ -82,6 +83,8 @@ def _make_healthy_conf_dir(base_dir: str, public_host: str = "my-box.tailnet.ts.
     os.makedirs(conf_dir, mode=0o700, exist_ok=True)
     if os.name != "nt":
         os.chmod(conf_dir, 0o700)
+    else:
+        win_acl.harden_windows_acl(conf_dir, is_dir=True)
     _write_file(os.path.join(conf_dir, "bridge_token"), "bt_secret_value_12345\n", 0o600)
     _write_file(os.path.join(conf_dir, "owner_code"), "owner_secret_pass_67890\n", 0o600)
     _write_file(os.path.join(conf_dir, "master_bearer"), "mb_secret_token_abcde\n", 0o600)
@@ -166,7 +169,7 @@ class DoctorUnitTests(unittest.TestCase):
                     "default_server": "py-mcp",
                     "servers": {
                         "py-mcp": {
-                            "command": "python3",
+                            "command": sys.executable,
                             "args": ["-m", "my_mcp_server"],
                             "enabled": True,
                         }
@@ -250,9 +253,53 @@ class DoctorUnitTests(unittest.TestCase):
 
     def test_windows_skips_posix_permission_check(self):
         conf_dir = _make_healthy_conf_dir(self.tmp)
-        res = doctor.check_config_dir_hygiene(conf_dir, is_windows=True)
+
+        def fake_clean_icacls(cmd, **kwargs):
+            target = cmd[-1]
+            if "whoami" in str(cmd[0]).lower():
+                return SimpleNamespace(
+                    returncode=0,
+                    stdout='"HOST\\alice","S-1-5-21-100-200-300-1001"\n',
+                    stderr="",
+                )
+            return SimpleNamespace(
+                returncode=0,
+                stdout=(
+                    f"{target} HOST\\alice:(OI)(CI)(F)\n"
+                    "          NT AUTHORITY\\SYSTEM:(OI)(CI)(F)\n"
+                    "Successfully processed 1 files; Failed processing 0 files\n"
+                ),
+                stderr="",
+            )
+
+        res = doctor.check_config_dir_hygiene(
+            conf_dir, is_windows=True, run_fn=fake_clean_icacls
+        )
         self.assertEqual(res.status, "pass")
         self.assertIn("Windows", res.message)
+
+        def fake_broad_icacls(cmd, **kwargs):
+            target = cmd[-1]
+            if "whoami" in str(cmd[0]).lower():
+                return SimpleNamespace(
+                    returncode=0,
+                    stdout='"HOST\\alice","S-1-5-21-100-200-300-1001"\n',
+                    stderr="",
+                )
+            return SimpleNamespace(
+                returncode=0,
+                stdout=(
+                    f"{target} Everyone:(OI)(CI)(F)\n"
+                    "Successfully processed 1 files; Failed processing 0 files\n"
+                ),
+                stderr="",
+            )
+
+        bad = doctor.check_config_dir_hygiene(
+            conf_dir, is_windows=True, run_fn=fake_broad_icacls
+        )
+        self.assertEqual(bad.status, "fail")
+        self.assertIn("icacls", bad.remediation or "")
 
     def test_secret_files_presence_missing_and_corrupt_store(self):
         conf_dir = os.path.join(self.tmp, "empty_conf")
@@ -495,7 +542,7 @@ class DoctorUnitTests(unittest.TestCase):
                     "default_server": "custom-py",
                     "servers": {
                         "custom-py": {
-                            "command": "python3",
+                            "command": sys.executable,
                             "args": ["-c", "pass"],
                             "env": {"GITHUB_TOKEN": per_server_secret},
                             "enabled": True,

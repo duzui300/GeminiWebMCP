@@ -117,8 +117,9 @@ def split_child_cmd(cmd_str: str) -> List[str]:
             import ctypes
             from ctypes import wintypes
 
-            shell32 = ctypes.windll.shell32
-            kernel32 = ctypes.windll.kernel32
+            windll = getattr(ctypes, "windll")
+            shell32 = windll.shell32
+            kernel32 = windll.kernel32
             shell32.CommandLineToArgvW.argtypes = [
                 wintypes.LPCWSTR,
                 ctypes.POINTER(ctypes.c_int),
@@ -143,14 +144,74 @@ def split_child_cmd(cmd_str: str) -> List[str]:
 
 
 def which_executable(name: str) -> Optional[str]:
-    """Locate a launchable executable/shim, preferring .cmd/.exe and skipping .ps1 on Windows."""
+    """Locate a launchable executable/shim, preferring .cmd/.bat/.exe and skipping .ps1 on Windows."""
     if os.name == "nt":
-        for candidate in (f"{name}.cmd", f"{name}.exe", name):
+        for candidate in (f"{name}.cmd", f"{name}.bat", f"{name}.exe", name):
             found = shutil.which(candidate)
             if found and not found.lower().endswith(".ps1"):
                 return found
         return None
     return shutil.which(name)
+
+
+def expand_user_path(path: Optional[str]) -> Optional[str]:
+    """Expand a leading ``~`` in *path* when provided."""
+    if path is None:
+        return None
+    expanded = os.path.expanduser(path)
+    if path.startswith("~") and os.name == "nt":
+        return os.path.normpath(expanded)
+    return expanded
+
+
+def _is_path_qualified(cmd: str) -> bool:
+    return (
+        cmd.startswith("~")
+        or ("/" in cmd)
+        or ("\\" in cmd)
+        or (os.sep in cmd)
+    )
+
+
+def prepare_child_argv(
+    argv: List[str],
+    *,
+    is_windows: Optional[bool] = None,
+    which_fn: Optional[Callable[[str], Optional[str]]] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> List[str]:
+    """Expand leading ``~`` on path-qualified commands and wrap Windows ``.cmd``/``.bat`` shims safely."""
+    if not argv:
+        return []
+    out = [str(part) for part in argv]
+    cmd0 = out[0]
+    if _is_path_qualified(cmd0):
+        expanded = expand_user_path(cmd0)
+        if expanded is not None:
+            cmd0 = expanded
+            out[0] = cmd0
+
+    win = (os.name == "nt") if is_windows is None else bool(is_windows)
+    if not win:
+        return out
+
+    resolver = which_executable if which_fn is None else which_fn
+    resolved = cmd0
+    if not _is_path_qualified(cmd0):
+        found = resolver(cmd0)
+        if found:
+            resolved = found
+            out[0] = resolved
+
+    if resolved.lower().endswith((".cmd", ".bat")):
+        for arg in out:
+            if "\x00" in arg or "\r" in arg or "\n" in arg:
+                raise ValueError("Child command arguments must not contain NUL or newline characters")
+        env_map = env_lookup(env)
+        comspec = env_map.get("COMSPEC") or env_map.get("ComSpec") or "cmd.exe"
+        return [comspec, "/d", "/c", "call", resolved] + out[1:]
+
+    return out
 
 
 def resolve_child_argv(
@@ -205,7 +266,9 @@ _which_executable = which_executable
 __all__ = [
     "DEFAULT_DC_VERSION",
     "dc_package_version",
+    "expand_user_path",
     "find_cached_dc_entrypoint",
+    "prepare_child_argv",
     "split_child_cmd",
     "which_executable",
     "resolve_child_argv",

@@ -5,69 +5,21 @@ Python 3.9+ standard library only.
 from __future__ import annotations
 
 import re
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, List, Mapping, Optional, Sequence, Tuple
 
-try:
-    from common.net import (
-        host_header_hostname as _host_header_hostname,
-        is_loopback_host as _is_loopback_bind,
-        parse_host_header as _parse_host_header,
-    )
-except ImportError:
-    from ..common.net import (  # type: ignore[no-redef]
-        host_header_hostname as _host_header_hostname,
-        is_loopback_host as _is_loopback_bind,
-        parse_host_header as _parse_host_header,
-    )
+from common.aggregate import (
+    AGGREGATE_OFF_VALUES as _AGGREGATE_OFF_VALUES,
+    resolve_aggregate_mode as _resolve_aggregate_mode,
+)
+from common.net import (
+    host_header_hostname as _host_header_hostname,
+    is_loopback_host as _is_loopback_bind,
+    parse_host_header as _parse_host_header,
+)
 
-from . import config
+from . import config, registry_loader, target_binding
 
 _DNS_LABEL_RE: re.Pattern[str] = re.compile(r"\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
-_AGGREGATE_OFF_VALUES: frozenset[str] = frozenset({"", "0", "false", "off", "default", "none"})
-
-
-class _FallbackAuthConfig:
-    __slots__ = ("scopes",)
-
-    def __init__(self, scopes: Sequence[str]) -> None:
-        self.scopes: Tuple[str, ...] = tuple(scopes)
-
-
-class _FallbackServerSpec:
-    __slots__ = ("id", "enabled", "auth", "synthetic")
-
-    def __init__(self, server_id: str, scopes: Sequence[str]) -> None:
-        self.id: str = server_id
-        self.enabled: bool = True
-        self.auth: _FallbackAuthConfig = _FallbackAuthConfig(scopes)
-        self.synthetic: bool = True
-
-
-class _FallbackRegistrySnapshot:
-    """Single-server fallback snapshot used when registry.py is unavailable."""
-
-    def __init__(self) -> None:
-        self.default_server: str = "default"
-        self.synthetic: bool = True
-        self._default_spec: _FallbackServerSpec = _FallbackServerSpec("default", config.SCOPES)
-        self.servers: Dict[str, _FallbackServerSpec] = {"default": self._default_spec}
-
-    def get_server(
-        self,
-        server_id: str,
-        *,
-        enabled_only: bool = False,
-    ) -> Optional[_FallbackServerSpec]:
-        spec = self.servers.get(server_id)
-        if spec is None or (enabled_only and not spec.enabled):
-            return None
-        return spec
-
-    def get_default_server(self) -> _FallbackServerSpec:
-        return self._default_spec
-
-    def list_enabled_servers(self) -> Tuple[_FallbackServerSpec, ...]:
-        return (self._default_spec,)
 
 
 class _RequestOrigin:
@@ -84,6 +36,7 @@ class _RequestOrigin:
         "is_bundle",
         "scopes",
         "upstream_path",
+        "target_members",
     )
 
     def __init__(
@@ -99,6 +52,7 @@ class _RequestOrigin:
         is_bundle: bool = False,
         scopes: Optional[Sequence[str]] = None,
         upstream_path: Optional[str] = None,
+        target_members: Optional[Sequence[str]] = None,
     ) -> None:
         self.host: str = host
         self.base_url: str = base_url
@@ -110,6 +64,9 @@ class _RequestOrigin:
         self.is_bundle: bool = is_bundle
         self.scopes: Optional[Tuple[str, ...]] = None if scopes is None else tuple(scopes)
         self.upstream_path: Optional[str] = upstream_path
+        self.target_members: Optional[Tuple[str, ...]] = (
+            None if target_members is None else tuple(sorted(set(target_members)))
+        )
 
 
 def _bundle_attr(bundle: Any, name: str, default: Any = None) -> Any:
@@ -138,27 +95,28 @@ def _bundle_explicit_scopes(bundle: Any) -> Tuple[str, ...]:
     return tuple(str(s) for s in raw if isinstance(s, str) and s)
 
 
-def resolve_bundle(
+def resolve_bundle_with_members(
     snap: Any,
     bundle_id: str,
-) -> Tuple[Optional[Tuple[str, ...]], Optional[str]]:
-    """Resolve an enabled bundle to (scopes, None) or (None, reason_or_none)."""
+) -> Tuple[Optional[Tuple[str, ...]], Tuple[str, ...], Optional[str]]:
+    """Resolve an enabled bundle to (scopes, sorted_member_ids, None) or (None, (), reason)."""
     bundles = getattr(snap, "bundles", None) or {}
     if not isinstance(bundles, Mapping) or bundle_id not in bundles:
-        return None, None
+        return None, (), None
     bundle = bundles[bundle_id]
     if not bool(_bundle_attr(bundle, "enabled", True)):
-        return None, "disabled_server"
+        return None, (), "disabled_server"
     enabled_members = []
     for sid in _bundle_member_ids(bundle):
         spec = snap.get_server(sid, enabled_only=True)
         if spec is not None:
             enabled_members.append(spec)
     if not enabled_members:
-        return None, "disabled_server"
+        return None, (), "disabled_server"
+    member_ids = tuple(sorted({str(spec.id) for spec in enabled_members}))
     explicit = _bundle_explicit_scopes(bundle)
     if explicit:
-        return explicit, None
+        return explicit, member_ids, None
     scopes: List[str] = []
     seen: set[str] = set()
     for spec in enabled_members:
@@ -166,23 +124,28 @@ def resolve_bundle(
             if s not in seen:
                 seen.add(s)
                 scopes.append(s)
-    return tuple(scopes) or tuple(config.SCOPES), None
+    return tuple(scopes) or tuple(config.SCOPES), member_ids, None
+
+
+def resolve_bundle(
+    snap: Any,
+    bundle_id: str,
+) -> Tuple[Optional[Tuple[str, ...]], Optional[str]]:
+    """Resolve an enabled bundle to (scopes, None) or (None, reason_or_none)."""
+    scopes, _, reason = resolve_bundle_with_members(snap, bundle_id)
+    return scopes, reason
 
 
 def is_aggregate_mode_active(snap: Any) -> bool:
-    """Return True when aggregate /mcp mode is active and >=2 servers are enabled."""
-    env_mode = str(config.get_setting("AGGREGATE_MODE") or "").strip().lower()
-    if env_mode:
-        active = env_mode not in _AGGREGATE_OFF_VALUES
-    else:
-        snap_mode = getattr(snap, "aggregate_mode", None)
-        if isinstance(snap_mode, bool):
-            active = snap_mode
-        else:
-            active = str(snap_mode or "").strip().lower() not in _AGGREGATE_OFF_VALUES
-    if not active:
-        return False
-    return len(snap.list_enabled_servers()) >= 2
+    """Return True when bare /mcp should route to aggregated mode (aligned with bridge)."""
+    raw_env_mode = str(config.get_setting("AGGREGATE_MODE") or "").strip()
+    res = _resolve_aggregate_mode(
+        getattr(snap, "aggregate_mode", None),
+        enabled_count=len(snap.list_enabled_servers()),
+        env={},
+        env_mode=raw_env_mode if raw_env_mode else None,
+    )
+    return res.active
 
 
 def union_enabled_scopes(snap: Any) -> Tuple[str, ...]:
@@ -201,16 +164,16 @@ def _match_subdomain_target(
     snap: Any,
     label: str,
     reserved_ids: frozenset[str],
-) -> Optional[Tuple[str, bool, Tuple[str, ...]]]:
-    """Map an RFC 1123 label to (target_id, is_bundle, scopes) for enabled server/bundle."""
+) -> Optional[Tuple[str, bool, Tuple[str, ...], Tuple[str, ...]]]:
+    """Map an RFC 1123 label to (target_id, is_bundle, scopes, members) for enabled server/bundle."""
     if label in reserved_ids or not _DNS_LABEL_RE.match(label):
         return None
     for spec in snap.list_enabled_servers():
         alias = getattr(spec, "host_alias", None)
         if isinstance(alias, str) and alias.strip().lower() == label:
-            return spec.id, False, tuple(spec.auth.scopes)
+            return spec.id, False, tuple(spec.auth.scopes), (spec.id,)
         if isinstance(spec.id, str) and spec.id.lower() == label and _DNS_LABEL_RE.match(spec.id):
-            return spec.id, False, tuple(spec.auth.scopes)
+            return spec.id, False, tuple(spec.auth.scopes), (spec.id,)
     bundles = getattr(snap, "bundles", None) or {}
     if isinstance(bundles, Mapping):
         for bid, bundle in bundles.items():
@@ -218,21 +181,23 @@ def _match_subdomain_target(
             alias_match = isinstance(alias, str) and alias.strip().lower() == label
             id_match = isinstance(bid, str) and bid.lower() == label and _DNS_LABEL_RE.match(bid)
             if alias_match or id_match:
-                scopes, _ = resolve_bundle(snap, str(bid))
+                scopes, member_ids, _ = resolve_bundle_with_members(snap, str(bid))
                 if scopes is not None:
-                    return str(bid), True, scopes
+                    return str(bid), True, scopes, member_ids
     return None
 
 
 def _parse_forwarded_host(raw_val: str) -> str:
-    """Validate strict X-Forwarded-Host: no commas, ports, userinfo, or whitespace."""
+    """Validate X-Forwarded-Host (stripping optional valid :port) and return hostname."""
     raw = raw_val.strip()
-    if not raw or "," in raw or ":" in raw or "@" in raw or "/" in raw:
+    if not raw or "," in raw or "@" in raw or "/" in raw:
         return ""
     if any(c.isspace() for c in raw):
         return ""
     host, port = _parse_host_header(raw)
-    if not host or port is not None:
+    if not host:
+        return ""
+    if port is not None and not (1 <= port <= 65535):
         return ""
     return host
 
@@ -242,8 +207,8 @@ def _extract_effective_host(handler: Any) -> Tuple[str, bool]:
     hosts = handler.headers.get_all("Host") or []
     if len(hosts) != 1 or "," in hosts[0]:
         return "", False
-    req_host, _ = _parse_host_header(hosts[0])
-    if not req_host:
+    req_host, req_port = _parse_host_header(hosts[0])
+    if not req_host or (req_port is not None and not (1 <= req_port <= 65535)):
         return "", False
     peer = ""
     if getattr(handler, "client_address", None):
@@ -261,26 +226,28 @@ def _extract_effective_host(handler: Any) -> Tuple[str, bool]:
 
 
 def resolve_subdomain_origin(hostname: str) -> Optional[_RequestOrigin]:
-    """Resolve <label>.<PUBLIC_BASE_DOMAIN> to a subdomain _RequestOrigin, or None."""
-    from . import routing
-
+    """Resolve <label>.<PUBLIC_BASE_DOMAIN> (stripping optional :port) to _RequestOrigin."""
     base_domain = str(config.get_setting("PUBLIC_BASE_DOMAIN") or "").strip().lower().rstrip(".")
     if not base_domain:
         return None
-    norm = hostname.strip().lower().rstrip(".")
+    parsed_host, parsed_port = _parse_host_header(hostname)
+    if not parsed_host or (parsed_port is not None and not (1 <= parsed_port <= 65535)):
+        return None
+    norm = parsed_host.lower().rstrip(".")
     suffix = "." + base_domain
     if not norm.endswith(suffix):
         return None
     label = norm[: -len(suffix)]
     if not label or "." in label or not _DNS_LABEL_RE.match(label):
         return None
-    snap = routing._load_registry_readonly()
-    matched = _match_subdomain_target(snap, label, routing._RESERVED_SERVER_IDS)
+    snap = registry_loader.load_registry_readonly()
+    matched = _match_subdomain_target(snap, label, registry_loader._RESERVED_SERVER_IDS)
     if matched is None:
         return None
-    target_id, is_bundle, scopes = matched
+    target_id, is_bundle, scopes, members = matched
     full_host = f"{label}.{base_domain}"
     base_url = f"https://{full_host}"
+    upstream_cfg = str(config.get_setting("UPSTREAM_PATH") or "/mcp")
     return _RequestOrigin(
         host=full_host,
         base_url=base_url,
@@ -291,7 +258,8 @@ def resolve_subdomain_origin(hostname: str) -> Optional[_RequestOrigin]:
         server_id=target_id,
         is_bundle=is_bundle,
         scopes=scopes,
-        upstream_path=f"/mcp/{target_id}",
+        upstream_path=target_binding.join_upstream_path(upstream_cfg, target_id),
+        target_members=members,
     )
 
 

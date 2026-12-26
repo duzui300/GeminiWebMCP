@@ -11,6 +11,7 @@ from .config import (
     LOG_RING_MAX_CHARS,
     LOG_RING_MAX_ENTRIES,
     LogRingBuffer,
+    RotatingLogStream,
     _RotatingLogStream,
     _ct_eq,
     _ensure_bridge_token,
@@ -33,6 +34,7 @@ from .config import (
     mcp_registry,
     register_facade,
     resolve_cfg_value,
+    set_default_config,
     summarize_jsonrpc_messages,
 )
 from .http_handler import BridgeHandler, BridgeServer
@@ -49,11 +51,11 @@ from .multiplex import (
 from .pool import (
     MCPChildPool,
     PoolCapacityError,
-    PoolRegistry,
     ServerPoolConfig,
     _extract_configs_and_default,
     _normalize_server_config,
 )
+from .pool_registry import PoolRegistry
 from .sessions import SessionManager, _SSEStream
 from .stdio_transport import (
     _CHILD_ENV_STRIP_EXACT,
@@ -88,6 +90,7 @@ __all__ = [
     "PoolCapacityError",
     "PoolRegistry",
     "RequestContext",
+    "RotatingLogStream",
     "RouteTarget",
     "ServerPoolConfig",
     "SessionManager",
@@ -133,5 +136,6 @@ __all__ = [
     "resolve_cfg_value",
     "resolve_child_cmd",
     "rewrite_and_check_tool_call",
+    "set_default_config",
     "summarize_jsonrpc_messages",
 ]

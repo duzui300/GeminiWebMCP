@@ -8,14 +8,17 @@ import argparse
 import json
 import os
 import sys
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Tuple
+
+from common.cli import JsonArgumentParser
+from common.envfile import bootstrap_runtime_env as _bootstrap_runtime_env
 
 from . import config as _config, routing as _routing, security as _security
 
 
 def build_parser() -> argparse.ArgumentParser:
     """Build the stdlib argparse CLI parser for src/server.py."""
-    parser = argparse.ArgumentParser(
+    parser = JsonArgumentParser(
         prog="server.py",
         description=(
             "Self-issued OAuth 2.1 + Bearer auth proxy for GeminiWebMCP. "
@@ -25,6 +28,11 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--conf-dir",
+        default=None,
+        help="Override MCP_PROXY_CONF config directory for both --check-config and daemon startup.",
+    )
+    parser.add_argument(
         "--check-config",
         action="store_true",
         help="Validate effective host, port, upstream, and paths read-only without creating files or binding sockets.",
@@ -32,14 +40,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--json",
         action="store_true",
-        help="Emit machine-readable JSON output (for use with --check-config).",
+        help="Emit machine-readable JSON output for --check-config and startup errors.",
     )
     return parser
 
 
-def _validate_port_envs(errors: List[str]) -> None:
+def _validate_port_envs(errors: List[str], env: Mapping[str, str]) -> None:
     for port_key in ("MCP_PROXY_PORT", "MCP_UPSTREAM_PORT"):
-        raw_port = os.environ.get(port_key, "").strip()
+        raw_port = env.get(port_key, "").strip()
         if not raw_port:
             continue
         try:
@@ -50,7 +58,11 @@ def _validate_port_envs(errors: List[str]) -> None:
             errors.append(f"Invalid integer for {port_key}: {raw_port!r}")
 
 
-def _validate_files(values: Dict[str, Any], errors: List[str]) -> Tuple[bool, bool]:
+def _validate_files(
+    values: Dict[str, Any],
+    errors: List[str],
+    env: Mapping[str, str],
+) -> Tuple[bool, bool]:
     conf_dir = str(values["CONF_DIR"])
     if os.path.exists(conf_dir) and not os.path.isdir(conf_dir):
         errors.append(f"conf_dir exists but is not a directory: {conf_dir}")
@@ -58,7 +70,7 @@ def _validate_files(values: Dict[str, Any], errors: List[str]) -> Tuple[bool, bo
     registry_exists = os.path.exists(reg_path)
     if registry_exists and _routing._registry_mod is not None:
         try:
-            _routing._registry_mod.ServerRegistry(path=reg_path, env=os.environ).load()
+            _routing._registry_mod.ServerRegistry(path=reg_path, env=env).load()
         except _routing._registry_mod.RegistryError as exc:
             errors.append(f"registry invalid ({reg_path}): {exc}")
     store_path = str(values["STORE_FILE"])
@@ -74,14 +86,34 @@ def _validate_files(values: Dict[str, Any], errors: List[str]) -> Tuple[bool, bo
     return registry_exists, store_exists
 
 
-def check_proxy_config() -> Tuple[bool, Dict[str, Any]]:
+def prepare_startup_env(
+    conf_dir: Optional[str] = None,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+) -> Dict[str, str]:
+    """Bootstrap runtime env for proxy startup and validate port bounds strictly."""
+    _, effective_env, _ = _bootstrap_runtime_env(conf_dir, base_env=env)
+    errors: List[str] = []
+    _validate_port_envs(errors, effective_env)
+    if errors:
+        raise ValueError(errors[0])
+    return effective_env
+
+
+def check_proxy_config(
+    conf_dir: Optional[str] = None,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+) -> Tuple[bool, Dict[str, Any]]:
     """Validate proxy configuration read-only with zero side effects."""
     errors: List[str] = []
-    _validate_port_envs(errors)
+    _, effective_env, parsed_env = _bootstrap_runtime_env(conf_dir, base_env=env)
+
+    _validate_port_envs(errors, effective_env)
     values: Optional[Dict[str, Any]] = None
     try:
-        values = _config._parse_network_and_paths(os.environ)
-        values.update(_config._parse_oauth_and_limits(os.environ))
+        values = _config._parse_network_and_paths(effective_env)
+        values.update(_config._parse_oauth_and_limits(effective_env))
     except ValueError as exc:
         if str(exc) not in errors:
             errors.append(str(exc))
@@ -94,7 +126,7 @@ def check_proxy_config() -> Tuple[bool, Dict[str, Any]]:
             _security._validate_bind_host(listen_host, allow_remote=allow_remote)
         except (SystemExit, ValueError) as exc:
             errors.append(str(exc))
-        registry_exists, store_exists = _validate_files(values, errors)
+        registry_exists, store_exists = _validate_files(values, errors, effective_env)
         config_dict = {
             "listen_host": listen_host,
             "listen_port": int(values["LISTEN_PORT"]),
@@ -109,6 +141,8 @@ def check_proxy_config() -> Tuple[bool, Dict[str, Any]]:
             "aggregate_mode": str(values["AGGREGATE_MODE"]),
             "conf_dir": str(values["CONF_DIR"]),
             "conf_dir_exists": os.path.isdir(str(values["CONF_DIR"])),
+            "env_file": parsed_env.path,
+            "env_file_exists": parsed_env.exists,
             "registry_file": str(values["REGISTRY_FILE"]),
             "registry_exists": registry_exists,
             "store_file": str(values["STORE_FILE"]),
@@ -120,9 +154,9 @@ def check_proxy_config() -> Tuple[bool, Dict[str, Any]]:
     return ok, {"ok": ok, "service": "proxy", "config": config_dict, "errors": errors}
 
 
-def emit_check_config(as_json: bool) -> int:
+def emit_check_config(as_json: bool, *, conf_dir: Optional[str] = None) -> int:
     """Run check_proxy_config and print human or JSON output."""
-    ok, payload = check_proxy_config()
+    ok, payload = check_proxy_config(conf_dir=conf_dir)
     if as_json:
         print(json.dumps(payload, indent=2))
     elif ok:
