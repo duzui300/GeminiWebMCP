@@ -255,6 +255,53 @@ class TestWave14BWindowsACL(unittest.TestCase):
             ],
         )
 
+    def test_inspect_windows_acl_allows_owner_rights_and_rejects_broad(self) -> None:
+        target = os.path.join(self.tmp, "conf")
+        os.makedirs(target, exist_ok=True)
+
+        def fake_owner_rights(cmd, **kwargs):
+            if "whoami" in str(cmd[0]).lower():
+                return SimpleNamespace(
+                    returncode=0,
+                    stdout='"HOST\\runneradmin","S-1-5-21-100-200-300-1001"\n',
+                    stderr="",
+                )
+            return SimpleNamespace(
+                returncode=0,
+                stdout=(
+                    f"{cmd[-1]} OWNER RIGHTS:(OI)(CI)(F)\n"
+                    "          HOST\\runneradmin:(OI)(CI)(F)\n"
+                    "          NT AUTHORITY\\SYSTEM:(OI)(CI)(F)\n"
+                    "Successfully processed 1 files; Failed processing 0 files\n"
+                ),
+                stderr="",
+            )
+
+        ok, issues = win_acl.inspect_windows_acl(target, run_fn=fake_owner_rights)
+        self.assertTrue(ok, issues)
+        self.assertEqual(issues, [])
+
+        def fake_broad_users(cmd, **kwargs):
+            if "whoami" in str(cmd[0]).lower():
+                return SimpleNamespace(
+                    returncode=0,
+                    stdout='"HOST\\runneradmin","S-1-5-21-100-200-300-1001"\n',
+                    stderr="",
+                )
+            return SimpleNamespace(
+                returncode=0,
+                stdout=(
+                    f"{cmd[-1]} OWNER RIGHTS:(OI)(CI)(F)\n"
+                    "          BUILTIN\\Users:(OI)(CI)(RX)\n"
+                    "Successfully processed 1 files; Failed processing 0 files\n"
+                ),
+                stderr="",
+            )
+
+        bad_ok, bad_issues = win_acl.inspect_windows_acl(target, run_fn=fake_broad_users)
+        self.assertFalse(bad_ok)
+        self.assertTrue(any("broad principal" in item and "Users" in item for item in bad_issues), bad_issues)
+
 
 class TestWave14BDoctorHardening(unittest.TestCase):
     """Requirements 4, 5, 6: doctor custom ports, allow_remote, funnel, services, preflight, tokens, parity, client IP, disabled bundles."""

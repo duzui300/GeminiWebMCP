@@ -39,12 +39,15 @@ _ALLOWED_SYSTEM_PRINCIPALS = frozenset({
     "builtin\\administrators",
     "administrators",
     "creator owner",
+    "owner rights",
     "*s-1-5-18",
     "s-1-5-18",
     "*s-1-5-32-544",
     "s-1-5-32-544",
     "*s-1-3-0",
     "s-1-3-0",
+    "*s-1-3-4",
+    "s-1-3-4",
 })
 
 _CACHE_LOCK = threading.Lock()
@@ -200,7 +203,7 @@ def _extract_icacls_principals(stdout: str, target_path: str) -> List[Tuple[str,
                 # Handle Windows 8.3 short-path vs expanded long-path mismatch
                 # (e.g. C:\Users\RUNNER~1\...\conf vs C:\Users\runneradmin\...\conf).
                 marker = "\\" + base_name.lower() + " "
-                idx = norm_line.lower().find(marker)
+                idx = norm_line.lower().rfind(marker)
                 if idx != -1:
                     body = body[idx + len(marker):]
         body = body.strip()
