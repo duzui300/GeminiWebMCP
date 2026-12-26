@@ -588,7 +588,7 @@ class Part2SubdomainOAuthTests(unittest.TestCase):
                 aggregate_mode="default",
             )
             settings = {
-                "STORE": store_path,
+                "STORE_FILE": store_path,
                 "OWNER_CODE_FILE": owner_file,
                 "COOKIE_SECRET_FILE": cookie_file,
                 "PUBLIC_BASE": "https://mcp.example.com",
@@ -632,6 +632,8 @@ class Part2SubdomainOAuthTests(unittest.TestCase):
                         "pending": {},
                     }
                 )
+                # The fixture must land in the temporary store, never the user's real store.json.
+                self.assertTrue(os.path.isfile(store_path))
                 pending_key = oauth_consent._create_pending_request(
                     client_id="cid1",
                     cli_name="Gemini",

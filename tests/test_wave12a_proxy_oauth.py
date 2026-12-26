@@ -516,6 +516,15 @@ class Wave12AProxyOAuthHardeningTests(unittest.TestCase):
         verifier = "wave12a_issue6_verifier_0123456789abcdef"
         chal = _s256(verifier)
 
+        # Realistic Gemini Web state (~1.2 KB opaque token) must fit the state cap.
+        self.assertTrue(consent_guard.validate_authorize_query_lengths(
+            "state=" + "x" * 1200,
+            client_id=cli["client_id"],
+            redirect_uri="https://oauth-redirect.googleusercontent.com/r/example",
+            state="x" * 1200, raw_scope="mcp:read mcp:write", challenge=chal,
+            method="S256", rtype="code", resource="https://primary.example.com/mcp",
+        ))
+
         # Overly long state rejected with 400 BEFORE touching store._save_store
         with mock.patch.object(store, "_save_store", side_effect=AssertionError("must not write store")):
             st_long, _, _ = self._req(
@@ -526,7 +535,7 @@ class Wave12AProxyOAuthHardeningTests(unittest.TestCase):
                     "redirect_uri": "https://gemini.google.com/cb",
                     "code_challenge": chal,
                     "code_challenge_method": "S256",
-                    "state": "x" * 2000,
+                    "state": "x" * 5000,
                 }),
                 headers={"Host": "primary.example.com"},
             )
@@ -752,6 +761,233 @@ class Wave12AProxyOAuthHardeningTests(unittest.TestCase):
                     raw += chunk
         self.assertIn(b"408", raw.splitlines()[0])
         self.assertIn(b"request_timeout", raw)
+
+    # --- Issue 8: Unified browser/GUI approval state, consent polling, auto-restore, configurable caps ---
+
+    def test_consent_page_polls_status_and_gui_browser_approval_is_idempotent(self) -> None:
+        cli = self._dcr()
+        verifier = "wave12a_unified_verifier_0123456789abcdef"
+        chal = _s256(verifier)
+        params = {
+            "response_type": "code",
+            "client_id": cli["client_id"],
+            "redirect_uri": "https://gemini.google.com/cb",
+            "scope": "mcp:read mcp:write",
+            "code_challenge": chal,
+            "code_challenge_method": "S256",
+            "state": "st_unified",
+        }
+        st, hdrs, raw_page = self._req(
+            "GET", "/oauth/authorize?" + urllib.parse.urlencode(params),
+            headers={"Host": "primary.example.com"},
+        )
+        self.assertEqual(st, 200, raw_page)
+        page = raw_page.decode("utf-8")
+        csp = hdrs.get("content-security-policy", "")
+        self.assertIn("connect-src 'self'", csp)
+        m_nonce = re.search(r"script-src 'nonce-([^']+)'", csp)
+        self.assertIsNotNone(m_nonce, csp)
+        self.assertIn(f'<script nonce="{m_nonce.group(1)}">', page)
+        self.assertIn("/oauth/authorize/status?id=", page)
+        self.assertIn('id="covenant-status"', page)
+        req_id = re.search(r'name="request_id"\s+value="([^"]+)"', page).group(1)
+        csrf = re.search(r'name="csrf_token"\s+value="([^"]+)"', page).group(1)
+        self.assertIn(f"var reqId = \"{req_id}\";", page)
+
+        with store._lock:
+            codes_before = set(store._load_store_readonly().get("codes", {}).keys())
+
+        # Admin GUI approves first; browser consent page will see approved via polling.
+        st_appr, _, body_appr = self._req(
+            "POST", f"/internal/oauth/pending/{req_id}/approve",
+            headers=self._internal_headers(),
+        )
+        self.assertEqual(st_appr, 200, body_appr)
+        redirect_url = json.loads(body_appr)["redirect_url"]
+        st_stat, _, body_stat = self._req("GET", f"/oauth/authorize/status?id={req_id}")
+        self.assertEqual(st_stat, 200)
+        self.assertEqual(json.loads(body_stat), {"status": "approved", "redirect_url": redirect_url})
+        with store._lock:
+            rec_admin = store._load_store_readonly()["pending"][req_id]
+        self.assertEqual(rec_admin.get("decided_via"), "admin")
+        self.assertIsInstance(rec_admin.get("decided_at"), float)
+        with store._lock:
+            codes_after_admin = set(store._load_store_readonly().get("codes", {}).keys())
+        self.assertEqual(len(codes_after_admin - codes_before), 1)
+
+        # Browser button submitted after GUI approval must replay the same redirect (302), not 409.
+        form = {
+            "request_id": req_id, "csrf_token": csrf,
+            "client_id": cli["client_id"], "redirect_uri": "https://gemini.google.com/cb",
+            "state": "st_unified", "scope": "mcp:read mcp:write",
+            "code_challenge": chal, "code_challenge_method": "S256",
+            "resource": "https://primary.example.com/mcp", "owner_code": self.owner_code,
+        }
+        st_replay, hdrs_replay, body_replay = self._req(
+            "POST", "/oauth/authorize",
+            headers={"Host": "primary.example.com", "Content-Type": "application/x-www-form-urlencoded"},
+            body=urllib.parse.urlencode(form).encode("utf-8"),
+        )
+        self.assertEqual(st_replay, 302, body_replay)
+        self.assertEqual(hdrs_replay.get("location"), redirect_url)
+        with store._lock:
+            data_after = store._load_store_readonly()
+            codes_after_replay = set(data_after.get("codes", {}).keys())
+            rec_after = data_after["pending"][req_id]
+        self.assertEqual(codes_after_replay, codes_after_admin)
+        self.assertEqual(rec_after.get("decided_via"), "admin")
+
+        # The replayed redirect URL still exchanges for a working token.
+        code = urllib.parse.parse_qs(urllib.parse.urlsplit(redirect_url).query)["code"][0]
+        tok_form = {
+            "grant_type": "authorization_code", "code": code,
+            "redirect_uri": "https://gemini.google.com/cb", "client_id": cli["client_id"],
+            "client_secret": cli["client_secret"], "code_verifier": verifier,
+        }
+        st_tok, _, raw_tok = self._req(
+            "POST", "/oauth/token",
+            headers={"Host": "primary.example.com", "Content-Type": "application/x-www-form-urlencoded"},
+            body=urllib.parse.urlencode(tok_form).encode("utf-8"),
+        )
+        self.assertEqual(st_tok, 200, raw_tok)
+        self.assertIn("access_token", json.loads(raw_tok))
+
+        # Browser-first approval records its own decision source.
+        st_g2, _, page2 = self._req(
+            "GET", "/oauth/authorize?" + urllib.parse.urlencode(params),
+            headers={"Host": "primary.example.com"},
+        )
+        self.assertEqual(st_g2, 200)
+        html2 = page2.decode("utf-8")
+        req2 = re.search(r'name="request_id"\s+value="([^"]+)"', html2).group(1)
+        form2 = dict(form, request_id=req2)
+        st_b2, hdrs_b2, _ = self._req(
+            "POST", "/oauth/authorize",
+            headers={"Host": "primary.example.com", "Content-Type": "application/x-www-form-urlencoded"},
+            body=urllib.parse.urlencode(form2).encode("utf-8"),
+        )
+        self.assertEqual(st_b2, 302)
+        self.assertIn("code=", hdrs_b2.get("location", ""))
+        with store._lock:
+            rec_browser = store._load_store_readonly()["pending"][req2]
+        self.assertEqual(rec_browser.get("decided_via"), "browser_owner_code")
+        self.assertIsInstance(rec_browser.get("decided_at"), float)
+
+    def test_unknown_cached_client_auto_restores_and_fallback_hints_reregistration(self) -> None:
+        verifier = "wave12a_restore_verifier_0123456789abcdef"
+        chal = _s256(verifier)
+        unknown_cid = "mcp_cli_AutoRestoreProbe123"
+        params = {
+            "response_type": "code",
+            "client_id": unknown_cid,
+            "redirect_uri": "https://gemini.google.com/cb",
+            "scope": "mcp:read mcp:write",
+            "code_challenge": chal,
+            "code_challenge_method": "S256",
+            "state": "st_restore",
+        }
+        st, _, raw_page = self._req(
+            "GET", "/oauth/authorize?" + urllib.parse.urlencode(params),
+            headers={"Host": "primary.example.com"},
+        )
+        self.assertEqual(st, 200, raw_page)
+        page = raw_page.decode("utf-8")
+        self.assertIn(unknown_cid, page)
+        self.assertIn("Restored MCP client", page)
+        with store._lock:
+            restored = store._load_store_readonly()["clients"].get(unknown_cid)
+        self.assertIsNotNone(restored)
+        assert restored is not None
+        self.assertEqual(restored.get("secret"), "")
+        self.assertEqual(restored.get("auth_method"), "client_secret_post")
+        self.assertEqual(restored.get("redirect_uris"), ["https://gemini.google.com/cb"])
+        req_id = re.search(r'name="request_id"\s+value="([^"]+)"', page).group(1)
+        st_appr, _, body_appr = self._req(
+            "POST", f"/internal/oauth/pending/{req_id}/approve",
+            headers=self._internal_headers(),
+        )
+        self.assertEqual(st_appr, 200, body_appr)
+        redirect_url = json.loads(body_appr)["redirect_url"]
+        code = urllib.parse.parse_qs(urllib.parse.urlsplit(redirect_url).query)["code"][0]
+        tok_form = {
+            "grant_type": "authorization_code", "code": code,
+            "redirect_uri": "https://gemini.google.com/cb",
+            "client_id": unknown_cid, "code_verifier": verifier,
+        }
+        st_tok, _, raw_tok = self._req(
+            "POST", "/oauth/token",
+            headers={"Host": "primary.example.com", "Content-Type": "application/x-www-form-urlencoded"},
+            body=urllib.parse.urlencode(tok_form).encode("utf-8"),
+        )
+        self.assertEqual(st_tok, 200, raw_tok)
+        self.assertIn("access_token", json.loads(raw_tok))
+
+        # Invalid redirect syntax, missing PKCE, or malformed cached id must not auto-register.
+        for bad_cid, bad_redir, bad_chal in (
+            ("mcp_cli_UnknownBadUrl999", "http://untrusted.example.com/cb", chal),
+            ("mcp_cli_UnknownNoPkce999", "https://gemini.google.com/cb", ""),
+            ("not_a_client_id", "https://gemini.google.com/cb", chal),
+        ):
+            q = dict(params, client_id=bad_cid, redirect_uri=bad_redir, code_challenge=bad_chal)
+            st_bad, _, raw_bad = self._req(
+                "GET", "/oauth/authorize?" + urllib.parse.urlencode(q),
+                headers={"Host": "primary.example.com"},
+            )
+            self.assertEqual(st_bad, 400, (bad_cid, raw_bad))
+            obj = json.loads(raw_bad)
+            self.assertEqual(obj.get("error"), "invalid_client")
+            self.assertTrue(obj.get("reregister_required"))
+            self.assertTrue(str(obj.get("registration_endpoint", "")).endswith("/oauth/register"))
+            self.assertIn("/oauth/register", str(obj.get("hint", "")))
+            with store._lock:
+                self.assertNotIn(bad_cid, store._load_store_readonly()["clients"])
+
+    def test_authorize_state_and_query_caps_are_configurable_and_reject_with_log(self) -> None:
+        cli = self._dcr()
+        chal = _s256("wave12a_cap_verifier_0123456789abcdef")
+        args = dict(
+            client_id=cli["client_id"],
+            redirect_uri="https://gemini.google.com/cb",
+            raw_scope="mcp:read mcp:write",
+            challenge=chal,
+            method="S256",
+            rtype="code",
+            resource="https://primary.example.com/mcp",
+        )
+        with mock.patch.object(config, "AUTHORIZE_MAX_STATE_LEN", 200):
+            self.assertFalse(consent_guard.validate_authorize_query_lengths(
+                "state=" + "x" * 300, state="x" * 300, **args
+            ))
+        with mock.patch.object(config, "AUTHORIZE_MAX_STATE_LEN", 5000):
+            self.assertTrue(consent_guard.validate_authorize_query_lengths(
+                "state=" + "x" * 4500, state="x" * 4500, **args
+            ))
+        with mock.patch.object(config, "AUTHORIZE_MAX_QUERY_LEN", 100):
+            self.assertFalse(consent_guard.validate_authorize_query_lengths(
+                "q=" + "x" * 150, state="s", **args
+            ))
+
+        # Endpoint enforces the configured cap and records a length-only rejection log.
+        qs = urllib.parse.urlencode({
+            "response_type": "code",
+            "client_id": cli["client_id"],
+            "redirect_uri": "https://gemini.google.com/cb",
+            "scope": "mcp:read mcp:write",
+            "code_challenge": chal,
+            "code_challenge_method": "S256",
+            "resource": "https://primary.example.com/mcp",
+            "state": "s" * 800,
+        })
+        with mock.patch.object(config, "AUTHORIZE_MAX_STATE_LEN", 300):
+            st, _, raw = self._req(
+                "GET", f"/oauth/authorize?{qs}",
+                headers={"Host": "primary.example.com"},
+            )
+        self.assertEqual(st, 400)
+        self.assertEqual(json.loads(raw).get("error"), "invalid_request")
+        entries = security._get_log_entries(after=0, limit=500).get("entries", [])
+        msgs = [str(e.get("message", "")) for e in entries]
+        self.assertTrue(any("authorize query rejected: length cap exceeded" in m and "state_len=800" in m for m in msgs), msgs[-10:])
 
 
 if __name__ == "__main__":

@@ -12,9 +12,9 @@ from common.net import ct_eq as _ct_eq
 
 from . import config, store, target_binding
 
-_MAX_QUERY_LEN: int = 8192
+_MAX_QUERY_LEN: int = 16384
 _MAX_CLIENT_ID_LEN: int = 128
-_MAX_STATE_LEN: int = 1024
+_MAX_STATE_LEN: int = 4096
 _MAX_SCOPE_LEN: int = 1024
 _MAX_CHALLENGE_LEN: int = 256
 _MAX_METHOD_LEN: int = 16
@@ -43,12 +43,14 @@ def validate_authorize_query_lengths(
 ) -> bool:
     """Enforce strict parameter length caps on GET /oauth/authorize before locking store."""
     max_redir = int(config.get_setting("DCR_MAX_REDIRECT_URI_LEN"))
-    if len(raw_query) > _MAX_QUERY_LEN:
+    max_query = int(config.get_setting("AUTHORIZE_MAX_QUERY_LEN", _MAX_QUERY_LEN))
+    max_state = int(config.get_setting("AUTHORIZE_MAX_STATE_LEN", _MAX_STATE_LEN))
+    if len(raw_query) > max_query:
         return False
     checks = (
         (client_id, _MAX_CLIENT_ID_LEN),
         (redirect_uri, max_redir),
-        (state, _MAX_STATE_LEN),
+        (state, max_state),
         (raw_scope, _MAX_SCOPE_LEN),
         (challenge, _MAX_CHALLENGE_LEN),
         (method, _MAX_METHOD_LEN),
@@ -126,8 +128,14 @@ def verify_pending_for_submit(
     method: str,
     norm_scope: str,
     route: Any,
+    allow_approved: bool = False,
 ) -> Tuple[Optional[str], int, Optional[Dict[str, str]]]:
-    """Verify pending request state on POST /oauth/authorize."""
+    """Verify pending request state on POST /oauth/authorize.
+
+    With ``allow_approved=True`` an already-approved record whose submission fields
+    and CSRF still match is returned as valid so callers can replay its redirect URL
+    idempotently instead of returning ``409 invalid_state``.
+    """
     now = time.time()
     target_id, pend, err_status, err_payload = _locate_pending_record(
         data.get("pending", {}),
@@ -138,16 +146,16 @@ def verify_pending_for_submit(
     )
     if err_payload is not None or pend is None:
         return None, err_status, err_payload
-    status = str(pend.get("status") or "pending")
-    if status != "pending":
-        return None, 409, {
-            "error": "invalid_state",
-            "error_description": f"authorization request already {status}",
-        }
     if pend.get("expires_at", 0) < now:
         return None, 400, {
             "error": "invalid_request",
             "error_description": "pending authorization request expired",
+        }
+    status = str(pend.get("status") or "pending")
+    if status != "pending" and not (status == "approved" and allow_approved):
+        return None, 409, {
+            "error": "invalid_state",
+            "error_description": f"authorization request already {status}",
         }
     if not _pending_matches_submission(
         pend, client_id=client_id, redirect_uri=redirect_uri,

@@ -14,31 +14,12 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 from common.net import ct_eq as _ct_eq
 
 from . import config, origin as origin_mod, routing, security, store, target_binding
+from .oauth_authorize import handle_authorize_form
+from .oauth_clients import evict_idle_clients as _evict_idle_clients
 from .oauth_consent import (
-    handle_authorize_form,
     handle_authorize_status,
     handle_authorize_submit,
 )
-
-
-def _evict_idle_clients(data: Dict[str, Any], max_clients: int) -> bool:
-    """Evict oldest inactive clients until below max_clients; return False if still full."""
-    if len(data["clients"]) < max_clients:
-        return True
-    active_cids = (
-        {v.get("client_id") for v in data["access"].values()}
-        | {v.get("client_id") for v in data["refresh"].values()}
-        | {v.get("client_id") for v in data["codes"].values()}
-    )
-    evictable = sorted(
-        (v.get("created", 0), idx, k)
-        for idx, (k, v) in enumerate(data["clients"].items())
-        if k not in active_cids
-    )
-    while len(data["clients"]) >= max_clients and evictable:
-        _, _, old_cid = evictable.pop(0)
-        del data["clients"][old_cid]
-    return len(data["clients"]) < max_clients
 
 
 def _parse_dcr_payload(

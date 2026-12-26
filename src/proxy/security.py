@@ -103,32 +103,50 @@ def _matches_resolved_https_origin(
     return actual_port == expected_port
 
 
+def _log_authorize_origin_reject(
+    handler: Any,
+    reason: str,
+    origin_hdr: str,
+    resolved: Optional[origin_mod._RequestOrigin],
+) -> bool:
+    hosts = ", ".join(handler.headers.get_all("Host") or [])
+    r_host = resolved.host if resolved is not None else "-"
+    r_base = resolved.base_url if resolved is not None else "-"
+    addr_fn = getattr(handler, "address_string", None)
+    addr = str(addr_fn()) if callable(addr_fn) else "?"
+    _log(
+        f"{addr} authorize_origin_reject reason={reason} "
+        f"origin={origin_hdr[:160]!r} host={hosts[:120]!r} resolved_host={r_host!r} base={r_base!r}"
+    )
+    return False
+
+
 def _valid_authorize_origin(
     handler: Any,
     req_origin: Optional[origin_mod._RequestOrigin] = None,
 ) -> bool:
     resolved = req_origin if req_origin is not None else origin_mod._resolve_request_context(handler)
-    if resolved is None:
-        return False
     origins = handler.headers.get_all("Origin") or []
-    if len(origins) > 1:
-        return False
     origin_hdr = (origins[0] if origins else "").strip()
+    if resolved is None:
+        return _log_authorize_origin_reject(handler, "host_unresolved", origin_hdr, resolved)
+    if len(origins) > 1:
+        return _log_authorize_origin_reject(handler, "multiple_origins", origin_hdr, resolved)
     if not origin_hdr:
         return True
     if origin_hdr.lower() == "null":
-        return False
+        return _log_authorize_origin_reject(handler, "null_origin", origin_hdr, resolved)
     try:
         u = urllib.parse.urlsplit(origin_hdr)
         _ = u.port
     except ValueError:
-        return False
+        return _log_authorize_origin_reject(handler, "bad_origin_url", origin_hdr, resolved)
     if u.path or u.query or u.fragment or u.username is not None or u.password is not None:
-        return False
+        return _log_authorize_origin_reject(handler, "origin_has_path_or_userinfo", origin_hdr, resolved)
     if _matches_resolved_https_origin(u, resolved):
         return True
     if not resolved.is_loopback:
-        return False
+        return _log_authorize_origin_reject(handler, "public_origin_mismatch", origin_hdr, resolved)
     host = (u.hostname or "").lower().rstrip(".")
     if u.scheme not in ("http", "https") or not _is_loopback_bind(host):
         return False

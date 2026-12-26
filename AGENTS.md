@@ -18,6 +18,7 @@ GeminiWebMCP runs **three** independent localhost-only Python HTTP services:
 
 Supporting CLIs and modules:
 - `src/registry.py` — Shared multi-MCP server registry (`mcp_servers.json`), schema validation, Claude/Cursor import, and client snippet generation (`list`, `validate`, `import`, `snippets`).
+- Proxy OAuth internals are split across `proxy/oauth*.py` / `proxy/consent_guard.py` / `proxy/internal_api.py`; `proxy/oauth_approval.py` is the single authorization-code issuance path shared by browser and Admin GUI approvals, and `oauth_clients.py` handles DCR client eviction/auto-restore.
 - `src/doctor.py` — Read-only, secret-safe cross-OS diagnostics CLI across all three services and multi-MCP readiness.
 - `src/approve_latest.py` / `src/approve_redirect.py` — Local CLI OAuth approval helpers.
 - `deploy/systemd/`, `deploy/launchd/`, `deploy/windows/` — OS service installers and launchers.
@@ -122,8 +123,8 @@ When testing live service changes (especially while connected over an active MCP
 | `GET` | `/.well-known/oauth-authorization-server` | Public (`Host` checked) | RFC 8414 OAuth 2.0 Authorization Server Metadata. |
 | `GET` | `/.well-known/openid-configuration` | Public (`Host` checked) | OIDC discovery alias returning the same authorization server metadata. |
 | `POST` | `/oauth/register` | Public DCR (rate-limited, JSON, no foreign `Origin`) | RFC 7591 Dynamic Client Registration. |
-| `GET`, `POST` | `/oauth/authorize` | Owner `owner_code` or signed `mcp_owner` cookie + CSRF | Renders/submits owner approval page and issues PKCE authorization code. |
-| `GET` | `/oauth/authorize/status` | Valid pending `request_id` | Polls pending authorization approval status (used when approved via Admin GUI). |
+| `GET`, `POST` | `/oauth/authorize` | Owner `owner_code` or signed `mcp_owner` cookie + CSRF | Renders/submits owner approval page and issues PKCE authorization code. Consent HTML polls `/oauth/authorize/status` and auto-redirects after browser or Admin GUI approval; browser POST replay on an approved pending is idempotent. Auto-restores a lost cached `mcp_cli_*` registration for valid PKCE S256 requests, else returns `invalid_client` with `reregister_required`. |
+| `GET` | `/oauth/authorize/status` | Valid pending `request_id` | Polls pending authorization approval status; polled by the browser consent page and usable for Admin-GUI-approved requests. |
 | `POST` | `/oauth/token` | Registered client auth + PKCE S256 (no foreign `Origin`) | Exchanges `authorization_code` or `refresh_token` for Bearer tokens. |
 | `GET`, `POST`, `DELETE`, `HEAD`, `OPTIONS` | `/mcp` | Bearer token + scope (`mcp:read` / `mcp:write`) | Primary MCP endpoint: aggregated `/mcp`, default server, or subdomain `host_alias` target. |
 | `GET`, `POST`, `DELETE`, `HEAD`, `OPTIONS` | `/mcp/<id>` | Bearer token + scope (`mcp:read` / `mcp:write`) | Named server or virtual bundle endpoint (rejected on subdomain origins). |
