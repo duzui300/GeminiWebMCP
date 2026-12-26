@@ -342,9 +342,9 @@ class WindowsInstallerAndCiStagingTests(unittest.TestCase):
         self.assertIn(".pyc", text)
         self.assertIn(".pyo", text)
         self.assertNotIn('@("bridge.py", "server.py", "registry.py"', text)
-        self.assertIn('PreserveFiles @("run-service.pyw", "start-bridge.ps1", "start-proxy.ps1")', text)
+        self.assertIn('PreserveFiles @("run-service.pyw", "start-bridge.ps1", "start-proxy.ps1", "start-admin.ps1")', text)
         self.assertIn(
-            r'run-service\.pyw|bridge\.py|server\.py|admin\.py|start-(bridge|proxy)\.ps1|run-hidden\.vbs',
+            r'run-service\.pyw|bridge\.py|server\.py|admin\.py|start-(bridge|proxy|admin)\.ps1|run-hidden\.vbs',
             text,
         )
 

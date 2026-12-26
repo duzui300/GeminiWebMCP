@@ -51,6 +51,39 @@ class WindowsLauncherTests(unittest.TestCase):
             self.assertEqual(b_env["MCP_PROXY_CONF"], td)
             self.assertEqual(b_script, "bridge.py")
 
+    def test_build_env_defaults_upstream_port_from_bridge_port(self):
+        with tempfile.TemporaryDirectory() as td:
+            with open(os.path.join(td, "public_host"), "w", encoding="utf-8") as fh:
+                fh.write("host.example.ts.net\n")
+            with open(os.path.join(td, "env"), "w", encoding="utf-8") as fh:
+                fh.write("MCP_BRIDGE_PORT=9010\n")
+            with mock.patch.dict(os.environ, {}, clear=True):
+                env, _ = self.mod._build_env("proxy", {"MCP_PROXY_CONF": td})
+                self.assertEqual(env["MCP_UPSTREAM_PORT"], "9010")
+
+                # Explicit MCP_UPSTREAM_PORT takes higher priority than MCP_BRIDGE_PORT
+                env2, _ = self.mod._build_env(
+                    "proxy", {"MCP_PROXY_CONF": td, "MCP_UPSTREAM_PORT": "9999"}
+                )
+                self.assertEqual(env2["MCP_UPSTREAM_PORT"], "9999")
+
+            # Fallback to 8010 when neither MCP_UPSTREAM_PORT nor MCP_BRIDGE_PORT is set
+            with open(os.path.join(td, "env"), "w", encoding="utf-8") as fh:
+                fh.write("MCP_BRIDGE_PORT=\n")
+            with mock.patch.dict(os.environ, {}, clear=True):
+                env3, _ = self.mod._build_env("proxy", {"MCP_PROXY_CONF": td})
+                self.assertEqual(env3["MCP_UPSTREAM_PORT"], "8010")
+
+    def test_load_env_file_single_pass_unescaping(self):
+        with tempfile.TemporaryDirectory() as td:
+            env_path = os.path.join(td, "env")
+            with open(env_path, "w", encoding="utf-8") as fh:
+                fh.write('DOUBLE="a\\\\\\"b\\\\\\\\c"\n')
+                fh.write("SINGLE='a\\\"b\\\\c'\n")
+            loaded = self.mod._load_env_file(env_path)
+            self.assertEqual(loaded["DOUBLE"], r'a\"b\\c')
+            self.assertEqual(loaded["SINGLE"], r'a\"b\\c')
+
     def test_m1_run_in_job_fails_closed_when_job_creation_fails(self):
         """M1: _run_in_job fails closed (raises OSError) if Job Object creation fails."""
         fake_k32 = mock.MagicMock()

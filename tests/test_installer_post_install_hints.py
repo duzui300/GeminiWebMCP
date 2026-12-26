@@ -258,7 +258,8 @@ class PosixInstallerRuntimeHintsTests(unittest.TestCase):
             self.assertIn("https://my-host.tailnet.ts.net/mcp", res.stdout)
             self.assertIn(f"http://127.0.0.1:{expected_admin_port}", res.stdout)
             self.assertIn(str(conf_dir / "owner_code"), res.stdout)
-            self.assertIn(f'"{installed_registry}" snippets', res.stdout)
+            self.assertIn(f'"{installed_registry}" snippets --conf-dir', res.stdout)
+            self.assertIn(str(conf_dir), res.stdout)
 
             combined = res.stdout + "\n" + res.stderr
             for name, val in sentinel_secrets.items():
