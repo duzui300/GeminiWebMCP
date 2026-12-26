@@ -111,10 +111,17 @@ class MCPChildPool:
     def _reaper_loop(self) -> None:
         interval = min(30.0, max(0.05, self._idle_ttl / 4.0))
         while not self._stop_event.wait(interval):
+            try:
+                self._sessions.evict_expired()
+            except Exception:
+                pass
             targets = self._workers if self._reap_slot0 else self._workers[1:]
             for w in targets:
                 if self._stop_event.is_set():
                     break
+                with self._pool_lock:
+                    if w.slot_id in self._leased_slots:
+                        continue
                 if w.is_alive():
                     try:
                         w.reap_if_idle(self._idle_ttl)
@@ -174,7 +181,9 @@ class MCPChildPool:
                 else:
                     self._leased_slots.pop(leased_slot, None)
             elif self._isolation == "shared" and self._recycle_on_close:
-                worker_to_recycle = self.worker(worker_id)
+                candidate = self.worker(worker_id)
+                if self._sessions.worker_session_count(worker_id) == 0 and candidate.load() == 0:
+                    worker_to_recycle = candidate
         if worker_to_recycle is not None:
             try:
                 worker_to_recycle.recycle()
@@ -868,9 +877,15 @@ class PoolRegistry:
             self._default_server = new_default
             server_ids = list(new_configs.keys())
 
-        stopped_ids = [sid for sid, _ in to_stop]
-        if stopped_ids:
-            self.multiplex_sessions.cleanup_servers(stopped_ids, self)
+        stopped_entries = {sid: entry for sid, entry in to_stop}
+        enabled_servers = {sid for sid, cfg in new_configs.items() if cfg.enabled}
+        self.multiplex_sessions.reconcile_reload(
+            removed_servers=list(stopped_entries.keys()),
+            active_bundles=new_bundles,
+            enabled_servers=enabled_servers,
+            registry=self,
+            stopped_entries=stopped_entries,
+        )
         for sid, (pool, sessions) in to_stop:
             _log(f"mcp[{sid}] stopping pool on registry reload")
             try:

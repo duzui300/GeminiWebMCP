@@ -7,9 +7,10 @@ from __future__ import annotations
 import concurrent.futures
 from dataclasses import dataclass
 import fnmatch
+import re
 import threading
 import time
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 import uuid
 
 from .config import BridgeConfig, _log, resolve_cfg_value
@@ -24,6 +25,35 @@ class ToolFilter:
     allow: Tuple[str, ...] = ()
     deny: Tuple[str, ...] = ()
     prefix: Optional[str] = None
+    required_allow: Tuple[str, ...] = ()
+
+
+def merge_tool_filters(
+    base: Optional[ToolFilter],
+    override: Optional[ToolFilter],
+) -> Optional[ToolFilter]:
+    """Merge server-level *base* filter with bundle *override* (bundle can only restrict)."""
+    if base is None:
+        return override
+    if override is None:
+        return base
+    merged_deny = tuple(dict.fromkeys(base.deny + override.deny))
+    merged_prefix = override.prefix if override.prefix is not None else base.prefix
+    if base.allow and override.allow:
+        merged_req = tuple(dict.fromkeys(base.required_allow + base.allow))
+        merged_allow = override.allow
+    elif base.allow:
+        merged_req = base.required_allow
+        merged_allow = base.allow
+    else:
+        merged_req = base.required_allow
+        merged_allow = override.allow
+    return ToolFilter(
+        allow=merged_allow,
+        deny=merged_deny,
+        prefix=merged_prefix,
+        required_allow=merged_req,
+    )
 
 
 def normalize_tool_filter(raw: Any) -> Optional[ToolFilter]:
@@ -51,6 +81,8 @@ def is_tool_allowed(tool_name: str, filt: Optional[ToolFilter]) -> bool:
     """Return True iff *tool_name* passes *filt* (allow then deny; deny always wins)."""
     if filt is None:
         return True
+    if filt.required_allow and not any(fnmatch.fnmatchcase(tool_name, pat) for pat in filt.required_allow):
+        return False
     if filt.allow and not any(fnmatch.fnmatchcase(tool_name, pat) for pat in filt.allow):
         return False
     if filt.deny and any(fnmatch.fnmatchcase(tool_name, pat) for pat in filt.deny):
@@ -180,6 +212,46 @@ class RouteTarget:
     bundle: Optional[BundlePoolConfig] = None
 
 
+_URI_TEMPLATE_EXPR_RE = re.compile(r"\{([+#./;?&]?)[^{}]+\}")
+
+
+def _compile_uri_template(uri_template: str) -> Optional[Tuple[re.Pattern[str], int]]:
+    """Compile an RFC 6570 URI template into (regex, literal_specificity)."""
+    if not isinstance(uri_template, str) or not uri_template or "{" not in uri_template:
+        return None
+    parts: List[str] = ["\\A"]
+    literal_len = 0
+    pos = 0
+    for m in _URI_TEMPLATE_EXPR_RE.finditer(uri_template):
+        lit = uri_template[pos:m.start()]
+        if lit:
+            parts.append(re.escape(lit))
+            literal_len += len(lit)
+        op = m.group(1)
+        if op == "+":
+            parts.append("[^?#]+")
+        elif op == "#":
+            parts.append("#.*")
+        elif op == "/":
+            parts.append("(?:/[^/?#]+)+")
+        elif op in ("?", "&"):
+            parts.append("(?:[?&][^#]*)?")
+        elif op == ".":
+            parts.append("(?:\\.[^/?#]+)+")
+        else:
+            parts.append("[^/?#]+")
+        pos = m.end()
+    tail = uri_template[pos:]
+    if tail:
+        parts.append(re.escape(tail))
+        literal_len += len(tail)
+    parts.append("\\Z")
+    try:
+        return re.compile("".join(parts)), literal_len
+    except re.error:
+        return None
+
+
 class _ForwardingSSEQueue(_SSEStream):
     """Lightweight queue attached to a child session that forwards notifications to a virtual session."""
 
@@ -187,6 +259,11 @@ class _ForwardingSSEQueue(_SSEStream):
         super().__init__(maxsize=1)
         self._manager = manager
         self._virtual_sid = virtual_sid
+
+    @property
+    def blocks_eviction(self) -> bool:
+        """Only protect the child session from TTL eviction while the virtual session has open SSE."""
+        return self._manager.has_active_sse(self._virtual_sid)
 
     def put(self, item: Any) -> bool:
         if item is not None:
@@ -245,14 +322,27 @@ class MultiplexSessionManager:
         return queues_to_close, evicted
 
     @staticmethod
-    def _teardown_bindings(sessions_list: List[Dict[str, Any]], registry: Any) -> None:
-        if registry is None:
-            return
+    def _teardown_bindings(
+        sessions_list: List[Dict[str, Any]],
+        registry: Any,
+        stopped_entries: Optional[Mapping[str, Any]] = None,
+    ) -> None:
         for s in sessions_list:
+            stream_workers: Dict[str, Any] = s.get("stream_workers") or {}
+            for worker in list(stream_workers.values()):
+                try:
+                    worker.end_stream()
+                except Exception:
+                    pass
+            stream_workers.clear()
+            if registry is None and not stopped_entries:
+                continue
             bindings: Dict[str, Tuple[str, int]] = s.get("child_bindings") or {}
             proxies: Dict[str, _ForwardingSSEQueue] = s.get("child_proxies") or {}
             for srv_id, (child_sid, _) in list(bindings.items()):
-                entry = registry.get_existing(srv_id)
+                entry = stopped_entries.get(srv_id) if stopped_entries else None
+                if entry is None and registry is not None:
+                    entry = registry.get_existing(srv_id)
                 if entry is None:
                     continue
                 _, child_sessions = entry
@@ -260,6 +350,11 @@ class MultiplexSessionManager:
                 if proxy is not None:
                     child_sessions.remove_sse_queue(child_sid, proxy)
                 child_sessions.delete(child_sid)
+
+    def has_active_sse(self, sid: str) -> bool:
+        with self._lock:
+            s = self._sessions.get(sid)
+            return bool(s and s["queues"])
 
     def create(
         self,
@@ -276,7 +371,10 @@ class MultiplexSessionManager:
                 "client_params": dict(client_params) if isinstance(client_params, dict) else None,
                 "child_bindings": {},
                 "child_proxies": {},
+                "stream_workers": {},
                 "resource_routes": {},
+                "resource_templates": [],
+                "tool_owners": {},
                 "queues": [],
                 "created": now,
                 "last_used": now,
@@ -309,6 +407,21 @@ class MultiplexSessionManager:
                 return None
             return s["child_bindings"].get(server_id)
 
+    def clear_child_binding(self, sid: str, server_id: str) -> None:
+        worker_to_end: Any = None
+        with self._lock:
+            s = self._sessions.get(sid)
+            if s is None:
+                return
+            s["child_bindings"].pop(server_id, None)
+            s["child_proxies"].pop(server_id, None)
+            worker_to_end = s["stream_workers"].pop(server_id, None)
+        if worker_to_end is not None:
+            try:
+                worker_to_end.end_stream()
+            except Exception:
+                pass
+
     def set_child_binding(
         self,
         sid: str,
@@ -316,14 +429,22 @@ class MultiplexSessionManager:
         child_sid: str,
         worker_id: int,
         proxy: _ForwardingSSEQueue,
+        *,
+        worker: Any = None,
     ) -> bool:
+        need_begin = False
         with self._lock:
             s = self._sessions.get(sid)
-            if s is None:
+            if s is None or server_id in s["child_bindings"]:
                 return False
             s["child_bindings"][server_id] = (child_sid, worker_id)
             s["child_proxies"][server_id] = proxy
-            return True
+            if s["queues"] and worker is not None:
+                s["stream_workers"][server_id] = worker
+                need_begin = True
+        if need_begin and worker is not None:
+            worker.begin_stream()
+        return True
 
     def record_resource_routes(self, sid: str, uris: Iterable[str], server_id: str) -> None:
         with self._lock:
@@ -340,26 +461,126 @@ class MultiplexSessionManager:
                 return None
             return s["resource_routes"].get(uri)
 
-    def add_sse_queue(self, sid: str, route_key: str, q: QueueLike) -> bool:
+    def record_resource_templates(self, sid: str, templates: Iterable[str], server_id: str) -> None:
+        compiled: List[Tuple[str, str, re.Pattern[str], int]] = []
+        for tpl in templates:
+            res = _compile_uri_template(tpl)
+            if res is not None:
+                compiled.append((server_id, tpl, res[0], res[1]))
+        if not compiled:
+            return
+        with self._lock:
+            s = self._sessions.get(sid)
+            if s is None:
+                return
+            existing = [t for t in s["resource_templates"] if t[0] != server_id]
+            existing.extend(compiled)
+            s["resource_templates"] = existing
+
+    def lookup_resource_template_route(
+        self,
+        sid: str,
+        uri: str,
+        *,
+        allowed_servers: Optional[Sequence[str]] = None,
+    ) -> Optional[str]:
+        allowed = set(allowed_servers) if allowed_servers is not None else None
+        with self._lock:
+            s = self._sessions.get(sid)
+            if s is None:
+                return None
+            templates = list(s["resource_templates"])
+        best: Optional[Tuple[int, str]] = None
+        for srv_id, _, pat, lit_len in templates:
+            if allowed is not None and srv_id not in allowed:
+                continue
+            if pat.match(uri):
+                if best is None or lit_len > best[0]:
+                    best = (lit_len, srv_id)
+        return best[1] if best is not None else None
+
+    def record_tool_owners(
+        self,
+        sid: str,
+        owners: Mapping[str, Tuple[str, str]],
+    ) -> None:
+        with self._lock:
+            s = self._sessions.get(sid)
+            if s is None:
+                return
+            s["tool_owners"] = dict(owners)
+
+    def lookup_tool_owner(self, sid: str, tool_name: str) -> Optional[Tuple[str, str]]:
+        with self._lock:
+            s = self._sessions.get(sid)
+            if s is None:
+                return None
+            return s["tool_owners"].get(tool_name)
+
+    def add_sse_queue(
+        self,
+        sid: str,
+        route_key: str,
+        q: QueueLike,
+        *,
+        registry: Any = None,
+    ) -> bool:
         evicted: Optional[QueueLike] = None
+        bound_snapshot: List[Tuple[str, int]] = []
         with self._lock:
             s = self._sessions.get(sid)
             if s is None or s["route_key"] != route_key:
                 return False
+            was_empty = len(s["queues"]) == 0
             s["last_used"] = time.monotonic()
             if len(s["queues"]) >= 4:
                 evicted = s["queues"].pop(0)
             s["queues"].append(q)
+            if was_empty and registry is not None:
+                bound_snapshot = [(srv_id, wid) for srv_id, (_, wid) in s["child_bindings"].items()]
         if evicted is not None:
             SessionManager._push_sentinel(evicted)
+        if bound_snapshot and registry is not None:
+            self._attach_stream_workers(sid, bound_snapshot, registry)
         return True
 
+    def _attach_stream_workers(
+        self,
+        sid: str,
+        bound_snapshot: List[Tuple[str, int]],
+        registry: Any,
+    ) -> None:
+        to_begin: List[Any] = []
+        for srv_id, wid in bound_snapshot:
+            entry = registry.get_existing(srv_id)
+            if entry is None:
+                continue
+            worker = entry[0].worker(wid)
+            with self._lock:
+                s = self._sessions.get(sid)
+                if s is None or not s["queues"]:
+                    break
+                if srv_id not in s["stream_workers"]:
+                    s["stream_workers"][srv_id] = worker
+                    to_begin.append(worker)
+        for w in to_begin:
+            w.begin_stream()
+
     def remove_sse_queue(self, sid: str, q: QueueLike) -> None:
+        workers_to_end: List[Any] = []
         with self._lock:
             s = self._sessions.get(sid)
             if s and q in s["queues"]:
                 s["queues"].remove(q)
                 s["last_used"] = time.monotonic()
+                if not s["queues"] and s["stream_workers"]:
+                    workers_to_end = list(s["stream_workers"].values())
+                    s["stream_workers"].clear()
+        for w in workers_to_end:
+            try:
+                w.end_stream()
+            except Exception:
+                pass
 
     def deliver_to_session(self, sid: str, msg_obj: Any) -> None:
         with self._lock:
@@ -381,32 +602,103 @@ class MultiplexSessionManager:
         self._teardown_bindings([s], registry)
         return True
 
-    def cleanup_servers(self, server_ids: Sequence[str], registry: Any = None) -> None:
+    def cleanup_servers(
+        self,
+        server_ids: Sequence[str],
+        registry: Any = None,
+        *,
+        stopped_entries: Optional[Mapping[str, Any]] = None,
+    ) -> None:
         """Detach and close child bindings for servers stopped/restarted during reload."""
         if not server_ids:
             return
         targets = set(server_ids)
-        detached: List[Tuple[str, str, Optional[_ForwardingSSEQueue]]] = []
+        detached: List[Tuple[str, str, Optional[_ForwardingSSEQueue], Any]] = []
         with self._lock:
             for s in self._sessions.values():
-                for srv_id in list(s["child_bindings"].keys()):
-                    if srv_id in targets:
-                        child_sid, _ = s["child_bindings"].pop(srv_id)
-                        proxy = s["child_proxies"].pop(srv_id, None)
-                        detached.append((srv_id, child_sid, proxy))
-                s["resource_routes"] = {
-                    u: sid for u, sid in s["resource_routes"].items() if sid not in targets
-                }
-        if registry is None:
-            return
-        for srv_id, child_sid, proxy in detached:
-            entry = registry.get_existing(srv_id)
+                self._detach_session_servers_locked(s, targets, detached)
+        self._finalize_detached(detached, registry, stopped_entries)
+
+    @staticmethod
+    def _detach_session_servers_locked(
+        s: Dict[str, Any],
+        targets: Set[str],
+        detached: List[Tuple[str, str, Optional[_ForwardingSSEQueue], Any]],
+    ) -> None:
+        for srv_id in list(s["child_bindings"].keys()):
+            if srv_id in targets:
+                child_sid, _ = s["child_bindings"].pop(srv_id)
+                proxy = s["child_proxies"].pop(srv_id, None)
+                worker = s["stream_workers"].pop(srv_id, None)
+                detached.append((srv_id, child_sid, proxy, worker))
+        s["resource_routes"] = {
+            u: sid for u, sid in s["resource_routes"].items() if sid not in targets
+        }
+        s["resource_templates"] = [
+            t for t in s["resource_templates"] if t[0] not in targets
+        ]
+        s["tool_owners"] = {
+            name: pair for name, pair in s["tool_owners"].items() if pair[0] not in targets
+        }
+
+    @staticmethod
+    def _finalize_detached(
+        detached: List[Tuple[str, str, Optional[_ForwardingSSEQueue], Any]],
+        registry: Any,
+        stopped_entries: Optional[Mapping[str, Any]] = None,
+    ) -> None:
+        for srv_id, child_sid, proxy, worker in detached:
+            if worker is not None:
+                try:
+                    worker.end_stream()
+                except Exception:
+                    pass
+            entry = stopped_entries.get(srv_id) if stopped_entries else None
+            if entry is None and registry is not None:
+                entry = registry.get_existing(srv_id)
             if entry is None:
                 continue
             _, child_sessions = entry
             if proxy is not None:
                 child_sessions.remove_sse_queue(child_sid, proxy)
             child_sessions.delete(child_sid)
+
+    def reconcile_reload(
+        self,
+        *,
+        removed_servers: Sequence[str],
+        active_bundles: Mapping[str, BundlePoolConfig],
+        enabled_servers: Set[str],
+        registry: Any = None,
+        stopped_entries: Optional[Mapping[str, Any]] = None,
+    ) -> None:
+        """Invalidate stale child bindings and removed bundle sessions after reload."""
+        removed_set = set(removed_servers)
+        detached: List[Tuple[str, str, Optional[_ForwardingSSEQueue], Any]] = []
+        closed_sessions: List[Dict[str, Any]] = []
+        closed_queues: List[QueueLike] = []
+        with self._lock:
+            for sid in list(self._sessions.keys()):
+                s = self._sessions[sid]
+                rkey = s["route_key"]
+                if rkey != "__aggregate__" and rkey not in active_bundles:
+                    self._sessions.pop(sid, None)
+                    closed_sessions.append(s)
+                    closed_queues.extend(list(s["queues"]))
+                    continue
+                allowed = (
+                    enabled_servers
+                    if rkey == "__aggregate__"
+                    else (set(active_bundles[rkey].servers) & enabled_servers)
+                )
+                stale = (set(s["child_bindings"].keys()) - allowed) | removed_set
+                stale |= ({srv for srv in s["resource_routes"].values()} - allowed)
+                if stale:
+                    self._detach_session_servers_locked(s, stale, detached)
+        for q in closed_queues:
+            SessionManager._push_sentinel(q)
+        self._teardown_bindings(closed_sessions, registry, stopped_entries=stopped_entries)
+        self._finalize_detached(detached, registry, stopped_entries)
 
     def close_all(self, registry: Any = None) -> None:
         with self._lock:
@@ -431,13 +723,16 @@ class AggregatedRouter:
         self._registry = registry
         self._sessions = sessions
         self._config = config
+        self._bind_locks_guard = threading.Lock()
+        self._bind_locks: Dict[Tuple[str, str], Tuple[threading.Lock, int]] = {}
 
     def _effective_filter(self, route: RouteTarget, server_id: str) -> Optional[ToolFilter]:
+        server_filt = self._registry.server_tool_filter(server_id)
         if route.bundle is not None:
             override = route.bundle.tool_override_for(server_id)
             if override is not None:
-                return override
-        return self._registry.server_tool_filter(server_id)
+                return merge_tool_filters(server_filt, override)
+        return server_filt
 
     def _effective_tool_prefix(self, route: RouteTarget, server_id: str) -> str:
         filt = self._effective_filter(route, server_id)
@@ -445,6 +740,32 @@ class AggregatedRouter:
             return filt.prefix
         sep = self._registry.tool_separator()
         return f"{server_id}{sep}"
+
+    def _acquire_bind_lock(self, key: Tuple[str, str]) -> threading.Lock:
+        with self._bind_locks_guard:
+            entry = self._bind_locks.get(key)
+            if entry is None:
+                lk = threading.Lock()
+                self._bind_locks[key] = (lk, 1)
+            else:
+                lk, refs = entry
+                self._bind_locks[key] = (lk, refs + 1)
+        lk.acquire()
+        return lk
+
+    def _release_bind_lock(self, key: Tuple[str, str], lk: threading.Lock) -> None:
+        try:
+            lk.release()
+        finally:
+            with self._bind_locks_guard:
+                entry = self._bind_locks.get(key)
+                if entry is not None:
+                    cur_lk, refs = entry
+                    if cur_lk is lk:
+                        if refs <= 1:
+                            self._bind_locks.pop(key, None)
+                        else:
+                            self._bind_locks[key] = (cur_lk, refs - 1)
 
     def _discovery_timeout(self) -> float:
         rpc_t = float(resolve_cfg_value(self._config, "RPC_TIMEOUT", "rpc_timeout"))
@@ -458,22 +779,47 @@ class AggregatedRouter:
         pool, child_sessions = entry
         binding = self._sessions.get_child_binding(virtual_sid, server_id)
         if binding is not None:
-            child_sid, worker_id = binding
+            child_sid, _ = binding
             touched_wid = child_sessions.touch_worker(child_sid)
             if touched_wid is not None:
                 return pool.worker(touched_wid), child_sid
+        key = (virtual_sid, server_id)
+        lk = self._acquire_bind_lock(key)
+        try:
+            return self._ensure_child_locked(virtual_sid, server_id, pool, child_sessions)
+        finally:
+            self._release_bind_lock(key, lk)
+
+    def _ensure_child_locked(
+        self,
+        virtual_sid: str,
+        server_id: str,
+        pool: Any,
+        child_sessions: Any,
+    ) -> Optional[Tuple[Any, str]]:
+        binding = self._sessions.get_child_binding(virtual_sid, server_id)
+        if binding is not None:
+            child_sid, _ = binding
+            touched_wid = child_sessions.touch_worker(child_sid)
+            if touched_wid is not None:
+                return pool.worker(touched_wid), child_sid
+            self._sessions.clear_child_binding(virtual_sid, server_id)
         client_params = self._sessions.get_client_params(virtual_sid)
         child_sid, _ = pool.initialize_session(client_params)
         worker_id = child_sessions.touch_worker(child_sid)
         if worker_id is None:
+            child_sessions.delete(child_sid)
             return None
+        worker = pool.worker(worker_id)
         proxy = _ForwardingSSEQueue(self._sessions, virtual_sid)
         child_sessions.add_sse_queue(child_sid, proxy)
-        if not self._sessions.set_child_binding(virtual_sid, server_id, child_sid, worker_id, proxy):
+        if not self._sessions.set_child_binding(
+            virtual_sid, server_id, child_sid, worker_id, proxy, worker=worker
+        ):
             child_sessions.remove_sse_queue(child_sid, proxy)
             child_sessions.delete(child_sid)
             return None
-        return pool.worker(worker_id), child_sid
+        return worker, child_sid
 
     def initialize(
         self,
@@ -547,6 +893,18 @@ class AggregatedRouter:
             pool.shutdown(wait=False)
         return results
 
+    def _warn_prefix_collisions(self, route: RouteTarget) -> None:
+        by_prefix: Dict[str, List[str]] = {}
+        for srv_id in route.server_ids:
+            pref = self._effective_tool_prefix(route, srv_id)
+            by_prefix.setdefault(pref, []).append(srv_id)
+        for pref, members in by_prefix.items():
+            if len(members) > 1:
+                _log(
+                    f"mcp[{route.target_id}] tool prefix collision {pref!r} shared by {members}",
+                    level="WARNING",
+                )
+
     def _handle_tools_list(
         self,
         route: RouteTarget,
@@ -554,8 +912,11 @@ class AggregatedRouter:
         msg: Dict[str, Any],
         client_id: Optional[str],
     ) -> Dict[str, Any]:
+        self._warn_prefix_collisions(route)
         per_srv = self._fanout_list(route, sid, msg, client_id)
         merged_tools: List[Any] = []
+        owners: Dict[str, Tuple[str, str]] = {}
+        ambiguous_names: Set[str] = set()
         for srv_id in route.server_ids:
             resp = per_srv.get(srv_id)
             if resp is None:
@@ -564,14 +925,28 @@ class AggregatedRouter:
             prefix = self._effective_tool_prefix(route, srv_id)
             filtered = filter_tools_list_response(resp, filt, default_prefix=prefix)
             tools = (filtered.get("result") or {}).get("tools") or []
+            for item in tools:
+                if isinstance(item, dict) and isinstance(item.get("name"), str):
+                    exposed = item["name"]
+                    upstream = exposed[len(prefix):] if exposed.startswith(prefix) else exposed
+                    if exposed in owners and owners[exposed][0] != srv_id:
+                        ambiguous_names.add(exposed)
+                    else:
+                        owners[exposed] = (srv_id, upstream)
             merged_tools.extend(tools)
+        for dup in ambiguous_names:
+            owners.pop(dup, None)
+        if owners:
+            self._sessions.record_tool_owners(sid, owners)
         return {"jsonrpc": "2.0", "id": msg["id"], "result": {"tools": merged_tools}}
 
     def _resolve_tool_owner(
         self,
         route: RouteTarget,
         tool_name: str,
-    ) -> Optional[Tuple[str, str, Optional[ToolFilter]]]:
+        *,
+        sid: Optional[str] = None,
+    ) -> Tuple[Optional[Tuple[str, str, Optional[ToolFilter]]], Optional[str]]:
         candidates: List[Tuple[int, str, str, Optional[ToolFilter]]] = []
         for srv_id in route.server_ids:
             prefix = self._effective_tool_prefix(route, srv_id)
@@ -579,10 +954,23 @@ class AggregatedRouter:
                 filt = self._effective_filter(route, srv_id)
                 candidates.append((len(prefix), srv_id, tool_name[len(prefix):], filt))
         if not candidates:
-            return None
+            return None, None
         candidates.sort(key=lambda item: item[0], reverse=True)
-        _, srv_id, upstream_name, filt = candidates[0]
-        return srv_id, upstream_name, filt
+        top_len = candidates[0][0]
+        tied = [c for c in candidates if c[0] == top_len]
+        if len(tied) > 1:
+            allowed_tied = [c for c in tied if is_tool_allowed(c[2], c[3])]
+            if len(allowed_tied) == 1:
+                _, srv_id, upstream_name, filt = allowed_tied[0]
+                return (srv_id, upstream_name, filt), None
+            if sid is not None:
+                recorded = self._sessions.lookup_tool_owner(sid, tool_name)
+                if recorded is not None and recorded[0] in route.server_ids:
+                    r_srv, r_up = recorded
+                    return (r_srv, r_up, self._effective_filter(route, r_srv)), None
+            return None, f"Ambiguous tool prefix collision for {tool_name!r}"
+        _, srv_id, upstream_name, filt = tied[0]
+        return (srv_id, upstream_name, filt), None
 
     def _handle_tools_call(
         self,
@@ -599,12 +987,12 @@ class AggregatedRouter:
                 "id": msg["id"],
                 "error": {"code": -32602, "message": "Invalid params: missing tool name"},
             }
-        owner = self._resolve_tool_owner(route, raw_name)
+        owner, err_msg = self._resolve_tool_owner(route, raw_name, sid=sid)
         if owner is None:
             return {
                 "jsonrpc": "2.0",
                 "id": msg["id"],
-                "error": {"code": -32602, "message": f"Unknown or unpermitted tool {raw_name!r}"},
+                "error": {"code": -32602, "message": err_msg or f"Unknown or unpermitted tool {raw_name!r}"},
             }
         srv_id, upstream_name, filt = owner
         if not is_tool_allowed(upstream_name, filt):
@@ -635,11 +1023,28 @@ class AggregatedRouter:
             if resp is None:
                 continue
             items = (resp.get("result") or {}).get(key) or []
-            uris = [it["uri"] for it in items if isinstance(it, dict) and isinstance(it.get("uri"), str)]
-            if uris:
-                self._sessions.record_resource_routes(sid, uris, srv_id)
+            if key == "resourceTemplates":
+                tpls = [
+                    it["uriTemplate"]
+                    for it in items
+                    if isinstance(it, dict) and isinstance(it.get("uriTemplate"), str)
+                ]
+                if tpls:
+                    self._sessions.record_resource_templates(sid, tpls, srv_id)
+            else:
+                uris = [it["uri"] for it in items if isinstance(it, dict) and isinstance(it.get("uri"), str)]
+                if uris:
+                    self._sessions.record_resource_routes(sid, uris, srv_id)
             merged.extend(items)
         return {"jsonrpc": "2.0", "id": msg["id"], "result": {key: merged}}
+
+    def _lookup_resource_owner(self, route: RouteTarget, sid: str, uri: str) -> Optional[str]:
+        srv_id = self._sessions.lookup_resource_route(sid, uri)
+        if srv_id is not None and srv_id in route.server_ids:
+            return srv_id
+        return self._sessions.lookup_resource_template_route(
+            sid, uri, allowed_servers=route.server_ids
+        )
 
     def _handle_resources_read(
         self,
@@ -656,8 +1061,8 @@ class AggregatedRouter:
                 "id": msg["id"],
                 "error": {"code": -32602, "message": "Invalid params: missing resource uri"},
             }
-        srv_id = self._sessions.lookup_resource_route(sid, uri)
-        if srv_id is None or srv_id not in route.server_ids:
+        srv_id = self._lookup_resource_owner(route, sid, uri)
+        if srv_id is None:
             self._handle_resources_list(
                 route,
                 sid,
@@ -665,8 +1070,17 @@ class AggregatedRouter:
                 client_id,
                 key="resources",
             )
-            srv_id = self._sessions.lookup_resource_route(sid, uri)
-        if srv_id is None or srv_id not in route.server_ids:
+            srv_id = self._lookup_resource_owner(route, sid, uri)
+        if srv_id is None:
+            self._handle_resources_list(
+                route,
+                sid,
+                {"jsonrpc": "2.0", "id": "res-tpl-discover", "method": "resources/templates/list", "params": {}},
+                client_id,
+                key="resourceTemplates",
+            )
+            srv_id = self._lookup_resource_owner(route, sid, uri)
+        if srv_id is None:
             return {
                 "jsonrpc": "2.0",
                 "id": msg["id"],
@@ -711,19 +1125,19 @@ class AggregatedRouter:
                 "id": msg["id"],
                 "error": {"code": -32602, "message": "Invalid params: missing prompt name"},
             }
-        owner: Optional[Tuple[str, str]] = None
+        candidates: List[Tuple[int, str, str]] = []
         for srv_id in route.server_ids:
             pref = f"{srv_id}{sep}"
             if raw_name.startswith(pref) and len(raw_name) > len(pref):
-                owner = (srv_id, raw_name[len(pref):])
-                break
-        if owner is None:
+                candidates.append((len(pref), srv_id, raw_name[len(pref):]))
+        if not candidates:
             return {
                 "jsonrpc": "2.0",
                 "id": msg["id"],
                 "error": {"code": -32602, "message": f"Unknown prompt {raw_name!r}"},
             }
-        srv_id, orig_name = owner
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        _, srv_id, orig_name = candidates[0]
         new_params = dict(params)
         new_params["name"] = orig_name
         sub_msg = dict(msg)
@@ -787,8 +1201,19 @@ class AggregatedRouter:
         if method == "ping":
             return {"jsonrpc": "2.0", "id": msg["id"], "result": {}}
         if method == "initialize":
-            _, init_res = self.initialize(route, msg.get("params") if isinstance(msg.get("params"), dict) else None)
-            return {"jsonrpc": "2.0", "id": msg["id"], "result": init_res}
+            return {
+                "jsonrpc": "2.0",
+                "id": msg["id"],
+                "error": {
+                    "code": -32600,
+                    "message": "Invalid Request: initialize cannot be batched or called on an existing session",
+                    "data": {
+                        "reason": "invalid_initialize",
+                        "hint": "Send a standalone initialize request without Mcp-Session-Id to start a new session.",
+                        "retryable": False,
+                    },
+                },
+            }
         if method == "tools/list":
             return self._handle_tools_list(route, sid, msg, client_id)
         if method == "tools/call":
@@ -817,6 +1242,7 @@ __all__ = [
     "ToolFilter",
     "filter_tools_list_response",
     "is_tool_allowed",
+    "merge_tool_filters",
     "normalize_bundle_config",
     "normalize_tool_filter",
     "rewrite_and_check_tool_call",

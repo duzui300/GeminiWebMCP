@@ -129,7 +129,7 @@ _ALLOWED_SERVER_KEYS = frozenset({
 _ALLOWED_POOL_KEYS = frozenset({"pool_size", "idle_ttl", "isolation", "recycle_on_close"})
 _ALLOWED_AUTH_KEYS = frozenset({"scopes"})
 _ALLOWED_TOOLS_KEYS = frozenset({"allow", "deny", "prefix"})
-_ALLOWED_BUNDLE_KEYS = frozenset({"servers", "description", "auth", "tools"})
+_ALLOWED_BUNDLE_KEYS = frozenset({"servers", "description", "auth", "tools", "host_alias"})
 
 
 class RegistryError(Exception):
@@ -214,6 +214,7 @@ class BundleSpec:
     description: str = ""
     auth: Optional[AuthConfig] = None
     tools: Mapping[str, ToolFilterConfig] = MappingProxyType({})
+    host_alias: Optional[str] = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.servers, tuple):
@@ -231,6 +232,8 @@ class BundleSpec:
             data["auth"] = self.auth.to_dict()
         if self.tools:
             data["tools"] = {sid: cfg.to_dict() for sid, cfg in self.tools.items()}
+        if self.host_alias is not None:
+            data["host_alias"] = self.host_alias
         return data
 
 
@@ -344,6 +347,16 @@ class RegistrySnapshot:
         if not isinstance(bundle_id, str):
             return None
         return self.bundles.get(bundle_id)
+
+    def get_bundle_by_host_alias(self, alias: str) -> Optional[BundleSpec]:
+        """Return the BundleSpec matching ``host_alias``, or ``None``."""
+        if not isinstance(alias, str) or not alias:
+            return None
+        needle = alias.lower()
+        for bundle in self.bundles.values():
+            if bundle.host_alias == needle:
+                return bundle
+        return None
 
     def list_bundles(self) -> Tuple[BundleSpec, ...]:
         """Return an immutable tuple of all registered BundleSpec entries."""
@@ -702,12 +715,15 @@ def _validate_bundles(
                     if tf is not None:
                         bundle_tools[t_sid] = tf
 
+        host_alias = _validate_host_alias(raw_bundle.get("host_alias"), prefix, errors)
+
         bundles[bid] = BundleSpec(
             id=bid,
             servers=tuple(member_ids),
             description=desc,
             auth=auth_cfg,
             tools=MappingProxyType(bundle_tools),
+            host_alias=host_alias,
         )
     return bundles
 
@@ -914,18 +930,6 @@ def validate_registry_data(
                 f"default_server: {default_server!r} references a disabled server"
             )
 
-    # Validate host_alias uniqueness across enabled servers.
-    seen_aliases: Dict[str, str] = {}
-    for sid, spec in servers.items():
-        if spec.enabled and spec.host_alias is not None:
-            if spec.host_alias in seen_aliases:
-                errors.append(
-                    f"servers.{sid}.host_alias: {spec.host_alias!r} duplicates "
-                    f"host_alias already used by enabled server {seen_aliases[spec.host_alias]!r}"
-                )
-            else:
-                seen_aliases[spec.host_alias] = sid
-
     # Optional root aggregate_mode
     aggregate_mode: Optional[str] = None
     if "aggregate_mode" in data and data["aggregate_mode"] is not None:
@@ -939,6 +943,49 @@ def validate_registry_data(
 
     # Optional root bundles
     bundles = _validate_bundles(data.get("bundles"), servers, errors)
+
+    # Validate host_alias uniqueness and non-shadowing across servers and bundles.
+    seen_aliases: Dict[str, str] = {}
+    for sid, spec in servers.items():
+        if spec.host_alias is None:
+            continue
+        alias = spec.host_alias
+        if alias in servers and alias != sid:
+            errors.append(
+                f"servers.{sid}.host_alias: {alias!r} shadows existing server ID {alias!r}"
+            )
+        elif alias in bundles:
+            errors.append(
+                f"servers.{sid}.host_alias: {alias!r} shadows existing bundle ID {alias!r}"
+            )
+        if spec.enabled:
+            if alias in seen_aliases:
+                errors.append(
+                    f"servers.{sid}.host_alias: {alias!r} duplicates "
+                    f"host_alias already used by {seen_aliases[alias]}"
+                )
+            else:
+                seen_aliases[alias] = f"server {sid!r}"
+
+    for bid, bundle in bundles.items():
+        if bundle.host_alias is None:
+            continue
+        alias = bundle.host_alias
+        if alias in servers:
+            errors.append(
+                f"bundles.{bid}.host_alias: {alias!r} shadows existing server ID {alias!r}"
+            )
+        elif alias in bundles and alias != bid:
+            errors.append(
+                f"bundles.{bid}.host_alias: {alias!r} shadows existing bundle ID {alias!r}"
+            )
+        if alias in seen_aliases:
+            errors.append(
+                f"bundles.{bid}.host_alias: {alias!r} duplicates "
+                f"host_alias already used by {seen_aliases[alias]}"
+            )
+        else:
+            seen_aliases[alias] = f"bundle {bid!r}"
 
     if errors:
         summary = "Invalid MCP server registry:\n  - " + "\n  - ".join(errors)
@@ -1478,10 +1525,30 @@ def preflight_server_spec(
     # 1. Command check
     if isinstance(command, str) and command.strip():
         cmd = command.strip()
-        has_sep = ("/" in cmd) or ("\\" in cmd) or (os.sep in cmd)
+        has_sep = cmd.startswith("~") or ("/" in cmd) or ("\\" in cmd) or (os.sep in cmd)
         if has_sep:
             expanded_cmd = os.path.expanduser(cmd)
-            if not (os.path.isfile(expanded_cmd) and os.access(expanded_cmd, os.X_OK)):
+            if os.name == "nt" and expanded_cmd.lower().endswith(".ps1"):
+                warnings.append({
+                    "field": "command",
+                    "server_id": sid,
+                    "code": "command_unlaunchable_ps1",
+                    "severity": "warning",
+                    "message": (
+                        f"{sid}: command {cmd!r} is a .ps1 PowerShell script that cannot be spawned "
+                        "directly; use a .cmd/.bat/.exe shim or invoke powershell.exe -File"
+                    ),
+                })
+            elif os.name == "nt" and expanded_cmd.lower().endswith((".cmd", ".bat", ".exe", ".com")):
+                if not os.path.isfile(expanded_cmd):
+                    warnings.append({
+                        "field": "command",
+                        "server_id": sid,
+                        "code": "command_not_found",
+                        "severity": "warning",
+                        "message": f"{sid}: command {cmd!r} not found or not executable",
+                    })
+            elif not (os.path.isfile(expanded_cmd) and os.access(expanded_cmd, os.X_OK)):
                 warnings.append({
                     "field": "command",
                     "server_id": sid,
@@ -1490,7 +1557,30 @@ def preflight_server_spec(
                     "message": f"{sid}: command {cmd!r} not found or not executable",
                 })
         else:
-            if shutil.which(cmd) is None:
+            if os.name == "nt":
+                launchable = _which_executable(cmd)
+                if launchable is None:
+                    raw_found = shutil.which(cmd) or shutil.which(f"{cmd}.ps1")
+                    if raw_found and raw_found.lower().endswith(".ps1"):
+                        warnings.append({
+                            "field": "command",
+                            "server_id": sid,
+                            "code": "command_unlaunchable_ps1",
+                            "severity": "warning",
+                            "message": (
+                                f"{sid}: command {cmd!r} only resolved to PowerShell script {raw_found!r}, "
+                                "which cannot be spawned directly; install a .cmd/.bat/.exe shim"
+                            ),
+                        })
+                    else:
+                        warnings.append({
+                            "field": "command",
+                            "server_id": sid,
+                            "code": "command_not_found",
+                            "severity": "warning",
+                            "message": f"{sid}: command {cmd!r} not found on PATH",
+                        })
+            elif shutil.which(cmd) is None:
                 warnings.append({
                     "field": "command",
                     "server_id": sid,
