@@ -302,18 +302,28 @@ class TestWave14BWindowsACL(unittest.TestCase):
         self.assertFalse(bad_ok)
         self.assertTrue(any("broad principal" in item and "Users" in item for item in bad_issues), bad_issues)
 
-    def test_inspect_windows_acl_decodes_localized_gbk_bytes_under_utf8_mode(self) -> None:
-        """Services run with PYTHONUTF8=1; localized icacls output must not crash decoding."""
+    def test_inspect_windows_acl_decodes_localized_console_bytes_without_text_mode(self) -> None:
+        """Services run with PYTHONUTF8=1; localized icacls bytes must decode without text=True."""
         target = os.path.join(self.tmp, "conf")
         os.makedirs(target, exist_ok=True)
         acct = "TESTHOST\\testuser"
         sid = "S-1-5-21-100-200-300-1001"
-        icacls_stdout = (
-            f"{target} {acct}:(OI)(CI)(F)\r\n"
-            "\r\n"
-            "已成功处理 1 个文件; 处理 0 个文件时失败\r\n"
-        ).encode("gbk")
-        whoami_stdout = f'"{acct}","{sid}"\r\n'.encode("gbk")
+        localized_line = "已成功处理 1 个文件; 处理 0 个文件时失败"
+        native_enc = "mbcs" if os.name == "nt" else "gbk"
+        try:
+            icacls_stdout = (
+                f"{target} {acct}:(OI)(CI)(F)\r\n"
+                f"\r\n{localized_line}\r\n"
+            ).encode(native_enc)
+            localized_expected = True
+        except (UnicodeEncodeError, LookupError):
+            # Non-CJK Windows locale: still exercise the bytes decoding path.
+            icacls_stdout = (
+                f"{target} {acct}:(OI)(CI)(F)\r\n"
+                "\r\nSuccessfully processed 1 files; Failed processing 0 files\r\n"
+            ).encode("ascii")
+            localized_expected = False
+        whoami_stdout = f'"{acct}","{sid}"\r\n'.encode("ascii")
         seen_kwargs = []
 
         def fake_run(cmd, **kwargs):
@@ -330,7 +340,7 @@ class TestWave14BWindowsACL(unittest.TestCase):
 
         decoded = win_acl._decode_process_output(icacls_stdout)
         self.assertIn(acct, decoded)
-        if os.name == "nt":
+        if localized_expected:
             self.assertIn("已成功处理", decoded)
 
 
@@ -521,12 +531,34 @@ class TestWave14BDoctorHardening(unittest.TestCase):
             '"\\DesktopCommanderBridge","N/A","正在运行"\r\n'
             '"\\McpAuthProxy","N/A","就绪"\r\n'
             '"\\McpAdminGui","N/A","正在运行"\r\n'
-        ).encode("gbk")
+        )
+        # Localized state-name mapping (string stdout from the fake runner).
+        str_res = doctor.check_service_manager_status(
+            platform_name="win32",
+            which_fn=lambda _: "C:\\Windows\\System32\\schtasks.exe",
+            run_fn=lambda cmd, **kw: SimpleNamespace(returncode=0, stdout=chinese_csv, stderr=""),
+        )
+        self.assertEqual(str_res.status, "pass", str_res.message)
+        self.assertIn("正在运行", str_res.message)
+
+        # Bytes stdout is decoded without text=True; use the native codepage when it can
+        # represent CJK, otherwise fall back to localized English states in ASCII bytes.
+        native_enc = "mbcs" if os.name == "nt" else "gbk"
+        try:
+            csv_bytes = chinese_csv.encode(native_enc)
+            expected_state = "正在运行"
+        except (UnicodeEncodeError, LookupError):
+            csv_bytes = (
+                '"\\DesktopCommanderBridge","N/A","Running"\r\n'
+                '"\\McpAuthProxy","N/A","Ready"\r\n'
+                '"\\McpAdminGui","N/A","Running"\r\n'
+            ).encode("ascii")
+            expected_state = "Running"
         seen_kwargs = []
 
         def fake_run(cmd, **kw):
             seen_kwargs.append(kw)
-            return SimpleNamespace(returncode=0, stdout=chinese_csv, stderr=b"")
+            return SimpleNamespace(returncode=0, stdout=csv_bytes, stderr=b"")
 
         res = doctor.check_service_manager_status(
             platform_name="win32",
@@ -535,7 +567,7 @@ class TestWave14BDoctorHardening(unittest.TestCase):
         )
         self.assertEqual(res.status, "pass", res.message)
         self.assertIn("DesktopCommanderBridge", res.message)
-        self.assertIn("正在运行", res.message)
+        self.assertIn(expected_state, res.message)
         self.assertTrue(all(not kw.get("text") for kw in seen_kwargs), seen_kwargs)
 
     def test_registry_preflight_reports_missing_command_and_cwd(self) -> None:
