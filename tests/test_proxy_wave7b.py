@@ -658,6 +658,7 @@ class Wave7BProxyTests(unittest.TestCase):
         errors.send_overload_503(sock, retry_after=7, drain_timeout=0.2)
 
         self.assertIn(b"HTTP/1.1 503 Service Unavailable\r\n", sock.sent)
+        self.assertIn(b"X-Content-Type-Options: nosniff\r\n", sock.sent)
         self.assertIn(b"Retry-After: 7\r\n", sock.sent)
         self.assertIn(("shutdown", socket.SHUT_WR), events)
         shutdown_idx = events.index(("shutdown", socket.SHUT_WR))

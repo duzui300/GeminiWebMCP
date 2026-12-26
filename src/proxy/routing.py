@@ -11,6 +11,7 @@ import urllib.parse
 from typing import Any, List, Optional, Sequence, Set, Tuple
 
 from common.net import ct_eq as _ct_eq
+from common.types import AuthConfigLike, RegistrySnapshotLike, ServerSpecLike
 
 from . import config, origin as origin_mod, store, target_binding
 from .registry_loader import (
@@ -65,7 +66,7 @@ def _resolve_primary_mcp_route(
 ) -> Tuple[Optional[_McpRoute], Optional[str]]:
     upstream_cfg = str(config.get_setting("UPSTREAM_PATH") or "/mcp")
     if path == "/mcp":
-        snap = _load_registry_readonly()
+        snap: RegistrySnapshotLike = _load_registry_readonly()
         if origin_mod.is_aggregate_mode_active(snap):
             members = tuple(sorted(spec.id for spec in snap.list_enabled_servers()))
             return _McpRoute(
@@ -75,7 +76,8 @@ def _resolve_primary_mcp_route(
                 scopes=origin_mod.union_enabled_scopes(snap),
                 target_kind="aggregate", target_members=members,
             ), None
-        spec = snap.get_default_server()
+        spec: ServerSpecLike = snap.get_default_server()
+        auth_cfg: AuthConfigLike = spec.auth
         up = (
             target_binding.join_upstream_path(upstream_cfg)
             if snap.synthetic
@@ -84,7 +86,7 @@ def _resolve_primary_mcp_route(
         return _McpRoute(
             server_id=spec.id, is_default=True, resource=res_url,
             metadata_url=f"{base_url}/.well-known/oauth-protected-resource",
-            upstream_path=up, scopes=spec.auth.scopes,
+            upstream_path=up, scopes=auth_cfg.scopes,
             target_kind="server", target_members=(spec.id,),
         ), None
     if path.startswith("/mcp/"):
@@ -92,15 +94,15 @@ def _resolve_primary_mcp_route(
         if not _is_valid_server_id(server_id):
             return None, "invalid_server_id"
         snap = _load_registry_readonly()
-        spec = snap.get_server(server_id, enabled_only=False)
-        if spec is not None:
-            if not spec.enabled:
+        found_spec: Optional[ServerSpecLike] = snap.get_server(server_id, enabled_only=False)
+        if found_spec is not None:
+            if not found_spec.enabled:
                 return None, "disabled_server"
             return _McpRoute(
-                server_id=spec.id, is_default=False, resource=f"{base_url}/mcp/{spec.id}",
-                metadata_url=f"{base_url}/.well-known/oauth-protected-resource/mcp/{spec.id}",
-                upstream_path=target_binding.join_upstream_path(upstream_cfg, spec.id),
-                scopes=spec.auth.scopes, target_kind="server", target_members=(spec.id,),
+                server_id=found_spec.id, is_default=False, resource=f"{base_url}/mcp/{found_spec.id}",
+                metadata_url=f"{base_url}/.well-known/oauth-protected-resource/mcp/{found_spec.id}",
+                upstream_path=target_binding.join_upstream_path(upstream_cfg, found_spec.id),
+                scopes=found_spec.auth.scopes, target_kind="server", target_members=(found_spec.id,),
             ), None
         b_scopes, b_members, b_reason = origin_mod.resolve_bundle_with_members(snap, server_id)
         if b_scopes is not None:

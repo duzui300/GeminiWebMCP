@@ -8,6 +8,8 @@ import re
 from dataclasses import dataclass
 from typing import Any, Dict, Optional, Tuple
 
+from common.types import CheckResultDict
+
 from common.aggregate import (
     AGGREGATE_OFF_VALUES as _COMMON_AGGREGATE_OFF_VALUES,
     AGGREGATE_VALID_MODES as _COMMON_AGGREGATE_VALID_MODES,
@@ -139,8 +141,8 @@ class CheckResult:
     message: str
     remediation: Optional[str] = None
 
-    def to_dict(self) -> Dict[str, Any]:
-        payload: Dict[str, Any] = {
+    def to_dict(self) -> CheckResultDict:
+        payload: CheckResultDict = {
             "id": self.id,
             "status": self.status,
             "message": self.message,

@@ -9,6 +9,15 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
+from common.types import (
+    AuthConfigDict,
+    BundleSpecDict,
+    PoolConfigDict,
+    RegistryDict,
+    ServerSpecDict,
+    ToolFilterDict,
+)
+
 SCHEMA_VERSION = 1
 DEFAULT_SERVER_ID = "default"
 DEFAULT_CONF_DIR = "~/.config/mcp-auth-proxy"
@@ -98,8 +107,8 @@ class PoolConfig:
     isolation: str = DEFAULT_POOL_ISOLATION
     recycle_on_close: bool = False
 
-    def to_dict(self) -> Dict[str, Any]:
-        data: Dict[str, Any] = {
+    def to_dict(self) -> PoolConfigDict:
+        data: PoolConfigDict = {
             "pool_size": self.pool_size,
             "idle_ttl": self.idle_ttl,
         }
@@ -123,8 +132,8 @@ class ToolFilterConfig:
         if not isinstance(self.deny, tuple):
             object.__setattr__(self, "deny", tuple(self.deny))
 
-    def to_dict(self) -> Dict[str, Any]:
-        data: Dict[str, Any] = {}
+    def to_dict(self) -> ToolFilterDict:
+        data: ToolFilterDict = {}
         if self.allow:
             data["allow"] = list(self.allow)
         if self.deny:
@@ -140,7 +149,7 @@ class AuthConfig:
 
     scopes: Tuple[str, ...] = DEFAULT_SCOPES
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> AuthConfigDict:
         return {
             "scopes": list(self.scopes),
         }
@@ -163,8 +172,8 @@ class BundleSpec:
         if not isinstance(self.tools, MappingProxyType):
             object.__setattr__(self, "tools", MappingProxyType(dict(self.tools)))
 
-    def to_dict(self) -> Dict[str, Any]:
-        data: Dict[str, Any] = {
+    def to_dict(self) -> BundleSpecDict:
+        data: BundleSpecDict = {
             "servers": list(self.servers),
         }
         if self.description:
@@ -207,9 +216,9 @@ class ServerSpec:
         """Full command argv tuple (command followed by args)."""
         return (self.command,) + self.args
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> ServerSpecDict:
         """Serialize to schema-compliant dict (caller must protect any env secrets)."""
-        data: Dict[str, Any] = {
+        data: ServerSpecDict = {
             "command": self.command,
             "args": list(self.args),
             "env": dict(self.env),
@@ -334,9 +343,9 @@ class RegistrySnapshot:
         """Return an immutable tuple of all registered ServerSpec entries."""
         return tuple(self.servers.values())
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> RegistryDict:
         """Serialize snapshot to the versioned JSON schema dict."""
-        data: Dict[str, Any] = {
+        data: RegistryDict = {
             "version": self.version,
             "default_server": self.default_server,
             "servers": {

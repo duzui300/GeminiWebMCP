@@ -43,6 +43,8 @@ from common.oauth_store import (
     token_preview as _token_preview,
 )
 
+from common.types import OAuthStoreDict, SanitizedOAuthStateDict
+
 from . import config
 
 
@@ -97,7 +99,7 @@ def _new_id(prefix: str, nbytes: int = 24) -> str:
     return f"{prefix}_{secrets.token_urlsafe(nbytes)}"
 
 
-def _empty_store() -> Dict[str, Dict[str, Any]]:
+def _empty_store() -> OAuthStoreDict:
     return {"clients": {}, "codes": {}, "access": {}, "refresh": {}, "pending": {}}
 
 
@@ -214,7 +216,7 @@ def _load_store_readonly(store_file: Optional[str] = None) -> Dict[str, Any]:
     try:
         st = os.stat(path)
     except FileNotFoundError:
-        empty = _empty_store()
+        empty: Dict[str, Any] = dict(_empty_store())
         if use_cache:
             _set_store_cache(empty, None)
         return empty
@@ -328,7 +330,7 @@ def build_sanitized_oauth_state(
     now: Optional[float] = None,
     refresh_ttl: Optional[int] = None,
     default_resource: Optional[str] = None,
-) -> Dict[str, List[Dict[str, Any]]]:
+) -> SanitizedOAuthStateDict:
     """Build sanitized pending/clients/tokens snapshot with REFRESH_TTL == 0 guard."""
     ttl = int(config.get_setting("REFRESH_TTL")) if refresh_ttl is None else refresh_ttl
     fallback = (

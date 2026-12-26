@@ -32,11 +32,11 @@ from bridge_pkg.config import (
 from bridge_pkg.http_handler import BridgeHandler, BridgeServer
 from bridge_pkg.pool import (
     MCPChildPool,
-    PoolRegistry,
     ServerPoolConfig,
     _extract_configs_and_default,
     _normalize_server_config,
 )
+from bridge_pkg.pool_registry import PoolRegistry
 from bridge_pkg.sessions import SessionManager, _SSEStream
 from bridge_pkg.stdio_transport import (
     _iter_bounded_lines,

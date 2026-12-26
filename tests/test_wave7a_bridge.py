@@ -29,7 +29,8 @@ from bridge_pkg.config import (
     summarize_jsonrpc_messages,
 )
 from bridge_pkg.http_handler import BridgeHandler, BridgeServer
-from bridge_pkg.pool import MCPChildPool, PoolCapacityError, PoolRegistry
+from bridge_pkg.pool import MCPChildPool, PoolCapacityError
+from bridge_pkg.pool_registry import PoolRegistry
 from bridge_pkg.sessions import SessionManager
 
 

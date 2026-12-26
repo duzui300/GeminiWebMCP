@@ -187,7 +187,8 @@ class MultiplexSessionManager:
             s = self._sessions.get(sid)
             if s is None:
                 return None
-            return s["child_bindings"].get(server_id)
+            bindings: Dict[str, Tuple[str, int]] = s["child_bindings"]
+            return bindings.get(server_id)
 
     def clear_child_binding(self, sid: str, server_id: str) -> None:
         with self._lock:
@@ -233,7 +234,8 @@ class MultiplexSessionManager:
             s = self._sessions.get(sid)
             if s is None:
                 return None
-            return s["resource_routes"].get(uri)
+            routes: Dict[str, str] = s["resource_routes"]
+            return routes.get(uri)
 
     def record_resource_templates(self, sid: str, templates: Iterable[str], server_id: str) -> None:
         compiled: List[Tuple[str, str, re.Pattern[str], int]] = []
@@ -289,7 +291,8 @@ class MultiplexSessionManager:
             s = self._sessions.get(sid)
             if s is None:
                 return None
-            return s["tool_owners"].get(tool_name)
+            owners: Dict[str, Tuple[str, str]] = s["tool_owners"]
+            return owners.get(tool_name)
 
     def record_prompt_owners(
         self,
@@ -307,7 +310,8 @@ class MultiplexSessionManager:
             s = self._sessions.get(sid)
             if s is None:
                 return None
-            return s["prompt_owners"].get(prompt_name)
+            owners: Dict[str, Tuple[str, str]] = s["prompt_owners"]
+            return owners.get(prompt_name)
 
     def add_sse_queue(
         self,

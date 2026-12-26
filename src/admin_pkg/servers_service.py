@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import threading
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 import registry as mcp_registry
 from common.aggregate import resolve_aggregate_mode as _resolve_aggregate_mode
@@ -176,7 +176,7 @@ def validate_server(
 
     # Run full registry schema validation in memory if basic checks passed
     if not errors and spec_dict is not None and server_id is not None:
-        servers_map = {sid: sp.to_dict() for sid, sp in snap.servers.items()} if snap else {}
+        servers_map: Dict[str, Mapping[str, Any]] = {sid: sp.to_dict() for sid, sp in snap.servers.items()} if snap else {}
         servers_map[server_id] = spec_dict
         default_server = snap.default_server if snap else server_id
         if body.get("is_default") is True and spec_dict.get("enabled", True):
@@ -232,7 +232,7 @@ def create_server(
             snap = load_registry_snapshot(registry_path)
         except mcp_registry.RegistryError as exc:
             return _registry_error_response(exc)
-        servers_map = {sid: sp.to_dict() for sid, sp in snap.servers.items()}
+        servers_map: Dict[str, Mapping[str, Any]] = {sid: sp.to_dict() for sid, sp in snap.servers.items()}
         if server_id in servers_map and not snap.synthetic:
             msg = f"Server '{server_id}' already exists"
             return 409, {
@@ -316,7 +316,7 @@ def update_server(
             detail = parse_errs[0]["message"] if parse_errs else "Validation failed"
             return 400, {"error": "validation_error", "detail": detail, "errors": parse_errs}
 
-        servers_map = {sid: sp.to_dict() for sid, sp in snap.servers.items()}
+        servers_map: Dict[str, Mapping[str, Any]] = {sid: sp.to_dict() for sid, sp in snap.servers.items()}
         servers_map[server_id] = spec_dict
         default_server = server_id if body.get("is_default") is True else snap.default_server
         payload = _build_registry_payload(
@@ -386,7 +386,7 @@ def delete_server(
             default_server = enabled_candidates[0]
 
         # Clean up bundle references to the deleted server (dropping bundles left empty)
-        cleaned_bundles: Dict[str, Dict[str, Any]] = {}
+        cleaned_bundles: Dict[str, Mapping[str, Any]] = {}
         for bid, bundle in snap.bundles.items():
             remaining = [m for m in bundle.servers if m != server_id]
             if not remaining:

@@ -9,7 +9,7 @@ import json
 import socket
 import threading
 import time
-from typing import Any, Optional, Tuple, Type
+from typing import Any, Callable, Dict, Optional, Tuple, Type
 
 
 def _drain_overload_socket(
@@ -44,15 +44,22 @@ def send_overload_503(
     *,
     retry_after: int = 5,
     drain_timeout: float = 0.2,
+    write_timeout: float = 0.25,
+    payload: Optional[Dict[str, Any]] = None,
+    drain_fn: Optional[Callable[..., None]] = None,
 ) -> None:
     """Write a bounded HTTP 503 JSON response when connection capacity is exhausted."""
-    payload = {
-        "error": "server_busy",
-        "detail": "Server connection limit reached.",
-        "hint": f"Wait {int(retry_after)} seconds and retry the request.",
-        "retryable": True,
-    }
-    body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    effective_payload: Dict[str, Any] = (
+        payload
+        if payload is not None
+        else {
+            "error": "server_busy",
+            "detail": "Server connection limit reached.",
+            "hint": f"Wait {int(retry_after)} seconds and retry the request.",
+            "retryable": True,
+        }
+    )
+    body = json.dumps(effective_payload, separators=(",", ":")).encode("utf-8")
     raw_resp = (
         "HTTP/1.1 503 Service Unavailable\r\n"
         "Content-Type: application/json\r\n"
@@ -64,11 +71,12 @@ def send_overload_503(
         "\r\n"
     ).encode("ascii") + body
     try:
-        request.settimeout(0.25)
+        request.settimeout(write_timeout)
         request.sendall(raw_resp)
     except (AttributeError, OSError):
         return
-    _drain_overload_socket(request, drain_timeout=drain_timeout)
+    drainer = _drain_overload_socket if drain_fn is None else drain_fn
+    drainer(request, drain_timeout=drain_timeout)
 
 
 class BoundedThreadingHTTPServer(ThreadingHTTPServer):
@@ -77,6 +85,7 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
     overload_retry_after: int = 5
+    send_overload_503_response: bool = True
 
     def __init__(
         self,
@@ -86,13 +95,15 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
         max_connections: int = 64,
         bind_and_activate: bool = True,
         send_overload_503_response: Optional[bool] = None,
+        overload_handler: Optional[Callable[[Any, Any], None]] = None,
     ) -> None:
         self._max_connections = max(1, int(max_connections))
         self._conn_sem = threading.BoundedSemaphore(self._max_connections)
         if send_overload_503_response is None:
-            self._send_overload_503 = type(self).__name__ != "BoundedRedirectServer"
+            self._send_overload_503 = bool(type(self).send_overload_503_response)
         else:
             self._send_overload_503 = bool(send_overload_503_response)
+        self._overload_handler = overload_handler
         super().__init__(
             server_address,
             RequestHandlerClass,
@@ -101,6 +112,9 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
 
     def process_request(self, request: Any, client_address: Any) -> None:
         if not self._conn_sem.acquire(blocking=False):
+            if self._overload_handler is not None:
+                self._overload_handler(self, request)
+                return
             if self._send_overload_503:
                 send_overload_503(request, retry_after=self.overload_retry_after)
             self.shutdown_request(request)
@@ -118,4 +132,4 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
             self._conn_sem.release()
 
 
-__all__ = ["BoundedThreadingHTTPServer", "send_overload_503"]
+__all__ = ["BoundedThreadingHTTPServer", "_drain_overload_socket", "send_overload_503"]

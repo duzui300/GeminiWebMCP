@@ -249,6 +249,7 @@ class CommonHttpServerTests(unittest.TestCase):
             body2 = r2.read()
             self.assertEqual(r2.status, 503)
             self.assertEqual(r2.getheader("Connection"), "close")
+            self.assertEqual(r2.getheader("X-Content-Type-Options"), "nosniff")
             self.assertTrue(r2.getheader("Retry-After"))
             self.assertIn("application/json", (r2.getheader("Content-Type") or "").lower())
             parsed2 = json.loads(body2.decode("utf-8"))
@@ -283,6 +284,121 @@ class CommonHttpServerTests(unittest.TestCase):
             release.set()
             srv.shutdown()
             srv.server_close()
+
+    def test_format_http_host_edge_cases(self):
+        from common.net import format_http_host
+
+        self.assertEqual(format_http_host(""), "")
+        self.assertEqual(format_http_host("   "), "")
+        self.assertEqual(format_http_host("127.0.0.1"), "127.0.0.1")
+        self.assertEqual(format_http_host("localhost"), "localhost")
+        self.assertEqual(format_http_host("::1"), "[::1]")
+        self.assertEqual(format_http_host("[::1]"), "[::1]")
+        self.assertEqual(format_http_host(" [::1] "), "[::1]")
+        self.assertEqual(format_http_host("fe80::1"), "[fe80::1]")
+        self.assertEqual(format_http_host("[localhost]"), "localhost")
+
+    def test_validate_body_framing_shared_helper(self):
+        import email.message
+        from common.http_body import validate_body_framing
+
+        def _hdrs(items):
+            msg = email.message.Message()
+            for k, v in items:
+                msg[k] = v
+            return msg
+
+        # Valid Content-Length
+        self.assertEqual(validate_body_framing(_hdrs([("Content-Length", "42")]), 1024), (42, False, None))
+        self.assertEqual(validate_body_framing(_hdrs([]), 1024), (0, False, None))
+
+        # Chunked allowed vs disallowed
+        self.assertEqual(
+            validate_body_framing(_hdrs([("Transfer-Encoding", "chunked")]), 1024, allow_chunked=True),
+            (None, True, None),
+        )
+        self.assertEqual(
+            validate_body_framing(_hdrs([("Transfer-Encoding", "chunked")]), 1024, allow_chunked=False),
+            (None, False, (400, "unsupported_transfer_encoding")),
+        )
+
+        # Conflicting TE + CL
+        self.assertEqual(
+            validate_body_framing(
+                _hdrs([("Transfer-Encoding", "chunked"), ("Content-Length", "5")]),
+                1024,
+                allow_chunked=True,
+            ),
+            (None, False, (400, "invalid_framing")),
+        )
+
+        # Duplicate Content-Length headers are strictly rejected (RFC 9112 smuggling defense)
+        self.assertEqual(
+            validate_body_framing(_hdrs([("Content-Length", "10"), ("Content-Length", "10")]), 1024),
+            (None, False, (400, "invalid_content_length")),
+        )
+        self.assertEqual(
+            validate_body_framing(_hdrs([("Content-Length", "10"), ("Content-Length", "12")]), 1024),
+            (None, False, (400, "invalid_content_length")),
+        )
+
+        # >16 digits and oversized
+        self.assertEqual(
+            validate_body_framing(_hdrs([("Content-Length", "1" * 17)]), 1024),
+            (None, False, (400, "invalid_content_length")),
+        )
+        self.assertEqual(
+            validate_body_framing(_hdrs([("Content-Length", "2048")]), 1024),
+            (None, False, (413, "payload_too_large")),
+        )
+
+    def test_bounded_http_server_overload_opt_out_and_custom_handler(self):
+        import approve_redirect
+
+        self.assertTrue(http_server.BoundedThreadingHTTPServer.send_overload_503_response)
+        self.assertFalse(approve_redirect.BoundedRedirectServer.send_overload_503_response)
+
+        class SilentHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+        # Opt-out subclass closes socket without writing a 503 response
+        class OptOutServer(http_server.BoundedThreadingHTTPServer):
+            send_overload_503_response = False
+
+        srv_optout = OptOutServer(("127.0.0.1", 0), SilentHandler, max_connections=1)
+        try:
+            self.assertTrue(srv_optout._conn_sem.acquire(blocking=False))
+            fake_sock = mock.MagicMock()
+            srv_optout.process_request(fake_sock, ("127.0.0.1", 12345))
+            fake_sock.sendall.assert_not_called()
+            fake_sock.close.assert_called_once()
+        finally:
+            srv_optout._conn_sem.release()
+            srv_optout.server_close()
+
+        # Custom overload_handler callback is invoked when saturated
+        called = []
+
+        def _custom_overload(srv, sock):
+            called.append((srv, sock))
+            sock.close()
+
+        srv_custom = http_server.BoundedThreadingHTTPServer(
+            ("127.0.0.1", 0),
+            SilentHandler,
+            max_connections=1,
+            overload_handler=_custom_overload,
+        )
+        try:
+            self.assertTrue(srv_custom._conn_sem.acquire(blocking=False))
+            fake_sock = mock.MagicMock()
+            srv_custom.process_request(fake_sock, ("127.0.0.1", 12346))
+            self.assertEqual(called, [(srv_custom, fake_sock)])
+            fake_sock.close.assert_called_once()
+        finally:
+            srv_custom._conn_sem.release()
+            srv_custom.server_close()
 
 
 class CommonChildCmdTests(unittest.TestCase):

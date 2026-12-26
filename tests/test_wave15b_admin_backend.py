@@ -401,6 +401,33 @@ class TestLogsDiagnosticsConfigAndHttpHelpers(unittest.TestCase):
         self.assertIsNone(cl)
         self.assertEqual(err, (400, "invalid_content_length"))
 
+        # Chunked TE is rejected on Admin (allow_chunked=False)
+        cl, err = http_helpers.validate_body_framing(_hdrs({"Transfer-Encoding": "chunked"}), max_body_bytes=1024)
+        self.assertIsNone(cl)
+        self.assertEqual(err, (400, "unsupported_transfer_encoding"))
+
+        # >16-digit Content-Length -> 400
+        cl, err = http_helpers.validate_body_framing(_hdrs({"Content-Length": "9" * 17}), max_body_bytes=1024)
+        self.assertIsNone(cl)
+        self.assertEqual(err, (400, "invalid_content_length"))
+
+        # Duplicate Content-Length headers are strictly rejected (RFC 9112 smuggling defense)
+        dup_same = email.message.Message()
+        dup_same["Content-Length"] = "12"
+        dup_same["Content-Length"] = "12"
+        self.assertEqual(
+            http_helpers.validate_body_framing(dup_same, max_body_bytes=1024),
+            (None, (400, "invalid_content_length")),
+        )
+
+        dup_bad = email.message.Message()
+        dup_bad["Content-Length"] = "12"
+        dup_bad["Content-Length"] = "15"
+        self.assertEqual(
+            http_helpers.validate_body_framing(dup_bad, max_body_bytes=1024),
+            (None, (400, "invalid_content_length")),
+        )
+
         # read_json_body empty returns {}
         h_empty = _FakeHttpHandler(b"", {"Content-Length": "0"})
         body, r_err = http_helpers.read_json_body(h_empty)

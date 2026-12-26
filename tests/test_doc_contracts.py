@@ -224,6 +224,7 @@ def extract_http_routes(src_root: pathlib.Path = SRC_ROOT) -> Dict[str, Set[str]
         ),
         "admin": (
             src_root / "admin.py",
+            src_root / "admin_pkg" / "http_handler.py",
         ),
     }
 

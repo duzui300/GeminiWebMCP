@@ -248,7 +248,8 @@ def dispatch_route(
     """Dispatch validated HTTP requests to health, metadata, OAuth, internal, or MCP handlers."""
     path = parsed.path
     if path.startswith("/internal/"):
-        return handler._handle_internal(parsed)
+        handler._handle_internal(parsed)
+        return
     resolved = req_origin if req_origin is not None else origin_mod._resolve_request_context(handler)
     if resolved is None:
         return security._send_json(handler, 403, {"error": "forbidden_host"})
@@ -305,7 +306,7 @@ def _dispatch_mcp_path(
             retryable=False,
         )
         return security._send_json(handler, 405, payload, _MCP_CORS_HEADERS)
-    return handler._proxy_mcp(parsed, mcp_route)
+    handler._proxy_mcp(parsed, mcp_route)
 
 
 def _authorize_mcp_request(

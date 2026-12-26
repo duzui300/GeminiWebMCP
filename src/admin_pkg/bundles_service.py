@@ -251,8 +251,8 @@ def create_bundle(
             msg = f"Bundle '{bundle_id}' already exists"
             return 409, {"error": "already_exists", "detail": msg, "errors": [_make_error_item("id", msg, server_id=bundle_id, code="already_exists")]}
 
-        servers_map = {sid: sp.to_dict() for sid, sp in snap.servers.items()}
-        bundles_map = {bid: b.to_dict() for bid, b in snap.bundles.items()}
+        servers_map: Dict[str, Mapping[str, Any]] = {sid: sp.to_dict() for sid, sp in snap.servers.items()}
+        bundles_map: Dict[str, Mapping[str, Any]] = {bid: b.to_dict() for bid, b in snap.bundles.items()}
         bundles_map[bundle_id] = b_dict
         payload = _build_registry_payload(
             snap,
@@ -316,8 +316,8 @@ def update_bundle(
         )
         if b_errs or b_dict is None:
             return 400, {"error": "validation_error", "detail": b_errs[0]["message"], "errors": b_errs}
-        servers_map = {sid: sp.to_dict() for sid, sp in snap.servers.items()}
-        bundles_map = {bid: b.to_dict() for bid, b in snap.bundles.items()}
+        servers_map: Dict[str, Mapping[str, Any]] = {sid: sp.to_dict() for sid, sp in snap.servers.items()}
+        bundles_map: Dict[str, Mapping[str, Any]] = {bid: b.to_dict() for bid, b in snap.bundles.items()}
         bundles_map[bundle_id] = b_dict
         payload = _build_registry_payload(
             snap,

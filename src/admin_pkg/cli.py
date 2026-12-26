@@ -18,10 +18,9 @@ except ImportError:
 from common.cli import JsonArgumentParser, emit_startup_error as _common_emit_startup_error
 from common.env import env_int as _common_env_int
 from common.envfile import bootstrap_runtime_env as _bootstrap_runtime_env
-from common.logging import DEFAULT_LOG_MAX_BYTES, _RotatingLogStream
+from common.logging import DEFAULT_LOG_MAX_BYTES, RotatingLogStream
 
 from .config import (
-    AdminServer,
     DEFAULT_ADMIN_HOST,
     DEFAULT_ADMIN_PORT,
     DEFAULT_BRIDGE_PORT,
@@ -32,6 +31,7 @@ from .config import (
     resolve_conf_dir,
     validate_bind_host,
 )
+from .server import AdminServer
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -231,7 +231,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 1
 
     log_file = effective_env.get("MCP_LOG_FILE", "").strip()
-    log_fh: Optional[_RotatingLogStream] = None
+    log_fh: Optional[RotatingLogStream] = None
     orig_stdout = sys.stdout
     orig_stderr = sys.stderr
 
@@ -244,9 +244,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 env=effective_env,
                 on_invalid="default",
             )
-            log_fh = _RotatingLogStream(os.path.expanduser(log_file), max_bytes=log_max_bytes)
-            sys.stdout = log_fh  # type: ignore[assignment]
-            sys.stderr = log_fh  # type: ignore[assignment]
+            log_fh = RotatingLogStream(os.path.expanduser(log_file), max_bytes=log_max_bytes)
+            sys.stdout = log_fh
+            sys.stderr = log_fh
 
         formatted_bind = _format_host_for_header(httpd.bind_host)
         print(

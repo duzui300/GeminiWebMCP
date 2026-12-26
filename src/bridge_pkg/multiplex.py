@@ -42,7 +42,7 @@ class AggregatedRouter:
         self._bind_locks: Dict[Tuple[str, str], Tuple[threading.Lock, int]] = {}
 
     def _effective_filter(self, route: RouteTarget, server_id: str) -> Optional[ToolFilter]:
-        server_filt = self._registry.server_tool_filter(server_id)
+        server_filt: Optional[ToolFilter] = self._registry.server_tool_filter(server_id)
         if route.bundle is not None:
             override = route.bundle.tool_override_for(server_id)
             if override is not None:
@@ -508,7 +508,8 @@ class AggregatedRouter:
                 orig_req_id=msg.get("id"),
                 orig_progress_token=extract_progress_token(msg),
             )
-            return worker.request(msg, context=ctx)
+            resp: Dict[str, Any] = worker.request(msg, context=ctx)
+            return resp
         except Exception as e:
             return {
                 "jsonrpc": "2.0",

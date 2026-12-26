@@ -318,7 +318,7 @@ def _get_valid_owner_cookie(handler: Any) -> Optional[str]:
                 key, f"owner:{exp}".encode("ascii"), hashlib.sha256
             ).hexdigest()
             if _ct_eq(sig, expect):
-                return val
+                return str(val)
     return None
 
 

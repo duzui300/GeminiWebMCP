@@ -154,7 +154,7 @@ def _parse_tools_config(
     # If the caller omitted all tool fields entirely, preserve existing_tools verbatim.
     if not has_tools_obj and not has_allow and not has_deny and not has_prefix:
         if existing_tools is not None:
-            preserved = existing_tools.to_dict()
+            preserved: Dict[str, Any] = dict(existing_tools.to_dict())
             return (preserved if preserved else None), []
         return None, []
 

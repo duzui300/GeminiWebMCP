@@ -19,7 +19,8 @@ from common.cli import emit_startup_error as _emit_startup_error
 from common.env import env_float as _env_float, env_int as _env_int
 from common.files import write_secret_file as _write_secret_file
 from common.http_server import BoundedThreadingHTTPServer
-from common.logging import LogRingBuffer, _RotatingLogStream
+from common.logging import LogRingBuffer, RotatingLogStream
+_RotatingLogStream = RotatingLogStream
 from common.net import (
     ct_eq as _ct_eq, host_header_hostname as _host_header_hostname, is_loopback_host as _is_loopback_bind,
 )
@@ -174,18 +175,13 @@ class ProxyServer(BoundedThreadingHTTPServer):
         max_connections: Optional[int] = None,
     ) -> None:
         cap = int(_config.get_setting("MAX_CONNECTIONS")) if max_connections is None else max(1, int(max_connections))
-        super().__init__(server_address, handler_cls, max_connections=cap)
         self._overload_sem: threading.BoundedSemaphore = threading.BoundedSemaphore(max(4, min(32, cap)))
-
-    def process_request(self, request: Any, client_address: Any) -> None:
-        if not self._conn_sem.acquire(blocking=False):
-            _errors.dispatch_overload_503(self, request, self._overload_sem)
-            return
-        try:
-            ThreadingHTTPServer.process_request(self, request, client_address)
-        except Exception:
-            self._conn_sem.release()
-            raise
+        super().__init__(
+            server_address,
+            handler_cls,
+            max_connections=cap,
+            overload_handler=lambda srv, req: _errors.dispatch_overload_503(srv, req, self._overload_sem),
+        )
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -211,9 +207,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     log_file = str(_config.get_setting("LOG_FILE"))
     if log_file:
-        log_fh = _RotatingLogStream(log_file, max_bytes=int(_config.get_setting("LOG_MAX_BYTES")))
-        sys.stdout = log_fh  # type: ignore[assignment]
-        sys.stderr = log_fh  # type: ignore[assignment]
+        log_fh = RotatingLogStream(log_file, max_bytes=int(_config.get_setting("LOG_MAX_BYTES")))
+        sys.stdout = log_fh
+        sys.stderr = log_fh
     conf_dir = str(_config.get_setting("CONF_DIR"))
     os.makedirs(conf_dir, mode=0o700, exist_ok=True)
     try:

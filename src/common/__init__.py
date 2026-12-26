@@ -59,7 +59,7 @@ from .files import (
     read_single_line_file,
     write_secret_file,
 )
-from .http_body import read_chunked_body, read_request_body
+from .http_body import read_chunked_body, read_request_body, validate_body_framing
 from .http_server import BoundedThreadingHTTPServer
 from .logging import (
     DEFAULT_LOG_MAX_BYTES,
@@ -73,6 +73,7 @@ from .logging import (
 )
 from .net import (
     ct_eq,
+    format_http_host,
     host_header_hostname,
     is_loopback_host,
     is_loopback_host_header,
@@ -123,6 +124,7 @@ __all__ = [
     "env_lookup",
     "escape_control_chars",
     "find_cached_dc_entrypoint",
+    "format_http_host",
     "get_current_user_identity",
     "get_current_user_sid",
     "harden_windows_acl",
@@ -143,6 +145,7 @@ __all__ = [
     "sanitize_log_message",
     "split_child_cmd",
     "validate_bind_host",
+    "validate_body_framing",
     "wants_json",
     "which_executable",
     "write_secret_file",

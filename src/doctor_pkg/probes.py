@@ -8,7 +8,7 @@ import inspect
 import math
 import urllib.error
 import urllib.request
-from typing import Any, Dict, Iterable, Mapping, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, Mapping, Optional, Set, Tuple
 
 from common.env import resolve_conf_dir as _common_resolve_conf_dir
 from common.envfile import (
@@ -19,7 +19,7 @@ from common.envfile import (
 )
 from common.files import read_single_line_file as _read_first_line
 from common.logging import redact_text as _common_redact_text
-from common.net import is_loopback_host
+from common.net import format_http_host as _common_format_http_host, is_loopback_host
 
 from .metadata import (
     DEFAULT_CONF_DIR,
@@ -28,12 +28,7 @@ from .metadata import (
 )
 
 def _format_http_host(host: str) -> str:
-    h = host.strip()
-    if h.startswith("[") and h.endswith("]"):
-        return h
-    if ":" in h:
-        return f"[{h}]"
-    return h
+    return _common_format_http_host(host)
 
 
 def _normalize_path(raw: str, default: str = "/mcp") -> str:
@@ -184,7 +179,7 @@ def http_get_local(
 
 
 def _call_local_http_get(
-    getter: Any,
+    getter: Callable[..., Tuple[Optional[int], bytes, Optional[str]]],
     url: str,
     timeout: float,
     headers: Optional[Mapping[str, str]] = None,

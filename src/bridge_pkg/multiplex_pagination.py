@@ -62,7 +62,8 @@ def fetch_paginated_list(
     method = str(msg.get("method") or "")
     list_key = LIST_METHOD_KEYS.get(method)
     if list_key is None:
-        return worker.request(msg, timeout=max(0.05, deadline - time.monotonic()), context=ctx)
+        resp = worker.request(msg, timeout=max(0.05, deadline - time.monotonic()), context=ctx)
+        return resp if isinstance(resp, dict) else None
     collected: List[Any] = []
     seen_cursors: Set[str] = set()
     raw_params = msg.get("params")

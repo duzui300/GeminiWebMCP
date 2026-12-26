@@ -7,12 +7,14 @@ import urllib.parse
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from common.aggregate import resolve_aggregate_mode as _resolve_aggregate_mode
+from common.net import format_http_host as _format_http_host
+from common.types import LogEntryDict, ProxyCallerProtocol
 
 from .oauth_service import build_sanitized_oauth_state_from_store
 from .rpc_client import LoopbackRequestFn, loopback_http_request, redact_text
 from .servers_service import load_registry_snapshot, serialize_bundle_spec
 
-ServiceCaller = Callable[..., Tuple[Optional[int], Any, Optional[str]]]
+ServiceCaller = ProxyCallerProtocol
 
 
 DEFAULT_PENDING_TTL_SECONDS = 300
@@ -197,7 +199,7 @@ def get_overview(
     aggregated_url = f"https://{clean_host}/mcp" if clean_host else f"http://127.0.0.1:{proxy_port}/mcp"
     enabled_count = sum(1 for item in servers_summary if item.get("enabled", True))
     agg = _resolve_aggregate_mode(aggregate_mode, enabled_count=enabled_count)
-    formatted_bind = f"[{bind_host}]" if ":" in bind_host and not bind_host.startswith("[") else bind_host
+    formatted_bind = _format_http_host(bind_host)
 
     oauth_summary: Dict[str, Any] = {
         "source": oauth_source,
@@ -285,12 +287,12 @@ def _extract_service_entries(
     data: Dict[str, Any],
     resp_epoch: str,
     known_secrets: Sequence[str],
-) -> List[Dict[str, Any]]:
-    entries: List[Dict[str, Any]] = []
+) -> List[LogEntryDict]:
+    entries: List[LogEntryDict] = []
     for entry in data.get("entries", []):
         if isinstance(entry, dict):
-            item: Dict[str, Any] = {
-                "seq": entry.get("seq", 0),
+            item: LogEntryDict = {
+                "seq": int(entry.get("seq", 0)),
                 "ts": str(entry.get("ts", "")),
                 "service": service,
                 "level": str(entry.get("level", "INFO")).upper(),
@@ -310,7 +312,7 @@ def _fetch_service_logs(
     known_secrets: Sequence[str],
     *,
     epoch: str = "",
-) -> Tuple[bool, int, str, List[Dict[str, Any]], bool]:
+) -> Tuple[bool, int, str, List[LogEntryDict], bool]:
     status, data, err = caller("GET", f"/internal/logs?after={after}&limit={limit}")
     if err is not None or status != 200 or not isinstance(data, dict):
         return False, after, epoch, [], False
@@ -337,8 +339,8 @@ def _compute_window_next_seq(
     restarted: bool,
     prior_after: int,
     fetched_next_seq: int,
-    window_entries: Sequence[Dict[str, Any]],
-    deferred_entries: Sequence[Dict[str, Any]],
+    window_entries: Sequence[LogEntryDict],
+    deferred_entries: Sequence[LogEntryDict],
 ) -> int:
     if not reachable:
         return prior_after
@@ -369,7 +371,7 @@ def get_logs(
     if params is None:
         return 400, {"error": "invalid_query"}
 
-    merged: List[Dict[str, Any]] = []
+    merged: List[LogEntryDict] = []
     bridge_next_seq = params["bridge_after"]
     proxy_next_seq = params["proxy_after"]
     bridge_epoch = params["bridge_epoch"]
@@ -413,7 +415,7 @@ def get_logs(
         )
         merged.extend(p_entries)
 
-    merged.sort(key=lambda e: (e["ts"], e["service"], e["seq"]))
+    merged.sort(key=lambda e: (str(e.get("ts", "")), str(e.get("service", "")), int(e.get("seq", 0))))
     limit = params["limit"]
     window = merged[:limit]
     deferred = merged[limit:]
@@ -439,12 +441,12 @@ def get_logs(
 
     level_filter = params["level_filter"]
     query_filter = params["query_filter"]
-    filtered: List[Dict[str, Any]] = []
+    filtered: List[LogEntryDict] = []
     for item in window:
         if level_filter and level_filter != "ALL" and _normalize_log_level(item.get("level")) != level_filter:
             continue
         if query_filter:
-            haystack = f"{item['service']} {item['level']} {item['message']}".lower()
+            haystack = f"{item.get('service', '')} {item.get('level', '')} {item.get('message', '')}".lower()
             if query_filter not in haystack:
                 continue
         filtered.append(item)

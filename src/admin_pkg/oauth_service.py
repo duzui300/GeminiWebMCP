@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import json
 import urllib.parse
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 import server as proxy_server
 from proxy import config as _proxy_config, store as _proxy_store
+from common.types import ProxyCallerProtocol, SanitizedOAuthStateDict
 from common.oauth_store import (
     build_sanitized_oauth_state as _common_build_sanitized_oauth_state,
     read_store_file_locked as read_offline_store_locked,
@@ -23,7 +24,7 @@ from common.oauth_store import (
     write_store_file_locked as write_offline_store_locked,
 )
 
-ProxyCaller = Callable[..., Tuple[Optional[int], Any, Optional[str]]]
+ProxyCaller = ProxyCallerProtocol
 
 
 def build_sanitized_oauth_state_from_store(
@@ -32,7 +33,7 @@ def build_sanitized_oauth_state_from_store(
     *,
     now: Optional[float] = None,
     refresh_ttl: Optional[int] = None,
-) -> Dict[str, Any]:
+) -> SanitizedOAuthStateDict:
     """Read store.json under store_file_lock and return sanitized OAuth state."""
     effective_refresh_ttl = (
         int(getattr(proxy_server, "REFRESH_TTL", _proxy_config.REFRESH_TTL))
@@ -42,7 +43,7 @@ def build_sanitized_oauth_state_from_store(
     lock_fn = getattr(proxy_server, "store_file_lock", _proxy_store.store_file_lock)
     with lock_fn(conf_dir):
         data = read_offline_store_locked(store_path)
-    state: Dict[str, Any] = _common_build_sanitized_oauth_state(
+    state: SanitizedOAuthStateDict = _common_build_sanitized_oauth_state(
         data,
         now=now,
         refresh_ttl=effective_refresh_ttl,
@@ -102,7 +103,7 @@ def get_oauth_state(
         offline["proxy_error"] = err
     elif status is not None:
         offline["proxy_error"] = f"HTTP {status}"
-    return 200, offline
+    return 200, dict(offline)
 
 
 def pending_action(

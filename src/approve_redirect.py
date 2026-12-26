@@ -71,6 +71,8 @@ MAX_CONNECTIONS = _env_int("MCP_MAX_CONNECTIONS", 32, minimum=1)
 
 
 class BoundedRedirectServer(BoundedThreadingHTTPServer):
+    send_overload_503_response: bool = False
+
     def __init__(
         self,
         server_address: Tuple[str, int],

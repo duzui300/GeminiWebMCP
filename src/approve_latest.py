@@ -40,7 +40,10 @@ from common.env import (
     resolve_conf_dir as _common_resolve_conf_dir,
 )
 from common.envfile import load_merged_env as _load_merged_env
-from common.net import is_loopback_host as _is_loopback_host
+from common.net import (
+    format_http_host as _common_format_http_host,
+    is_loopback_host as _is_loopback_host,
+)
 
 CONF = os.path.expanduser(os.environ.get("MCP_PROXY_CONF",
                                          "~/.config/mcp-auth-proxy"))
@@ -222,12 +225,7 @@ def _load_log_text(
 
 
 def _format_http_host(host: str) -> str:
-    h = host.strip()
-    if h.startswith("[") and h.endswith("]"):
-        h = h[1:-1]
-    if ":" in h:
-        return f"[{h}]"
-    return h
+    return _common_format_http_host(host)
 
 
 def _validate_target_host(raw: str) -> str:

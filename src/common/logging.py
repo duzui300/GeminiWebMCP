@@ -58,7 +58,7 @@ _CLI_SECRET_FLAG_RE = re.compile(
 )
 
 
-class _RotatingLogStream:
+class RotatingLogStream:
     """Thread-safe size-bounded log file stream (rotates 1 backup at max_bytes)."""
 
     def __init__(self, path: str, max_bytes: int = DEFAULT_LOG_MAX_BYTES) -> None:
@@ -141,7 +141,7 @@ class _RotatingLogStream:
                 pass
 
 
-RotatingLogStream = _RotatingLogStream
+_RotatingLogStream = RotatingLogStream
 
 
 def redact_log_secrets(text: str, *, extra_secrets: Iterable[str] = ()) -> str:

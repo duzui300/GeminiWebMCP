@@ -224,9 +224,12 @@ def resolve_child_cmd(
         which_fn = get_facade_attr("_which_executable", _which_executable)
 
         def _facade_find_cached(v: str, env: Optional[Mapping[str, str]] = None) -> Optional[str]:
-            if find_fn is _find_cached_dc_entrypoint:
-                return _find_cached_dc_entrypoint(v, env=env)
-            return find_fn()
+            res: Any = (
+                _find_cached_dc_entrypoint(v, env=env)
+                if find_fn is _find_cached_dc_entrypoint
+                else find_fn()
+            )
+            return res if isinstance(res, str) else None
 
         return _common_resolve_child_argv(
             dc_version=ver,

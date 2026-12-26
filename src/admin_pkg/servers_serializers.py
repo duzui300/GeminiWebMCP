@@ -6,6 +6,7 @@ import re
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 import registry as mcp_registry
+from common.types import ApiErrorItem
 
 MASKED_ENV_PLACEHOLDER = "••••••••"
 ACCEPTED_MASKED_PLACEHOLDERS = frozenset({MASKED_ENV_PLACEHOLDER, "[MASKED]", "***"})
@@ -42,7 +43,7 @@ def parse_validation_errors(
     else:
         raw_messages = ()
 
-    structured: List[Dict[str, Any]] = []
+    structured: List[ApiErrorItem] = []
     for raw in raw_messages:
         msg = str(raw).strip()
         if not msg:
@@ -88,7 +89,7 @@ def parse_validation_errors(
             "code": code,
             "message": msg,
         })
-    return structured
+    return [dict(item) for item in structured]
 
 
 def _make_error_item(
@@ -220,9 +221,9 @@ def _registry_error_response(exc: Exception) -> Tuple[int, Dict[str, Any]]:
 def _build_registry_payload(
     snap: Optional[mcp_registry.RegistrySnapshot],
     *,
-    servers_map: Mapping[str, Dict[str, Any]],
+    servers_map: Mapping[str, Mapping[str, Any]],
     default_server: str,
-    bundles_map: Optional[Mapping[str, Dict[str, Any]]] = None,
+    bundles_map: Optional[Mapping[str, Mapping[str, Any]]] = None,
     aggregate_mode: Optional[str] = None,
 ) -> Dict[str, Any]:
     payload: Dict[str, Any] = {
@@ -233,6 +234,7 @@ def _build_registry_payload(
     effective_agg = aggregate_mode if aggregate_mode is not None else (snap.aggregate_mode if snap else None)
     if effective_agg is not None:
         payload["aggregate_mode"] = effective_agg
+    effective_bundles: Dict[str, Mapping[str, Any]]
     if bundles_map is not None:
         effective_bundles = dict(bundles_map)
     elif snap is not None and snap.bundles:
