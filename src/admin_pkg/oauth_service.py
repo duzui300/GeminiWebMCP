@@ -189,13 +189,37 @@ def build_sanitized_oauth_state_from_store(
     }
 
 
+def _proxy_auth_error_response(status: int, data: Any) -> Tuple[int, Dict[str, Any]]:
+    """Build structured 502 response when local Proxy rejects Admin's X-Bridge-Token."""
+    upstream_detail = ""
+    if isinstance(data, dict):
+        raw_detail = data.get("detail") or data.get("error_description") or data.get("error")
+        if isinstance(raw_detail, str):
+            upstream_detail = raw_detail.strip()
+    detail = (
+        f"Proxy rejected internal authentication (HTTP {status}): {upstream_detail}"
+        if upstream_detail
+        else f"Proxy rejected internal authentication (HTTP {status})."
+    )
+    return 502, {
+        "error": "proxy_auth_error",
+        "upstream_status": int(status),
+        "proxy_reachable": True,
+        "detail": detail,
+        "hint": (
+            "Verify MCP_BRIDGE_TOKEN or bridge_token parity between Proxy, Bridge, and Admin "
+            "(check Readiness & Doctor)."
+        ),
+    }
+
+
 def get_oauth_state(
     *,
     conf_dir: str,
     store_path: str,
     proxy_caller: ProxyCaller,
 ) -> Tuple[int, Dict[str, Any]]:
-    """Query live proxy for OAuth state, falling back to locked offline store.json."""
+    """Query live proxy for OAuth state, surfacing 401/403 auth errors and falling back offline."""
     status, data, err = proxy_caller("GET", "/internal/oauth/state")
     if err is None and status == 200 and isinstance(data, dict):
         return 200, {
@@ -205,6 +229,8 @@ def get_oauth_state(
             "source": "proxy",
             "proxy_reachable": True,
         }
+    if err is None and status in (401, 403):
+        return _proxy_auth_error_response(status, data)
     try:
         offline = build_sanitized_oauth_state_from_store(conf_dir, store_path)
     except Exception as exc:
@@ -212,6 +238,8 @@ def get_oauth_state(
     offline["proxy_reachable"] = False
     if err:
         offline["proxy_error"] = err
+    elif status is not None:
+        offline["proxy_error"] = f"HTTP {status}"
     return 200, offline
 
 
@@ -231,6 +259,8 @@ def pending_action(
             "error": "proxy_unreachable",
             "detail": f"Cannot {action} pending request while proxy is offline: {err}",
         }
+    if status in (401, 403):
+        return _proxy_auth_error_response(status, data)
     return status or 502, data if isinstance(data, dict) else {"error": "upstream_error"}
 
 
@@ -247,6 +277,8 @@ def revoke_client(
         "POST", f"/internal/oauth/clients/{safe_id}/revoke", body=b"{}"
     )
     if err is None and status is not None:
+        if status in (401, 403):
+            return _proxy_auth_error_response(status, data)
         payload = data if isinstance(data, dict) else {"ok": status == 200}
         if status == 200:
             payload["source"] = "proxy"
@@ -352,6 +384,8 @@ def revoke_tokens(
         "POST", "/internal/oauth/tokens/revoke", body=req_bytes
     )
     if call_err is None and status is not None:
+        if status in (401, 403):
+            return _proxy_auth_error_response(status, data)
         payload = data if isinstance(data, dict) else {"ok": status == 200}
         if status == 200:
             payload["source"] = "proxy"

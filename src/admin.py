@@ -13,10 +13,13 @@ Stdlib only (Python 3.9+). Zero third-party packages.
 from __future__ import annotations
 
 import argparse
+import http
 import http.server
+import ipaddress
 import json
 import os
 import secrets
+import socket
 import sys
 import threading
 import urllib.parse
@@ -75,9 +78,26 @@ DEFAULT_CONF_DIR = "~/.config/mcp-auth-proxy"
 SESSION_COOKIE_NAME = admin_auth.SESSION_COOKIE_NAME
 SESSION_TTL_SECONDS = admin_auth.SESSION_TTL_SECONDS
 MAX_REQUEST_BODY_BYTES = 1024 * 1024  # 1 MiB
+DEFAULT_CLIENT_SOCKET_TIMEOUT = 30.0
 MAX_MCP_TEST_BODY_BYTES = rpc_client.MAX_MCP_TEST_BODY_BYTES
 UPSTREAM_TIMEOUT_SECONDS = rpc_client.UPSTREAM_TIMEOUT_SECONDS
 MCP_TEST_STEP_TIMEOUT = rpc_client.MCP_TEST_STEP_TIMEOUT
+
+_HTTP_ERROR_MAP: Dict[int, Tuple[str, str, str]] = {
+    400: ("bad_request", "Malformed HTTP request.", "Check the request syntax and headers, then retry."),
+    401: ("unauthorized", "Authentication required.", "Sign in with the owner code and retry."),
+    403: ("forbidden", "Request forbidden by Admin security boundary.", "Verify Host, Origin, and CSRF headers."),
+    404: ("not_found", "Requested resource was not found.", "Verify the API path and retry."),
+    405: ("method_not_allowed", "HTTP method is not allowed for this endpoint.", "Use a supported HTTP method."),
+    413: ("payload_too_large", "Request body exceeds maximum allowed size.", "Reduce the request payload size and retry."),
+    414: ("uri_too_long", "Request URI exceeds maximum allowed length.", "Shorten the request URL and retry."),
+    429: ("too_many_requests", "Too many requests.", "Wait for the Retry-After interval before retrying."),
+    431: ("request_header_fields_too_large", "Request headers exceed maximum allowed size.", "Reduce header size and retry."),
+    500: ("internal_server_error", "Internal server error.", "Inspect Admin server logs and retry."),
+    501: ("not_implemented", "Unsupported HTTP method.", "Use a standard HTTP method (GET, POST, PUT, DELETE)."),
+    502: ("bad_gateway", "Upstream service returned an invalid response.", "Check Bridge and Proxy health."),
+    503: ("service_unavailable", "Service temporarily unavailable.", "Ensure dependent local services are running."),
+}
 
 MASKED_ENV_PLACEHOLDER = servers_service.MASKED_ENV_PLACEHOLDER
 _SECURITY_HEADERS = admin_auth.SECURITY_HEADERS
@@ -154,6 +174,26 @@ def _read_secret_file(path: str) -> str:
         return ""
 
 
+def _format_host_for_header(host: str) -> str:
+    h = (host or "").strip()
+    if ":" in h and not h.startswith("["):
+        return f"[{h}]"
+    return h
+
+
+def _resolve_client_socket_timeout(override: Optional[float]) -> float:
+    if override is not None:
+        return max(0.0, float(override))
+    raw = os.environ.get("MCP_CLIENT_TIMEOUT", "").strip()
+    if not raw:
+        return DEFAULT_CLIENT_SOCKET_TIMEOUT
+    try:
+        val = float(raw)
+        return val if val > 0 else DEFAULT_CLIENT_SOCKET_TIMEOUT
+    except ValueError:
+        return DEFAULT_CLIENT_SOCKET_TIMEOUT
+
+
 # ---------------------------------------------------------------------------
 # Admin Server
 # ---------------------------------------------------------------------------
@@ -171,10 +211,19 @@ class AdminServer(BoundedThreadingHTTPServer):
         public_host: Optional[str] = None,
         public_base_domain: Optional[str] = None,
         max_connections: int = 64,
+        client_socket_timeout: Optional[float] = None,
+        login_rate_limiter: Optional[admin_auth.LoginRateLimiter] = None,
     ) -> None:
         host = validate_bind_host(server_address[0])
         port = int(server_address[1])
         self.bind_host = host
+        try:
+            if ipaddress.ip_address(host).version == 6:
+                self.address_family = socket.AF_INET6
+            else:
+                self.address_family = socket.AF_INET
+        except ValueError:
+            self.address_family = socket.AF_INET
         self.conf_dir = resolve_conf_dir(conf_dir)
         self.bridge_port = (
             int(bridge_port)
@@ -206,10 +255,14 @@ class AdminServer(BoundedThreadingHTTPServer):
         )
         self.public_host_override = public_host
         self.public_base_domain_override = public_base_domain
+        self.client_socket_timeout = _resolve_client_socket_timeout(client_socket_timeout)
         self._ephemeral_cookie_secret = secrets.token_urlsafe(32)
         self._registry_lock = threading.RLock()
         self._diagnostics_lock = threading.Lock()
         self._diagnostics_cache: Dict[Any, Tuple[float, Dict[str, Any]]] = {}
+        self._login_rate_limiter = (
+            login_rate_limiter if login_rate_limiter is not None else admin_auth.LoginRateLimiter()
+        )
         super().__init__((host, port), AdminRequestHandler, max_connections=max_connections)
         self.bound_port = int(self.server_address[1])
 
@@ -221,6 +274,9 @@ class AdminServer(BoundedThreadingHTTPServer):
         return sec if sec else self._ephemeral_cookie_secret
 
     def get_bridge_token(self) -> str:
+        env_tok = os.environ.get("MCP_BRIDGE_TOKEN", "").strip()
+        if env_tok:
+            return env_tok
         return _read_secret_file(self.bridge_token_file)
 
     def get_master_bearer(self) -> str:
@@ -242,23 +298,65 @@ class AdminServer(BoundedThreadingHTTPServer):
             return env_domain
         return _read_secret_file(os.path.join(self.conf_dir, "public_base_domain")).lower().rstrip(".")
 
+    def _collect_registry_env_secrets(self) -> List[str]:
+        collected: List[str] = []
+        try:
+            snap = servers_service.load_registry_snapshot(self.registry_path)
+            for spec in snap.servers.values():
+                for val in spec.env.values():
+                    if isinstance(val, str) and len(val) >= 6:
+                        collected.append(val)
+        except Exception:
+            pass
+        return collected
+
+    def _collect_oauth_store_secrets(self) -> List[str]:
+        collected: List[str] = []
+        path = self.store_path()
+        if not os.path.exists(path):
+            return collected
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            return collected
+        if not isinstance(data, dict):
+            return collected
+        for bucket in ("access", "refresh", "codes"):
+            bmap = data.get(bucket)
+            if isinstance(bmap, dict):
+                for tok in bmap.keys():
+                    if isinstance(tok, str) and len(tok) >= 4:
+                        collected.append(tok)
+        clients = data.get("clients")
+        if isinstance(clients, dict):
+            for cli in clients.values():
+                if isinstance(cli, dict):
+                    sec = cli.get("secret")
+                    if isinstance(sec, str) and len(sec.strip()) >= 4:
+                        collected.append(sec.strip())
+        return collected
+
     def get_known_secrets(self) -> Tuple[str, ...]:
-        items = [
+        items: List[str] = [
             self.get_owner_code(),
             self.get_cookie_secret(),
             self.get_bridge_token(),
             self.get_master_bearer(),
         ]
-        return tuple(s for s in items if s)
+        items.extend(self._collect_registry_env_secrets())
+        items.extend(self._collect_oauth_store_secrets())
+        return tuple(dict.fromkeys(s for s in items if s))
 
     def store_path(self) -> str:
         return os.path.join(self.conf_dir, "store.json")
 
     def allowed_hosts(self) -> frozenset:
         p = self.bound_port
-        hosts = {f"127.0.0.1:{p}", f"localhost:{p}", f"[::1]:{p}"}
+        formatted_bind = _format_host_for_header(self.bind_host).lower()
+        hosts = {f"127.0.0.1:{p}", f"localhost:{p}", f"[::1]:{p}", f"{formatted_bind}:{p}"}
         if p == 80:
-            hosts.update({"127.0.0.1", "localhost", "[::1]"})
+            hosts.update({"127.0.0.1", "localhost", "[::1]", formatted_bind})
         return frozenset(hosts)
 
 
@@ -270,8 +368,93 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server: AdminServer
 
+    def setup(self) -> None:
+        super().setup()
+        timeout = float(getattr(self.server, "client_socket_timeout", DEFAULT_CLIENT_SOCKET_TIMEOUT))
+        if timeout > 0:
+            self.connection.settimeout(timeout)
+
     def log_message(self, format: str, *args: Any) -> None:
         return
+
+    def send_error(
+        self,
+        code: int,
+        message: Optional[str] = None,
+        explain: Optional[str] = None,
+    ) -> None:
+        """Emit structured JSON error responses with Admin security headers (never HTML)."""
+        try:
+            short_msg = message or http.HTTPStatus(code).phrase
+        except ValueError:
+            short_msg = "Error"
+        err_key, default_detail, default_hint = _HTTP_ERROR_MAP.get(
+            code,
+            ("http_error", short_msg, "Check the HTTP request and retry."),
+        )
+        detail = explain or message or default_detail
+        payload = {
+            "error": err_key,
+            "detail": detail,
+            "hint": default_hint,
+        }
+        body = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        self.close_connection = True
+        self._response_sent = True
+        if getattr(self, "request_version", "HTTP/0.9") == "HTTP/0.9":
+            self.request_version = "HTTP/1.1"
+        self.send_response(code, short_msg)
+        for k, v in _SECURITY_HEADERS:
+            self.send_header(k, v)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        if getattr(self, "command", "") != "HEAD" and code >= 200 and code not in (204, 304):
+            self.wfile.write(body)
+
+    def _validate_body_framing(self) -> Tuple[Optional[int], Optional[Tuple[int, str]]]:
+        """Validate HTTP/1.1 Transfer-Encoding and Content-Length headers strictly."""
+        if self.headers is None:
+            return 0, None
+        te_vals = self.headers.get_all("Transfer-Encoding") or []
+        cl_vals = self.headers.get_all("Content-Length") or []
+        if te_vals:
+            if cl_vals:
+                return None, (400, "invalid_framing")
+            return None, (400, "unsupported_transfer_encoding")
+        if len(cl_vals) > 1:
+            return None, (400, "invalid_content_length")
+        if len(cl_vals) == 1:
+            raw_cl = (cl_vals[0] or "").strip()
+            if not (raw_cl.isascii() and raw_cl.isdigit()) or len(raw_cl) > 16:
+                return None, (400, "invalid_content_length")
+            length = int(raw_cl)
+            if length > MAX_REQUEST_BODY_BYTES:
+                return None, (413, "payload_too_large")
+            return length, None
+        return 0, None
+
+    def _prepare_connection_for_response(self, status: int) -> None:
+        """Prevent HTTP/1.1 keep-alive desync when a request body has not been consumed."""
+        if getattr(self, "_body_consumed", False):
+            return
+        length, err = self._validate_body_framing()
+        if err is not None:
+            self.close_connection = True
+            return
+        if length is not None and length > 0:
+            if status >= 400:
+                self.close_connection = True
+                return
+            try:
+                drained = self.rfile.read(length)
+                if len(drained) != length:
+                    self.close_connection = True
+                else:
+                    self._body_consumed = True
+            except OSError:
+                self.close_connection = True
 
     def _send_bytes(
         self,
@@ -280,23 +463,34 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
         content_type: str,
         extra_headers: Optional[Sequence[Tuple[str, str]]] = None,
     ) -> None:
+        self._prepare_connection_for_response(status)
+        self._response_sent = True
         self.send_response(status)
         for k, v in _SECURITY_HEADERS:
             self.send_header(k, v)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
+        has_conn_hdr = False
         if extra_headers:
             for k, v in extra_headers:
+                if k.lower() == "connection":
+                    has_conn_hdr = True
                 self.send_header(k, v)
+        if self.close_connection and not has_conn_hdr:
+            self.send_header("Connection", "close")
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
 
     def _send_no_content(self) -> None:
+        self._prepare_connection_for_response(204)
+        self._response_sent = True
         self.send_response(204)
         for k, v in _SECURITY_HEADERS:
             self.send_header(k, v)
         self.send_header("Content-Length", "0")
+        if self.close_connection:
+            self.send_header("Connection", "close")
         self.end_headers()
 
     def _send_json(
@@ -309,20 +503,18 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
         self._send_bytes(status, body, "application/json; charset=utf-8", extra_headers=extra_headers)
 
     def _read_json_body(self) -> Tuple[Optional[Any], Optional[Tuple[int, str]]]:
-        raw_len = self.headers.get("Content-Length")
-        if raw_len is None or not raw_len.strip():
-            return {}, None
-        try:
-            length = int(raw_len.strip())
-        except ValueError:
-            return None, (400, "invalid_content_length")
-        if length < 0:
-            return None, (400, "invalid_content_length")
-        if length > MAX_REQUEST_BODY_BYTES:
-            return None, (413, "payload_too_large")
+        length, framing_err = self._validate_body_framing()
+        if framing_err is not None or length is None:
+            self.close_connection = True
+            return None, framing_err or (400, "invalid_content_length")
         if length == 0:
+            self._body_consumed = True
             return {}, None
         raw = self.rfile.read(length)
+        if len(raw) != length:
+            self.close_connection = True
+            return None, (400, "incomplete_body")
+        self._body_consumed = True
         try:
             return json.loads(raw.decode("utf-8")), None
         except (ValueError, UnicodeDecodeError):
@@ -357,11 +549,39 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
     def do_PATCH(self) -> None: self._dispatch()
 
     def _dispatch(self) -> None:
+        self._body_consumed = False
+        self._response_sent = False
+        try:
+            self._dispatch_inner()
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, socket.timeout):
+            self.close_connection = True
+        except Exception:
+            self.close_connection = True
+            if not getattr(self, "_response_sent", False):
+                try:
+                    self._send_json(
+                        500,
+                        {
+                            "error": "internal_server_error",
+                            "detail": "An unexpected internal error occurred.",
+                            "hint": "Inspect the Admin server logs and retry.",
+                        },
+                    )
+                except OSError:
+                    pass
+
+    def _dispatch_inner(self) -> None:
         err = admin_auth.validate_request_boundary(
             self.command, self.headers, self.server.allowed_hosts()
         )
         if err is not None:
             return self._send_json(err[0], {"error": err[1]})
+
+        _, framing_err = self._validate_body_framing()
+        if framing_err is not None:
+            self.close_connection = True
+            return self._send_json(framing_err[0], {"error": framing_err[1]})
+
         try:
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
@@ -383,13 +603,14 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
         if path == "/api/health":
             if self.command not in ("GET", "HEAD"):
                 return self._send_json(405, {"error": "method_not_allowed"})
+            formatted_bind = _format_host_for_header(self.server.bind_host)
             return self._send_json(
                 200,
                 {
                     "ok": True,
                     "status": "ok",
                     "service": "admin",
-                    "admin_bind": f"{self.server.bind_host}:{self.server.bound_port}",
+                    "admin_bind": f"{formatted_bind}:{self.server.bound_port}",
                     "bridge_port": self.server.bridge_port,
                     "proxy_port": self.server.proxy_port,
                     "owner_code_configured": bool(self.server.get_owner_code()),
@@ -433,12 +654,28 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
         if path == "/api/auth/login":
             if self.command != "POST":
                 return self._send_json(405, {"error": "method_not_allowed"})
+            client_key = str(self.client_address[0]) if self.client_address else "local"
+            retry_after = self.server._login_rate_limiter.check(client_key)
+            if retry_after is not None:
+                return self._send_json(
+                    429,
+                    {
+                        "error": "too_many_requests",
+                        "detail": f"Too many failed login attempts. Retry after {retry_after} seconds.",
+                        "retry_after": retry_after,
+                    },
+                    extra_headers=[("Retry-After", str(retry_after))],
+                )
             body, err = self._read_json_body()
             if err is not None:
                 return self._send_json(err[0], {"error": err[1]})
             status, payload, hdrs = admin_auth.build_login_response(
                 body, self.server.get_owner_code(), self.server.get_cookie_secret()
             )
+            if status == 200:
+                self.server._login_rate_limiter.record_success(client_key)
+            elif status == 401:
+                self.server._login_rate_limiter.record_failure(client_key)
             return self._send_json(status, payload, extra_headers=hdrs)
 
         if self.command != "POST":
@@ -559,24 +796,20 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
                     lambda b: servers_service.create_server(b, **self._server_kwargs())
                 )
             return self._send_json(405, {"error": "method_not_allowed"})
-        if parts == ["api", "servers", "validate"]:
-            if self.command != "POST":
-                return self._send_json(405, {"error": "method_not_allowed"})
+        if self.command == "POST" and parts == ["api", "servers", "validate"]:
             return self._route_with_body(lambda b: servers_service.validate_server(
                 b,
                 registry_path=self.server.registry_path,
                 registry_lock=self.server._registry_lock,
             ))
-        if parts == ["api", "servers", "import"]:
-            if self.command != "POST":
-                return self._send_json(405, {"error": "method_not_allowed"})
+        if self.command == "POST" and parts == ["api", "servers", "import"]:
             return self._route_with_body(lambda b: servers_service.import_servers(
                 b,
                 registry_path=self.server.registry_path,
                 registry_lock=self.server._registry_lock,
                 bridge_caller=self._bridge_call,
             ))
-        if parts == ["api", "servers", "reload"]:
+        if self.command == "POST" and parts == ["api", "servers", "reload"]:
             return self._route_method("POST", lambda: servers_service.reload_servers(self._bridge_call))
         if len(parts) == 4 and parts[3] == "snippets":
             if self.command != "GET":
@@ -816,8 +1049,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"Error binding admin server: {exc}", file=sys.stderr)
         return 1
 
+    formatted_bind = _format_host_for_header(httpd.bind_host)
     print(
-        f"Astrolabe Local Admin GUI listening on http://{httpd.bind_host}:{httpd.bound_port} "
+        f"Astrolabe Local Admin GUI listening on http://{formatted_bind}:{httpd.bound_port} "
         f"(bridge=127.0.0.1:{httpd.bridge_port}, proxy=127.0.0.1:{httpd.proxy_port})",
         flush=True,
     )

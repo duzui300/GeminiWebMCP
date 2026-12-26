@@ -44,7 +44,7 @@ def _resolve_overview_oauth(
     proxy_port: int,
     proxy_caller: ServiceCaller,
     http_request: LoopbackRequestFn = loopback_http_request,
-) -> Tuple[bool, str, int, int, int, Optional[float], int]:
+) -> Tuple[bool, str, int, int, int, Optional[float], int, Optional[str]]:
     p_status, p_data, p_err = proxy_caller("GET", "/internal/oauth/state")
     proxy_reachable = p_err is None and p_status == 200 and isinstance(p_data, dict)
     if proxy_reachable and isinstance(p_data, dict):
@@ -60,12 +60,18 @@ def _resolve_overview_oauth(
             len(p_data.get("tokens", [])),
             earliest_exp,
             pending_ttl,
+            None,
         )
 
-    # Check plain /healthz to distinguish unreachable vs auth mismatch
-    hz_status, _, _, hz_err = http_request(proxy_port, "GET", "/healthz", timeout=2.0)
-    if hz_err is None and hz_status == 200:
+    proxy_auth_error: Optional[str] = None
+    if p_err is None and p_status in (401, 403):
         proxy_reachable = True
+        proxy_auth_error = f"Proxy rejected internal authentication (HTTP {p_status})."
+    else:
+        # Check plain /healthz to distinguish unreachable vs auth mismatch
+        hz_status, _, _, hz_err = http_request(proxy_port, "GET", "/healthz", timeout=2.0)
+        if hz_err is None and hz_status == 200:
+            proxy_reachable = True
 
     pending_count = 0
     clients_count = 0
@@ -89,6 +95,7 @@ def _resolve_overview_oauth(
         tokens_count,
         earliest_exp,
         pending_ttl,
+        proxy_auth_error,
     )
 
 
@@ -161,6 +168,7 @@ def get_overview(
         tokens_count,
         earliest_pending_expires_at,
         pending_ttl_seconds,
+        proxy_auth_error,
     ) = _resolve_overview_oauth(
         conf_dir=conf_dir,
         store_path=store_path,
@@ -183,11 +191,23 @@ def get_overview(
     clean_host = str(public_host or "").strip().lower().rstrip(".")
     clean_base = str(public_base_domain or "").strip().lower().rstrip(".")
     aggregated_url = f"https://{clean_host}/mcp" if clean_host else f"http://127.0.0.1:{proxy_port}/mcp"
+    formatted_bind = f"[{bind_host}]" if ":" in bind_host and not bind_host.startswith("[") else bind_host
+
+    oauth_summary: Dict[str, Any] = {
+        "source": oauth_source,
+        "pending_count": pending_count,
+        "clients_count": clients_count,
+        "tokens_count": tokens_count,
+        "earliest_pending_expires_at": earliest_pending_expires_at,
+        "pending_ttl_seconds": pending_ttl_seconds,
+    }
+    if proxy_auth_error:
+        oauth_summary["proxy_auth_error"] = proxy_auth_error
 
     return 200, {
         "epoch": int(time.time()),
         "isolation": {
-            "admin_bind": f"{bind_host}:{bound_port}",
+            "admin_bind": f"{formatted_bind}:{bound_port}",
             "bridge_bind": f"127.0.0.1:{bridge_port}",
             "proxy_bind": f"127.0.0.1:{proxy_port}",
             "public_host": public_host,
@@ -198,14 +218,7 @@ def get_overview(
         },
         "bridge": bridge_health,
         "bridge_error": b_err if not bridge_reachable else None,
-        "oauth": {
-            "source": oauth_source,
-            "pending_count": pending_count,
-            "clients_count": clients_count,
-            "tokens_count": tokens_count,
-            "earliest_pending_expires_at": earliest_pending_expires_at,
-            "pending_ttl_seconds": pending_ttl_seconds,
-        },
+        "oauth": oauth_summary,
         "default_server": default_server,
         "aggregate_mode": aggregate_mode,
         "aggregated_url": aggregated_url,
