@@ -445,19 +445,20 @@ class MCPChildWorker:
                 {"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": init_params},
                 timeout=self._effective_init_timeout(),
             )
-            if self._stopping or "result" not in resp:
+            raw_result = resp.get("result")
+            if self._stopping or not isinstance(raw_result, dict):
                 raise RuntimeError(
                     "bridge is shutting down" if self._stopping else f"child initialize failed: {resp}"
                 )
+            init_res: Dict[str, Any] = raw_result
             self._write_line(proc, {"jsonrpc": "2.0", "method": "notifications/initialized"})
             with self._pending_lock:
                 if self._stopping:
                     raise RuntimeError("bridge is shutting down")
                 if self._proc is not proc or proc.poll() is not None:
                     raise RuntimeError("child exited during initialize")
-                self._init_result = resp["result"]
+                self._init_result = init_res
                 self._last_rpc_at = time.monotonic()
-                init_res = self._init_result
         except Exception:
             _kill_proc_tree(proc)
             self._fail_proc_pending(proc, "child initialize failed")
