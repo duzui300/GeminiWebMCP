@@ -8,6 +8,8 @@ import {
   showGeminiConflictWarning,
   copyTextWithToast,
   setServersReloadCallback,
+  setReloadBannerCallback,
+  setServerEditCallback,
 } from "./connect.js";
 
 const SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
@@ -21,6 +23,15 @@ let importDebounceTimer = null;
 let preflightDebounceTimer = null;
 
 setServersReloadCallback(loadServers);
+setReloadBannerCallback(showReloadBanner);
+setServerEditCallback((srv) => {
+  populateServerForm(srv);
+  const aliasInput = $("srv-host-alias");
+  if (aliasInput) {
+    aliasInput.focus();
+    aliasInput.scrollIntoView({ behavior: "smooth", block: "center" });
+  }
+});
 
 export async function loadServers() {
   const res = await apiFetch("/api/servers");
@@ -165,6 +176,8 @@ const FIELD_MAP = {
   "tools.allow": { input: "srv-include-tools", err: "err-srv-include-tools" },
   exclude_tools: { input: "srv-exclude-tools", err: "err-srv-exclude-tools" },
   "tools.deny": { input: "srv-exclude-tools", err: "err-srv-exclude-tools" },
+  scopes: { input: "srv-scopes", err: "err-srv-scopes" },
+  "auth.scopes": { input: "srv-scopes", err: "err-srv-scopes" },
 };
 
 function clearFieldErrors() {
@@ -285,6 +298,8 @@ function collectServerFormPayload() {
   const tool_prefix = $("srv-tool-prefix").value.trim() || null;
   const include_tools = $("srv-include-tools").value.split("\n").map((s) => s.trim()).filter(Boolean);
   const exclude_tools = $("srv-exclude-tools").value.split("\n").map((s) => s.trim()).filter(Boolean);
+  const rawScopes = $("srv-scopes") ? $("srv-scopes").value.trim() : "";
+  const scopes = rawScopes ? rawScopes.split(/[\s,]+/).map((s) => s.trim()).filter(Boolean) : [];
   const enabled = $("srv-enabled").checked;
   const is_default = $("srv-default").checked;
 
@@ -293,11 +308,16 @@ function collectServerFormPayload() {
     const k = row.querySelector(".env-key-input").value.trim();
     const v = row.querySelector(".env-val-input").value;
     if (!k) return;
+    const origKey = (row.dataset.originalKey || "").trim();
     const keep = row.dataset.maskedExisting === "1" && v === MASKED_PLACEHOLDER;
-    env_entries.push({ key: k, value: v, keep });
+    const entry = { key: k, value: v, keep };
+    if (keep && origKey && origKey !== k) {
+      entry.original_key = origKey;
+    }
+    env_entries.push(entry);
   });
 
-  return {
+  const payload = {
     id,
     command,
     args,
@@ -316,6 +336,10 @@ function collectServerFormPayload() {
     env_entries,
     is_edit: Boolean(state.editingServerId),
   };
+  if (scopes.length > 0) {
+    payload.scopes = scopes;
+  }
+  return payload;
 }
 
 function validateServerFormClientSide(payload) {
@@ -369,6 +393,7 @@ export function addEnvRow(key = "", value = "", isMaskedExisting = false) {
   const row = document.createElement("div");
   row.className = "env-row";
   row.dataset.maskedExisting = isMaskedExisting ? "1" : "0";
+  row.dataset.originalKey = isMaskedExisting ? String(key || "") : "";
 
   const kInput = document.createElement("input");
   kInput.type = "text";
@@ -424,6 +449,9 @@ export function populateServerForm(srv) {
   $("srv-tool-prefix").value = srv.tool_prefix || "";
   $("srv-include-tools").value = (srv.include_tools || []).join("\n");
   $("srv-exclude-tools").value = (srv.exclude_tools || []).join("\n");
+  if ($("srv-scopes")) {
+    $("srv-scopes").value = Array.isArray(srv.scopes) ? srv.scopes.join(", ") : "";
+  }
   $("srv-enabled").checked = srv.enabled !== false;
   $("srv-default").checked = Boolean(srv.is_default);
 
@@ -452,6 +480,7 @@ export function resetServerForm() {
   $("srv-tool-prefix").value = "";
   $("srv-include-tools").value = "";
   $("srv-exclude-tools").value = "";
+  if ($("srv-scopes")) $("srv-scopes").value = "";
   $("srv-enabled").checked = true;
   $("srv-default").checked = false;
   $("env-rows").textContent = "";
@@ -492,6 +521,9 @@ export async function saveServerForm(evt) {
     renderPreflightWarnings(res.data.warnings || []);
     showReloadBanner(res.data.reload, isEdit ? `Updated /mcp/${payload.id}` : `Created /mcp/${payload.id}`);
     showToast(isEdit ? `Server ${payload.id} saved` : `Server ${payload.id} created`);
+    if (!isEdit && res.data.server) {
+      populateServerForm(res.data.server);
+    }
     await Promise.all([loadServers(), loadOverview()]);
   } else {
     const errs = (res.data && Array.isArray(res.data.errors)) ? res.data.errors : [];
@@ -557,6 +589,7 @@ function renderImportDiffPreview(d) {
   const overwritten = d.overwritten || [];
   const removed = d.removed || [];
   const unchanged = d.unchanged || [];
+  const droppedBundles = d.dropped_bundles || [];
   const renamed = d.renamed_ids || {};
   const warnings = d.warnings || [];
 
@@ -614,6 +647,12 @@ function renderImportDiffPreview(d) {
   if (removed.length > 0) {
     appendRow("is-removed", `REMOVED (${removed.length}): ${removed.join(", ")}`, `-${removed.length}`);
   }
+  if (droppedBundles.length > 0) {
+    const dbDesc = droppedBundles
+      .map((b) => (typeof b === "string" ? b : `${b.id}${b.reason ? ` (${b.reason})` : ""}`))
+      .join(", ");
+    appendRow("is-removed", `DROPPED BUNDLES (${droppedBundles.length}): ${dbDesc}`, `-${droppedBundles.length} BUNDLE${droppedBundles.length === 1 ? "" : "S"}`);
+  }
   if (rowsWrap.children.length === 0) {
     const empty = document.createElement("div");
     empty.className = "empty-cell";
@@ -637,12 +676,21 @@ function renderImportDiffPreview(d) {
     warnSec.classList.add("hidden");
   }
 
-  // 4. Inline Eclipse-Red Replace Confirmation Guard
+  // 4. Inline Eclipse-Red Confirmation Guard (replace removals or dropped virtual bundles)
   const guard = $("import-replace-guard");
   const mode = $("import-mode").value;
-  if (mode === "replace" && removed.length > 0) {
-    $("import-replace-guard-text").textContent =
-      `Confirm replacing entire registry and removing ${removed.length} existing server${removed.length === 1 ? "" : "s"} (${removed.join(", ")})`;
+  const needsReplaceConfirm = mode === "replace" && removed.length > 0;
+  const needsBundleConfirm = droppedBundles.length > 0;
+  if (needsReplaceConfirm || needsBundleConfirm) {
+    const parts = [];
+    if (needsReplaceConfirm) {
+      parts.push(`removing ${removed.length} existing server${removed.length === 1 ? "" : "s"} (${removed.join(", ")})`);
+    }
+    if (needsBundleConfirm) {
+      const bIds = droppedBundles.map((b) => (typeof b === "string" ? b : b.id)).join(", ");
+      parts.push(`dropping ${droppedBundles.length} virtual bundle${droppedBundles.length === 1 ? "" : "s"} (${bIds})`);
+    }
+    $("import-replace-guard-text").textContent = `Confirm ${parts.join(" and ")}`;
     guard.classList.remove("hidden");
     $("btn-import-confirm-apply").disabled = !$("import-confirm-replace").checked;
   } else {
@@ -725,15 +773,12 @@ export async function runImport(dryRun, { forceConfirmReplace = false } = {}) {
 
   const mode = $("import-mode").value;
   const confirmChecked = forceConfirmReplace || $("import-confirm-replace").checked;
+  const lastRemoved = (state.importLastPreview && state.importLastPreview.removed) || [];
+  const lastDroppedBundles = (state.importLastPreview && state.importLastPreview.dropped_bundles) || [];
+  const needsConfirm = (mode === "replace" && lastRemoved.length > 0) || lastDroppedBundles.length > 0;
 
-  // If applying replace mode with known removals and operator hasn't confirmed yet, reveal guard first
-  if (
-    !dryRun &&
-    mode === "replace" &&
-    !confirmChecked &&
-    state.importLastPreview &&
-    (state.importLastPreview.removed || []).length > 0
-  ) {
+  // If applying with known removals or dropped bundles and operator hasn't confirmed yet, reveal guard first
+  if (!dryRun && !confirmChecked && needsConfirm) {
     $("import-replace-guard").classList.remove("hidden");
     $("import-confirm-replace").focus();
     return;
@@ -744,7 +789,7 @@ export async function runImport(dryRun, { forceConfirmReplace = false } = {}) {
     mode,
     dry_run: dryRun,
   };
-  if (!dryRun && mode === "replace" && confirmChecked) {
+  if (!dryRun && confirmChecked) {
     body.confirm_replace = true;
   }
 

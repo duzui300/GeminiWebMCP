@@ -36,7 +36,35 @@ export function updateTesterEndpointPreview() {
   const path = state.selectedServerId === "__aggregate__"
     ? "/mcp"
     : `/mcp/${state.selectedServerId}`;
-  $("tester-endpoint-preview").textContent = `${bind}${path}`;
+  const preview = $("tester-endpoint-preview");
+  if (preview) preview.textContent = `${bind}${path}`;
+}
+
+export function resetTesterServerState() {
+  state.discoveredTools = [];
+  state.testerArgsDirty = false;
+  const countEl = $("tester-tools-count");
+  if (countEl) countEl.textContent = "0 tools discovered";
+  const sel = $("tester-tool-select");
+  if (sel) {
+    sel.textContent = "";
+    const opt = document.createElement("option");
+    opt.value = "";
+    opt.textContent = "-- Run Smoke Test to discover tools --";
+    sel.appendChild(opt);
+    sel.value = "";
+  }
+  const schemaBox = $("tester-tool-schema");
+  if (schemaBox) {
+    schemaBox.textContent = "";
+    schemaBox.classList.add("hidden");
+  }
+  const resetBtn = $("btn-reset-tool-args");
+  if (resetBtn) resetBtn.classList.add("hidden");
+  const argsEl = $("tester-tool-args");
+  if (argsEl) argsEl.value = "{}";
+  const confirmEl = $("tester-confirm-call");
+  if (confirmEl) confirmEl.checked = false;
 }
 
 function defaultValueForSchema(propSchema, depth = 0) {
@@ -93,6 +121,10 @@ export function renderSelectedToolSchema({ forceTemplate = false } = {}) {
   if (!tool) {
     box.classList.add("hidden");
     if (resetBtn) resetBtn.classList.add("hidden");
+    if (argsEl && forceTemplate) {
+      argsEl.value = "{}";
+      state.testerArgsDirty = false;
+    }
     return;
   }
 
@@ -180,14 +212,18 @@ function renderHintBanner(hintText) {
   banner.classList.remove("hidden");
 }
 
-function buildCurlCommandForSelectedStep() {
-  const res = state.testResult;
-  if (!res || !Array.isArray(res.steps) || !res.steps[state.selectedStepIdx]) return "";
-  const step = res.steps[state.selectedStepIdx];
+export function buildCurlCommandForSelectedStep(
+  result = state.testResult,
+  stepIdx = state.selectedStepIdx
+) {
+  const res = result;
+  if (!res || !Array.isArray(res.steps) || !res.steps[stepIdx]) return "";
+  const step = res.steps[stepIdx];
   const method = step.method || "POST";
   const endpoint = res.endpoint || `http://127.0.0.1:8010${step.path || "/mcp"}`;
   const parts = [`curl -i -X ${method} '${endpoint}'`];
   const hdrs = step.request_headers || {};
+  let replacedClosedSession = false;
   Object.keys(hdrs).forEach((k) => {
     const low = k.toLowerCase();
     let val = hdrs[k];
@@ -195,6 +231,9 @@ function buildCurlCommandForSelectedStep() {
       val = "Bearer <ACCESS_TOKEN>";
     } else if (low === "x-bridge-token") {
       val = "<BRIDGE_TOKEN>";
+    } else if (low === "mcp-session-id" && res.session_cleaned === true) {
+      val = "<MCP_SESSION_ID>";
+      replacedClosedSession = true;
     }
     const safeVal = String(val).replace(/'/g, "'\\''");
     parts.push(`  -H '${k}: ${safeVal}'`);
@@ -203,7 +242,14 @@ function buildCurlCommandForSelectedStep() {
     const jsonBody = JSON.stringify(step.request_body).replace(/'/g, "'\\''");
     parts.push(`  -d '${jsonBody}'`);
   }
-  return parts.join(" \\\n");
+  const cmd = parts.join(" \\\n");
+  if (replacedClosedSession) {
+    return (
+      "# Note: The test session was closed via DELETE. Run initialize first and replace <MCP_SESSION_ID> with the live Mcp-Session-Id response header.\n" +
+      cmd
+    );
+  }
+  return cmd;
 }
 
 export async function runEndpointTest(withToolCall) {
@@ -249,8 +295,16 @@ export async function runEndpointTest(withToolCall) {
       return;
     }
     state.testResult = res.data;
-    const firstFailIdx = (res.data.steps || []).findIndex((s) => !s.ok);
-    state.selectedStepIdx = firstFailIdx >= 0 ? firstFailIdx : 0;
+    const steps = res.data.steps || [];
+    const firstFailIdx = steps.findIndex((s) => !s.ok);
+    if (firstFailIdx >= 0) {
+      state.selectedStepIdx = firstFailIdx;
+    } else if (withToolCall) {
+      const callIdx = steps.findIndex((s) => String(s.step || "").startsWith("tools/call"));
+      state.selectedStepIdx = callIdx >= 0 ? callIdx : 0;
+    } else {
+      state.selectedStepIdx = 0;
+    }
     renderTestResult(res.data);
     if (res.data.ok) {
       showToast("MCP diagnostic succeeded");
@@ -290,7 +344,7 @@ export function renderTestResult(result) {
       sel.value = prevTool;
     }
   }
-  renderSelectedToolSchema({ forceTemplate: false });
+  renderSelectedToolSchema({ forceTemplate: sel.value !== prevTool });
 
   $("tester-cleanup-badge").classList.toggle("hidden", !result.session_cleaned);
 
@@ -359,7 +413,8 @@ export function initTesterListeners() {
   const toolSelect = $("tester-tool-select");
   if (toolSelect) {
     toolSelect.addEventListener("change", () => {
-      renderSelectedToolSchema({ forceTemplate: false });
+      state.testerArgsDirty = false;
+      renderSelectedToolSchema({ forceTemplate: true });
     });
   }
   const argsEl = $("tester-tool-args");

@@ -1,5 +1,5 @@
 import { state, $ } from "./state.js";
-import { apiFetch, showToast, armOrConfirmAction } from "./api.js";
+import { apiFetch, showToast, armOrConfirmAction, disarmButton } from "./api.js";
 import { loadOverview } from "./overview.js";
 
 export async function loadOAuthState() {
@@ -265,57 +265,124 @@ export function renderOAuthState(data) {
     syncPendingCountdownTimer(true);
   }
 
-  // Registered Clients
+  // Registered Clients (keyed reconciliation by client_id)
   const cTbody = $("oauth-clients-tbody");
-  cTbody.textContent = "";
   if (clients.length === 0) {
-    const tr = document.createElement("tr");
-    const td = document.createElement("td");
-    td.colSpan = 5;
-    td.className = "empty-cell";
-    td.textContent = "No registered OAuth clients.";
-    tr.appendChild(td);
-    cTbody.appendChild(tr);
-  } else {
-    clients.forEach((cli) => {
+    Array.from(cTbody.querySelectorAll("tr[data-client-id] button")).forEach((btn) => disarmButton(btn));
+    const hasOnlyEmpty = cTbody.children.length === 1 && cTbody.firstElementChild.dataset.emptyRow === "1";
+    if (!hasOnlyEmpty) {
+      cTbody.textContent = "";
       const tr = document.createElement("tr");
+      tr.dataset.emptyRow = "1";
+      const td = document.createElement("td");
+      td.colSpan = 5;
+      td.className = "empty-cell";
+      td.textContent = "No registered OAuth clients.";
+      tr.appendChild(td);
+      cTbody.appendChild(tr);
+    }
+  } else {
+    Array.from(cTbody.children).forEach((child) => {
+      if (!child.dataset || !child.dataset.clientId) child.remove();
+    });
+    const existingClientRows = new Map();
+    Array.from(cTbody.children).forEach((tr) => {
+      if (tr.dataset && tr.dataset.clientId) {
+        existingClientRows.set(tr.dataset.clientId, tr);
+      }
+    });
+    const activeClientIds = new Set();
+    clients.forEach((cli, idx) => {
+      const cid = String(cli.client_id || "");
+      activeClientIds.add(cid);
+      let tr = existingClientRows.get(cid);
+      if (!tr) {
+        tr = document.createElement("tr");
+        tr.dataset.clientId = cid;
+        for (let i = 0; i < 4; i++) {
+          tr.appendChild(document.createElement("td"));
+        }
+        const actTd = document.createElement("td");
+        const revBtn = document.createElement("button");
+        revBtn.type = "button";
+        revBtn.className = "btn btn-eclipse-sm mono";
+        revBtn.textContent = "Revoke Client";
+        revBtn.addEventListener("click", () => revokeClient(cid, revBtn));
+        actTd.appendChild(revBtn);
+        tr.appendChild(actTd);
+        const refNode = cTbody.children[idx] || null;
+        cTbody.insertBefore(tr, refNode);
+      }
       const vals = [
         `${cli.client_name || "Unnamed"} (${cli.client_id})`,
         cli.auth_method || "—",
         cli.has_secret ? "CONFIGURED" : "PUBLIC",
         (cli.redirect_uris || []).join(", ") || "—",
       ];
-      vals.forEach((v) => {
-        const td = document.createElement("td");
-        td.textContent = v;
-        tr.appendChild(td);
+      vals.forEach((v, cellIdx) => {
+        const td = tr.children[cellIdx];
+        if (td && td.textContent !== v) {
+          td.textContent = v;
+        }
       });
-      const actTd = document.createElement("td");
-      const revBtn = document.createElement("button");
-      revBtn.type = "button";
-      revBtn.className = "btn btn-eclipse-sm mono";
-      revBtn.textContent = "Revoke Client";
-      revBtn.addEventListener("click", () => revokeClient(cli.client_id, revBtn));
-      actTd.appendChild(revBtn);
-      tr.appendChild(actTd);
-      cTbody.appendChild(tr);
+    });
+    existingClientRows.forEach((tr, cid) => {
+      if (!activeClientIds.has(cid)) {
+        const btn = tr.querySelector("button");
+        if (btn) disarmButton(btn);
+        tr.remove();
+      }
     });
   }
 
-  // Active Tokens
+  // Active Tokens (keyed reconciliation by token_id)
   const tTbody = $("oauth-tokens-tbody");
-  tTbody.textContent = "";
   if (tokens.length === 0) {
-    const tr = document.createElement("tr");
-    const td = document.createElement("td");
-    td.colSpan = 7;
-    td.className = "empty-cell";
-    td.textContent = "No active access or refresh tokens.";
-    tr.appendChild(td);
-    tTbody.appendChild(tr);
-  } else {
-    tokens.forEach((tok) => {
+    Array.from(tTbody.querySelectorAll("tr[data-token-id] button")).forEach((btn) => disarmButton(btn));
+    const hasOnlyEmpty = tTbody.children.length === 1 && tTbody.firstElementChild.dataset.emptyRow === "1";
+    if (!hasOnlyEmpty) {
+      tTbody.textContent = "";
       const tr = document.createElement("tr");
+      tr.dataset.emptyRow = "1";
+      const td = document.createElement("td");
+      td.colSpan = 7;
+      td.className = "empty-cell";
+      td.textContent = "No active access or refresh tokens.";
+      tr.appendChild(td);
+      tTbody.appendChild(tr);
+    }
+  } else {
+    Array.from(tTbody.children).forEach((child) => {
+      if (!child.dataset || !child.dataset.tokenId) child.remove();
+    });
+    const existingTokenRows = new Map();
+    Array.from(tTbody.children).forEach((tr) => {
+      if (tr.dataset && tr.dataset.tokenId) {
+        existingTokenRows.set(tr.dataset.tokenId, tr);
+      }
+    });
+    const activeTokenIds = new Set();
+    tokens.forEach((tok, idx) => {
+      const tid = String(tok.token_id || "");
+      activeTokenIds.add(tid);
+      let tr = existingTokenRows.get(tid);
+      if (!tr) {
+        tr = document.createElement("tr");
+        tr.dataset.tokenId = tid;
+        for (let i = 0; i < 6; i++) {
+          tr.appendChild(document.createElement("td"));
+        }
+        const actTd = document.createElement("td");
+        const revBtn = document.createElement("button");
+        revBtn.type = "button";
+        revBtn.className = "btn btn-eclipse-sm mono";
+        revBtn.textContent = "Revoke";
+        revBtn.addEventListener("click", () => revokeSingleToken(tid, revBtn));
+        actTd.appendChild(revBtn);
+        tr.appendChild(actTd);
+        const refNode = tTbody.children[idx] || null;
+        tTbody.insertBefore(tr, refNode);
+      }
       const expiryLabel = tok.non_expiring ? "NON-EXPIRING" : formatRemaining(tok.expires_at);
       const vals = [
         tok.token_preview || "***",
@@ -325,27 +392,29 @@ export function renderOAuthState(data) {
         tok.scope || "—",
         expiryLabel,
       ];
-      vals.forEach((v, idx) => {
-        const td = document.createElement("td");
-        if (idx === 5 && tok.non_expiring) {
-          const pill = document.createElement("span");
-          pill.className = "state-pill is-busy";
-          pill.textContent = "NON-EXPIRING";
-          td.appendChild(pill);
-        } else {
+      vals.forEach((v, cellIdx) => {
+        const td = tr.children[cellIdx];
+        if (!td) return;
+        if (cellIdx === 5 && tok.non_expiring) {
+          const existingPill = td.querySelector(".state-pill");
+          if (!existingPill || existingPill.textContent !== "NON-EXPIRING") {
+            td.textContent = "";
+            const pill = document.createElement("span");
+            pill.className = "state-pill is-busy";
+            pill.textContent = "NON-EXPIRING";
+            td.appendChild(pill);
+          }
+        } else if (td.querySelector(".state-pill") || td.textContent !== v) {
           td.textContent = v;
         }
-        tr.appendChild(td);
       });
-      const actTd = document.createElement("td");
-      const revBtn = document.createElement("button");
-      revBtn.type = "button";
-      revBtn.className = "btn btn-eclipse-sm mono";
-      revBtn.textContent = "Revoke";
-      revBtn.addEventListener("click", () => revokeSingleToken(tok.token_id, revBtn));
-      actTd.appendChild(revBtn);
-      tr.appendChild(actTd);
-      tTbody.appendChild(tr);
+    });
+    existingTokenRows.forEach((tr, tid) => {
+      if (!activeTokenIds.has(tid)) {
+        const btn = tr.querySelector("button");
+        if (btn) disarmButton(btn);
+        tr.remove();
+      }
     });
   }
 }

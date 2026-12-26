@@ -3021,6 +3021,57 @@ input[type="checkbox"]:focus-visible,
   }
 }
 
+/* ---- Wave 13A: Bundle Tool Filters & Connect Subdomain Rows ---- */
+.connect-url-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.connect-url-label {
+  font-size: 11px;
+}
+
+.connect-subdomain-warning {
+  border-color: rgba(212, 175, 55, 0.45);
+  background: rgba(212, 175, 55, 0.06);
+}
+
+.bundle-tools-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.bundle-tool-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  background: rgba(10, 11, 16, 0.72);
+  border: 1px solid var(--border-hairline);
+}
+
+.bundle-tool-member-label {
+  font-size: 11px;
+  color: var(--brass-gold);
+  letter-spacing: 0.06em;
+}
+
+.bundle-tool-fields {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+
+@media (max-width: 720px) {
+  .bundle-tool-fields {
+    grid-template-columns: 1fr;
+  }
+}
+
 /* ---- Reduced Motion ---- */
 @media (prefers-reduced-motion: reduce) {
   #ring-outer-filigree.is-online,

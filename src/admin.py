@@ -693,6 +693,15 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
             return self._route_method("GET", lambda: self._handle_diagnostics(parsed.query))
         if parts == ["api", "logs"]:
             return self._route_method("GET", lambda: self._handle_logs(parsed.query))
+        if parts == ["api", "aggregated", "snippets"]:
+            if self.command != "GET":
+                return self._send_json(405, {"error": "method_not_allowed"})
+            return self._send_json(*servers_service.get_aggregated_snippets(
+                registry_path=self.server.registry_path,
+                proxy_port=self.server.proxy_port,
+                public_host=self.server.get_public_host(),
+                public_base_domain=self.server.get_public_base_domain(),
+            ))
         if parts[:2] == ["api", "servers"]:
             return self._dispatch_servers(parts)
         if parts[:2] == ["api", "bundles"]:
@@ -851,6 +860,16 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
                     lambda b: servers_service.create_bundle(b, **self._server_kwargs())
                 )
             return self._send_json(405, {"error": "method_not_allowed"})
+        if len(parts) == 4 and parts[3] == "snippets":
+            if self.command != "GET":
+                return self._send_json(405, {"error": "method_not_allowed"})
+            return self._send_json(*servers_service.get_bundle_snippets(
+                parts[2],
+                registry_path=self.server.registry_path,
+                proxy_port=self.server.proxy_port,
+                public_host=self.server.get_public_host(),
+                public_base_domain=self.server.get_public_base_domain(),
+            ))
         if len(parts) == 3:
             bid = parts[2]
             if self.command == "PUT":

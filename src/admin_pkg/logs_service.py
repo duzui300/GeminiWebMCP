@@ -126,6 +126,7 @@ def _build_servers_summary(
                 "description": spec.description,
                 "host_alias": spec.host_alias,
             })
+        enabled_ids = {sp.id for sp in snap.list_enabled_servers()}
         for bundle in snap.list_bundles():
             bundles_summary.append(
                 serialize_bundle_spec(
@@ -133,6 +134,7 @@ def _build_servers_summary(
                     proxy_port=proxy_port,
                     public_host=public_host,
                     public_base_domain=public_base_domain,
+                    enabled_server_ids=enabled_ids,
                 )
             )
     except Exception as exc:
@@ -229,6 +231,18 @@ def get_overview(
     }
 
 
+_LOG_LEVEL_ALIASES: Dict[str, str] = {
+    "WARN": "WARNING",
+    "ERR": "ERROR",
+}
+
+
+def _normalize_log_level(level: Any) -> str:
+    """Normalize log level aliases (WARN -> WARNING, ERR -> ERROR)."""
+    raw = str(level or "").strip().upper()
+    return _LOG_LEVEL_ALIASES.get(raw, raw)
+
+
 def _parse_logs_query(query: str) -> Tuple[Optional[Dict[str, Any]], Optional[Tuple[int, str]]]:
     qs = urllib.parse.parse_qs(query)
     try:
@@ -244,11 +258,35 @@ def _parse_logs_query(query: str) -> Tuple[Optional[Dict[str, Any]], Optional[Tu
     return {
         "bridge_after": bridge_after,
         "proxy_after": proxy_after,
+        "bridge_epoch": (qs.get("bridge_epoch") or [""])[0].strip(),
+        "proxy_epoch": (qs.get("proxy_epoch") or [""])[0].strip(),
         "limit": limit,
         "service_filter": service_filter,
-        "level_filter": (qs.get("level") or [""])[0].strip().upper(),
+        "level_filter": _normalize_log_level((qs.get("level") or [""])[0]),
         "query_filter": (qs.get("q") or [""])[0].strip().lower(),
     }, None
+
+
+def _extract_service_entries(
+    service: str,
+    data: Dict[str, Any],
+    resp_epoch: str,
+    known_secrets: Sequence[str],
+) -> List[Dict[str, Any]]:
+    entries: List[Dict[str, Any]] = []
+    for entry in data.get("entries", []):
+        if isinstance(entry, dict):
+            item: Dict[str, Any] = {
+                "seq": entry.get("seq", 0),
+                "ts": str(entry.get("ts", "")),
+                "service": service,
+                "level": str(entry.get("level", "INFO")).upper(),
+                "message": redact_text(str(entry.get("message", "")), extra_secrets=known_secrets),
+            }
+            if resp_epoch:
+                item["epoch"] = resp_epoch
+            entries.append(item)
+    return entries
 
 
 def _fetch_service_logs(
@@ -257,22 +295,51 @@ def _fetch_service_logs(
     limit: int,
     caller: ServiceCaller,
     known_secrets: Sequence[str],
-) -> Tuple[bool, int, List[Dict[str, Any]]]:
+    *,
+    epoch: str = "",
+) -> Tuple[bool, int, str, List[Dict[str, Any]], bool]:
     status, data, err = caller("GET", f"/internal/logs?after={after}&limit={limit}")
     if err is not None or status != 200 or not isinstance(data, dict):
-        return False, after, []
+        return False, after, epoch, [], False
     next_seq = int(data.get("next_seq", after))
-    entries: List[Dict[str, Any]] = []
-    for entry in data.get("entries", []):
-        if isinstance(entry, dict):
-            entries.append({
-                "seq": entry.get("seq", 0),
-                "ts": str(entry.get("ts", "")),
-                "service": service,
-                "level": str(entry.get("level", "INFO")).upper(),
-                "message": redact_text(str(entry.get("message", "")), extra_secrets=known_secrets),
-            })
-    return True, next_seq, entries
+    resp_epoch = str(data.get("epoch") or "").strip()
+    restarted = bool(
+        (epoch and resp_epoch and resp_epoch != epoch)
+        or (after > 0 and next_seq < after)
+    )
+    if restarted and after > 0:
+        r_status, r_data, r_err = caller("GET", f"/internal/logs?after=0&limit={limit}")
+        if r_err is None and r_status == 200 and isinstance(r_data, dict):
+            data = r_data
+            next_seq = int(data.get("next_seq", 0))
+            resp_epoch = str(data.get("epoch") or resp_epoch).strip()
+    entries = _extract_service_entries(service, data, resp_epoch, known_secrets)
+    return True, next_seq, resp_epoch, entries, restarted
+
+
+def _compute_window_next_seq(
+    *,
+    service: str,
+    reachable: bool,
+    restarted: bool,
+    prior_after: int,
+    fetched_next_seq: int,
+    window_entries: Sequence[Dict[str, Any]],
+    deferred_entries: Sequence[Dict[str, Any]],
+) -> int:
+    if not reachable:
+        return prior_after
+    has_deferred = any(e.get("service") == service for e in deferred_entries)
+    if not has_deferred:
+        return fetched_next_seq
+    included_seqs = [
+        int(e["seq"])
+        for e in window_entries
+        if e.get("service") == service and isinstance(e.get("seq"), int)
+    ]
+    if included_seqs:
+        return max(included_seqs)
+    return 0 if restarted else prior_after
 
 
 def get_logs(
@@ -290,27 +357,76 @@ def get_logs(
     merged: List[Dict[str, Any]] = []
     bridge_next_seq = params["bridge_after"]
     proxy_next_seq = params["proxy_after"]
+    bridge_epoch = params["bridge_epoch"]
+    proxy_epoch = params["proxy_epoch"]
     bridge_reachable = False
     proxy_reachable = False
+    bridge_restarted = False
+    proxy_restarted = False
 
     if params["service_filter"] in ("all", "bridge"):
-        bridge_reachable, bridge_next_seq, b_entries = _fetch_service_logs(
-            "bridge", params["bridge_after"], params["limit"], bridge_caller, known_secrets
+        (
+            bridge_reachable,
+            bridge_next_seq,
+            bridge_epoch,
+            b_entries,
+            bridge_restarted,
+        ) = _fetch_service_logs(
+            "bridge",
+            params["bridge_after"],
+            params["limit"],
+            bridge_caller,
+            known_secrets,
+            epoch=params["bridge_epoch"],
         )
         merged.extend(b_entries)
 
     if params["service_filter"] in ("all", "proxy"):
-        proxy_reachable, proxy_next_seq, p_entries = _fetch_service_logs(
-            "proxy", params["proxy_after"], params["limit"], proxy_caller, known_secrets
+        (
+            proxy_reachable,
+            proxy_next_seq,
+            proxy_epoch,
+            p_entries,
+            proxy_restarted,
+        ) = _fetch_service_logs(
+            "proxy",
+            params["proxy_after"],
+            params["limit"],
+            proxy_caller,
+            known_secrets,
+            epoch=params["proxy_epoch"],
         )
         merged.extend(p_entries)
 
     merged.sort(key=lambda e: (e["ts"], e["service"], e["seq"]))
+    limit = params["limit"]
+    window = merged[:limit]
+    deferred = merged[limit:]
+
+    bridge_next_seq = _compute_window_next_seq(
+        service="bridge",
+        reachable=bridge_reachable,
+        restarted=bridge_restarted,
+        prior_after=params["bridge_after"],
+        fetched_next_seq=bridge_next_seq,
+        window_entries=window,
+        deferred_entries=deferred,
+    )
+    proxy_next_seq = _compute_window_next_seq(
+        service="proxy",
+        reachable=proxy_reachable,
+        restarted=proxy_restarted,
+        prior_after=params["proxy_after"],
+        fetched_next_seq=proxy_next_seq,
+        window_entries=window,
+        deferred_entries=deferred,
+    )
+
     level_filter = params["level_filter"]
     query_filter = params["query_filter"]
     filtered: List[Dict[str, Any]] = []
-    for item in merged:
-        if level_filter and level_filter != "ALL" and item["level"] != level_filter:
+    for item in window:
+        if level_filter and level_filter != "ALL" and _normalize_log_level(item.get("level")) != level_filter:
             continue
         if query_filter:
             haystack = f"{item['service']} {item['level']} {item['message']}".lower()
@@ -318,14 +434,12 @@ def get_logs(
                 continue
         filtered.append(item)
 
-    limit = params["limit"]
-    if len(filtered) > limit:
-        filtered = filtered[-limit:]
-
     return 200, {
         "entries": filtered,
         "bridge_next_seq": bridge_next_seq,
         "proxy_next_seq": proxy_next_seq,
+        "bridge_epoch": bridge_epoch,
+        "proxy_epoch": proxy_epoch,
         "bridge_reachable": bridge_reachable,
         "proxy_reachable": proxy_reachable,
     }

@@ -3,9 +3,26 @@ import { apiFetch, showToast, armOrConfirmAction } from "./api.js";
 import { loadOverview } from "./overview.js";
 
 let serversReloadCallback = null;
+let reloadBannerCallback = null;
+let serverEditCallback = null;
+let bundleToolsDraft = {};
+
+const DNS_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+
+export function isValidDnsLabel(label) {
+  return Boolean(label && DNS_LABEL_RE.test(String(label).trim().toLowerCase()));
+}
 
 export function setServersReloadCallback(fn) {
   serversReloadCallback = typeof fn === "function" ? fn : null;
+}
+
+export function setReloadBannerCallback(fn) {
+  reloadBannerCallback = typeof fn === "function" ? fn : null;
+}
+
+export function setServerEditCallback(fn) {
+  serverEditCallback = typeof fn === "function" ? fn : null;
 }
 
 export function copyTextWithToast(text, label = "") {
@@ -50,20 +67,35 @@ function getEffectiveBaseDomain(data = state.serversData) {
   return "";
 }
 
-function buildReverseProxySnippet(provider, baseDomain, servers, proxyPort) {
+export function buildReverseProxySnippet(provider, baseDomain, servers, proxyPort, bundles = []) {
   const domain = baseDomain || "mcp.example.com";
-  const enabled = (servers || []).filter((s) => s.enabled !== false);
-  const targets = enabled.length > 0 ? enabled : [{ id: "default", host_alias: null }];
+  const validTargets = [];
+  (servers || [])
+    .filter((s) => s.enabled !== false)
+    .forEach((srv) => {
+      const label = (srv.host_alias || srv.id || "").trim().toLowerCase();
+      if (isValidDnsLabel(label)) {
+        validTargets.push({ label });
+      }
+    });
+  (bundles || [])
+    .filter((b) => b.has_enabled_member !== false)
+    .forEach((b) => {
+      const label = (b.host_alias || b.id || "").trim().toLowerCase();
+      if (isValidDnsLabel(label)) {
+        validTargets.push({ label });
+      }
+    });
+  const targets = validTargets.length > 0 ? validTargets : [{ label: "default" }];
   const port = Number(proxyPort) || 8020;
 
   if (provider === "cloudflare") {
     const lines = [
-      "# cloudflared config.yml — wildcard or per-server ingress to local OAuth proxy",
+      "# cloudflared config.yml — wildcard or per-server/bundle ingress to local OAuth proxy",
       "ingress:",
     ];
-    targets.forEach((srv) => {
-      const label = srv.host_alias || srv.id;
-      lines.push(`  - hostname: ${label}.${domain}`);
+    targets.forEach((t) => {
+      lines.push(`  - hostname: ${t.label}.${domain}`);
       lines.push(`    service: http://127.0.0.1:${port}`);
     });
     lines.push("  - service: http_status:404");
@@ -71,10 +103,9 @@ function buildReverseProxySnippet(provider, baseDomain, servers, proxyPort) {
   }
 
   if (provider === "caddy") {
-    const blocks = targets.map((srv) => {
-      const label = srv.host_alias || srv.id;
+    const blocks = targets.map((t) => {
       return [
-        `${label}.${domain} {`,
+        `${t.label}.${domain} {`,
         `  reverse_proxy 127.0.0.1:${port} {`,
         "    header_up Host {host}",
         "    header_up X-Forwarded-Host {host}",
@@ -86,7 +117,7 @@ function buildReverseProxySnippet(provider, baseDomain, servers, proxyPort) {
   }
 
   // nginx
-  const hosts = targets.map((srv) => `${srv.host_alias || srv.id}.${domain}`).join(" ");
+  const hosts = targets.map((t) => `${t.label}.${domain}`).join(" ");
   return [
     "server {",
     "  listen 443 ssl http2;",
@@ -103,17 +134,15 @@ function buildReverseProxySnippet(provider, baseDomain, servers, proxyPort) {
   ].join("\n");
 }
 
-function createCopyUrlRow(labelText, urlText, subText = "") {
+function createCopyUrlRow(labelText, urlText, subText = "", extraAction = null) {
   const row = document.createElement("div");
   row.className = "connect-url-row";
 
   const info = document.createElement("div");
-  info.style.minWidth = "0";
-  info.style.flex = "1";
+  info.className = "connect-url-info";
 
   const lbl = document.createElement("div");
-  lbl.className = "mono text-muted";
-  lbl.style.fontSize = "10px";
+  lbl.className = "mono text-muted connect-url-label";
   lbl.textContent = labelText;
 
   const code = document.createElement("code");
@@ -130,14 +159,54 @@ function createCopyUrlRow(labelText, urlText, subText = "") {
     info.appendChild(sub);
   }
 
+  const actions = document.createElement("div");
+  actions.className = "action-row";
+
+  if (extraAction) {
+    actions.appendChild(extraAction);
+  }
+
   const copyBtn = document.createElement("button");
   copyBtn.type = "button";
   copyBtn.className = "btn btn-outline-sm mono";
   copyBtn.textContent = "Copy URL";
   copyBtn.addEventListener("click", () => copyTextWithToast(urlText));
+  actions.appendChild(copyBtn);
 
   row.appendChild(info);
-  row.appendChild(copyBtn);
+  row.appendChild(actions);
+  return row;
+}
+
+function createSubdomainWarningRow(kindLabel, targetObj, onSetAlias) {
+  const row = document.createElement("div");
+  row.className = "connect-url-row connect-subdomain-warning";
+  row.setAttribute("role", "status");
+
+  const info = document.createElement("div");
+  info.className = "connect-url-info";
+
+  const lbl = document.createElement("div");
+  lbl.className = "mono text-eclipse connect-url-label";
+  lbl.textContent = `${kindLabel}: ${targetObj.id} · INVALID DNS LABEL`;
+
+  const msg = document.createElement("div");
+  msg.className = "help-text mono";
+  msg.textContent =
+    `ID "${targetObj.id}" cannot be used as a subdomain label (RFC 1123 requires lowercase letters, digits, and hyphens only). Set a Host Alias to enable subdomain routing.`;
+
+  info.appendChild(lbl);
+  info.appendChild(msg);
+  row.appendChild(info);
+
+  if (typeof onSetAlias === "function") {
+    const aliasBtn = document.createElement("button");
+    aliasBtn.type = "button";
+    aliasBtn.className = "btn btn-brass-outline-sm mono";
+    aliasBtn.textContent = "Set Alias";
+    aliasBtn.addEventListener("click", onSetAlias);
+    row.appendChild(aliasBtn);
+  }
   return row;
 }
 
@@ -184,8 +253,14 @@ export function renderGeminiConnectPanel(data = state.serversData) {
       bundles.forEach((b) => {
         const url = b.public_url || b.local_url || b.endpoint_path;
         const members = (b.servers || []).join(", ");
+        const connectBtn = document.createElement("button");
+        connectBtn.type = "button";
+        connectBtn.className = "btn btn-brass-outline-sm mono";
+        connectBtn.textContent = "Connect";
+        connectBtn.dataset.connectBundle = b.id;
+        connectBtn.addEventListener("click", () => openConnectDrawer(b.id, connectBtn, "bundle"));
         bundlesWrap.appendChild(
-          createCopyUrlRow(`BUNDLE: ${b.id} (${members})`, url, b.description || "")
+          createCopyUrlRow(`BUNDLE: ${b.id} (${members})`, url, b.description || "", connectBtn)
         );
       });
     }
@@ -197,27 +272,63 @@ export function renderGeminiConnectPanel(data = state.serversData) {
     baseInput.value = data.public_base_domain;
   }
   const baseDomain = getEffectiveBaseDomain(data);
+  const hasCustomOverride = Boolean((state.customBaseDomain || "").trim());
   const subWrap = $("connect-subdomains-urls");
   if (subWrap) {
     subWrap.textContent = "";
     const servers = (data.servers || []).filter((s) => s.enabled !== false);
+    const activeBundles = (data.bundles || []).filter((b) => b.has_enabled_member !== false);
     if (!baseDomain) {
       const empty = document.createElement("div");
       empty.className = "empty-cell mono";
-      empty.textContent = "Enter a Base Domain (or set MCP_PUBLIC_BASE_DOMAIN) to compute per-server <id>.<base_domain>/mcp subdomain URLs.";
+      empty.textContent = "Enter a Base Domain (or set MCP_PUBLIC_BASE_DOMAIN) to compute per-server and per-bundle <label>.<base_domain>/mcp subdomain URLs.";
       subWrap.appendChild(empty);
-    } else if (servers.length === 0) {
+    } else if (servers.length === 0 && activeBundles.length === 0) {
       const empty = document.createElement("div");
       empty.className = "empty-cell mono";
-      empty.textContent = "No enabled servers available.";
+      empty.textContent = "No enabled servers or active virtual bundles available.";
       subWrap.appendChild(empty);
     } else {
       const scheme = "https:" + "//";
+      const resolveUrl = (target) => {
+        if (!hasCustomOverride && target.subdomain_url) {
+          return target.subdomain_url;
+        }
+        const label = (target.host_alias || target.id || "").trim().toLowerCase();
+        return isValidDnsLabel(label) ? `${scheme}${label}.${baseDomain}/mcp` : "";
+      };
+
       servers.forEach((srv) => {
-        const label = srv.host_alias || srv.id;
-        const url = `${scheme}${label}.${baseDomain}/mcp`;
-        const tag = srv.host_alias ? `SERVER: ${srv.id} (alias: ${srv.host_alias})` : `SERVER: ${srv.id}`;
-        subWrap.appendChild(createCopyUrlRow(tag, url));
+        const url = resolveUrl(srv);
+        if (url) {
+          const tag = srv.host_alias ? `SERVER: ${srv.id} (alias: ${srv.host_alias})` : `SERVER: ${srv.id}`;
+          subWrap.appendChild(createCopyUrlRow(tag, url));
+        } else {
+          subWrap.appendChild(
+            createSubdomainWarningRow("SERVER", srv, serverEditCallback ? () => serverEditCallback(srv) : null)
+          );
+        }
+      });
+
+      activeBundles.forEach((bundle) => {
+        const url = resolveUrl(bundle);
+        if (url) {
+          const tag = bundle.host_alias
+            ? `BUNDLE: ${bundle.id} (alias: ${bundle.host_alias})`
+            : `BUNDLE: ${bundle.id}`;
+          subWrap.appendChild(createCopyUrlRow(tag, url, `members: ${(bundle.servers || []).join(", ")}`));
+        } else {
+          subWrap.appendChild(
+            createSubdomainWarningRow("BUNDLE", bundle, () => {
+              populateBundleForm(bundle);
+              const aliasEl = $("bundle-host-alias");
+              if (aliasEl) {
+                aliasEl.focus();
+                aliasEl.scrollIntoView({ behavior: "smooth", block: "center" });
+              }
+            })
+          );
+        }
       });
     }
   }
@@ -236,7 +347,8 @@ export function renderGeminiConnectPanel(data = state.serversData) {
       state.proxySnippetTab,
       baseDomain,
       data.servers || [],
-      proxyPort
+      proxyPort,
+      data.bundles || []
     );
   }
 }
@@ -244,6 +356,80 @@ export function renderGeminiConnectPanel(data = state.serversData) {
 // ---------------------------------------------------------------------------
 // Virtual Bundles Editor
 // ---------------------------------------------------------------------------
+
+function snapshotBundleToolsInputs() {
+  const editor = $("bundle-tools-editor");
+  if (!editor) return;
+  editor.querySelectorAll(".bundle-tool-row").forEach((row) => {
+    const sid = row.dataset.memberId;
+    if (!sid) return;
+    const prefixEl = row.querySelector(".bundle-tool-prefix");
+    const allowEl = row.querySelector(".bundle-tool-allow");
+    const denyEl = row.querySelector(".bundle-tool-deny");
+    const prefix = prefixEl ? prefixEl.value.trim() : "";
+    const allow = allowEl
+      ? allowEl.value.split(/[\n,]+/).map((s) => s.trim()).filter(Boolean)
+      : [];
+    const deny = denyEl
+      ? denyEl.value.split(/[\n,]+/).map((s) => s.trim()).filter(Boolean)
+      : [];
+    bundleToolsDraft[sid] = { prefix, allow, deny };
+  });
+}
+
+function renderBundleToolsEditor(selectedIds = []) {
+  const editor = $("bundle-tools-editor");
+  if (!editor) return;
+  editor.textContent = "";
+  if (!selectedIds || selectedIds.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "help-text mono";
+    empty.textContent = "Select one or more member servers above to configure per-member tool prefix/allow/deny filters.";
+    editor.appendChild(empty);
+    return;
+  }
+  selectedIds.forEach((sid) => {
+    const cfg = bundleToolsDraft[sid] || {};
+    const row = document.createElement("div");
+    row.className = "bundle-tool-row";
+    row.dataset.memberId = sid;
+
+    const head = document.createElement("div");
+    head.className = "bundle-tool-member-label mono text-brass";
+    head.textContent = sid;
+
+    const fields = document.createElement("div");
+    fields.className = "bundle-tool-fields";
+
+    const prefixInp = document.createElement("input");
+    prefixInp.type = "text";
+    prefixInp.className = "input-field mono bundle-tool-prefix";
+    prefixInp.placeholder = "prefix (e.g. gh_)";
+    prefixInp.setAttribute("aria-label", `Tool prefix for ${sid}`);
+    prefixInp.value = cfg.prefix || "";
+
+    const allowInp = document.createElement("input");
+    allowInp.type = "text";
+    allowInp.className = "input-field mono bundle-tool-allow";
+    allowInp.placeholder = "allow globs (comma-separated)";
+    allowInp.setAttribute("aria-label", `Allow tool globs for ${sid}`);
+    allowInp.value = Array.isArray(cfg.allow) ? cfg.allow.join(", ") : "";
+
+    const denyInp = document.createElement("input");
+    denyInp.type = "text";
+    denyInp.className = "input-field mono bundle-tool-deny";
+    denyInp.placeholder = "deny globs (comma-separated)";
+    denyInp.setAttribute("aria-label", `Deny tool globs for ${sid}`);
+    denyInp.value = Array.isArray(cfg.deny) ? cfg.deny.join(", ") : "";
+
+    fields.appendChild(prefixInp);
+    fields.appendChild(allowInp);
+    fields.appendChild(denyInp);
+    row.appendChild(head);
+    row.appendChild(fields);
+    editor.appendChild(row);
+  });
+}
 
 export function renderBundleMemberCheckboxes(servers, selectedIds = []) {
   const container = $("bundle-members-list");
@@ -255,6 +441,7 @@ export function renderBundleMemberCheckboxes(servers, selectedIds = []) {
     span.className = "text-muted";
     span.textContent = "No registered servers available.";
     container.appendChild(span);
+    renderBundleToolsEditor([]);
     return;
   }
   servers.forEach((srv) => {
@@ -265,12 +452,18 @@ export function renderBundleMemberCheckboxes(servers, selectedIds = []) {
     cb.className = "bundle-member-checkbox";
     cb.value = srv.id;
     cb.checked = selectedSet.has(srv.id);
+    cb.addEventListener("change", () => {
+      snapshotBundleToolsInputs();
+      const checkedNow = Array.from(document.querySelectorAll(".bundle-member-checkbox:checked")).map((el) => el.value);
+      renderBundleToolsEditor(checkedNow);
+    });
     const txt = document.createElement("span");
     txt.textContent = srv.id + (srv.enabled === false ? " (disabled)" : "");
     lbl.appendChild(cb);
     lbl.appendChild(txt);
     container.appendChild(lbl);
   });
+  renderBundleToolsEditor(selectedIds);
 }
 
 export function renderBundlesList(data = state.serversData) {
@@ -298,6 +491,13 @@ export function renderBundlesList(data = state.serversData) {
       tag.textContent = `${(bundle.servers || []).length} SERVERS`;
       title.appendChild(tag);
 
+      if (bundle.host_alias) {
+        const aliasTag = document.createElement("span");
+        aliasTag.className = "state-pill";
+        aliasTag.textContent = `ALIAS:${bundle.host_alias}`;
+        title.appendChild(aliasTag);
+      }
+
       const sub = document.createElement("div");
       sub.className = "server-item-sub mono";
       sub.textContent = `members: ${(bundle.servers || []).join(", ")}` + (bundle.description ? ` · ${bundle.description}` : "");
@@ -306,6 +506,13 @@ export function renderBundlesList(data = state.serversData) {
 
       const actions = document.createElement("div");
       actions.className = "action-row";
+
+      const connectBtn = document.createElement("button");
+      connectBtn.type = "button";
+      connectBtn.className = "btn btn-brass-outline-sm mono";
+      connectBtn.textContent = "Connect";
+      connectBtn.dataset.connectBundle = bundle.id;
+      connectBtn.addEventListener("click", () => openConnectDrawer(bundle.id, connectBtn, "bundle"));
 
       const copyBtn = document.createElement("button");
       copyBtn.type = "button";
@@ -317,7 +524,7 @@ export function renderBundlesList(data = state.serversData) {
 
       const editBtn = document.createElement("button");
       editBtn.type = "button";
-      editBtn.className = "btn btn-brass-outline-sm mono";
+      editBtn.className = "btn btn-outline-sm mono";
       editBtn.textContent = "Edit";
       editBtn.addEventListener("click", () => populateBundleForm(bundle));
 
@@ -327,6 +534,7 @@ export function renderBundlesList(data = state.serversData) {
       delBtn.textContent = "Delete";
       delBtn.addEventListener("click", () => deleteBundle(bundle.id, delBtn));
 
+      actions.appendChild(connectBtn);
       actions.appendChild(copyBtn);
       actions.appendChild(editBtn);
       actions.appendChild(delBtn);
@@ -349,6 +557,22 @@ export function populateBundleForm(bundle) {
   $("bundle-id").value = bundle.id;
   $("bundle-id").disabled = true;
   $("bundle-description").value = bundle.description || "";
+  if ($("bundle-host-alias")) $("bundle-host-alias").value = bundle.host_alias || "";
+  if ($("bundle-scopes")) {
+    $("bundle-scopes").value = Array.isArray(bundle.scopes) ? bundle.scopes.join(", ") : "";
+  }
+  bundleToolsDraft = {};
+  if (bundle.tools && typeof bundle.tools === "object") {
+    Object.entries(bundle.tools).forEach(([sid, cfg]) => {
+      if (cfg && typeof cfg === "object") {
+        bundleToolsDraft[sid] = {
+          prefix: cfg.prefix || "",
+          allow: Array.isArray(cfg.allow) ? cfg.allow.slice() : [],
+          deny: Array.isArray(cfg.deny) ? cfg.deny.slice() : [],
+        };
+      }
+    });
+  }
   $("bundle-form-error").classList.add("hidden");
   $("bundle-form-error").textContent = "";
   renderBundleMemberCheckboxes((state.serversData && state.serversData.servers) || [], bundle.servers || []);
@@ -356,11 +580,14 @@ export function populateBundleForm(bundle) {
 
 export function resetBundleForm() {
   state.editingBundleId = null;
+  bundleToolsDraft = {};
   $("bundle-form-title").textContent = "CREATE VIRTUAL BUNDLE";
   $("bundle-form-mode-badge").textContent = "CREATE";
   $("bundle-id").disabled = false;
   $("bundle-id").value = "";
   $("bundle-description").value = "";
+  if ($("bundle-host-alias")) $("bundle-host-alias").value = "";
+  if ($("bundle-scopes")) $("bundle-scopes").value = "";
   $("bundle-form-error").classList.add("hidden");
   $("bundle-form-error").textContent = "";
   renderBundleMemberCheckboxes((state.serversData && state.serversData.servers) || [], []);
@@ -374,7 +601,24 @@ export async function saveBundleForm(evt) {
 
   const id = $("bundle-id").value.trim();
   const description = $("bundle-description").value.trim();
+  const host_alias = $("bundle-host-alias") ? ($("bundle-host-alias").value.trim() || null) : null;
+  const rawScopes = $("bundle-scopes") ? $("bundle-scopes").value.trim() : "";
+  const scopes = rawScopes ? rawScopes.split(/[\s,]+/).map((s) => s.trim()).filter(Boolean) : [];
   const servers = Array.from(document.querySelectorAll(".bundle-member-checkbox:checked")).map((cb) => cb.value);
+
+  snapshotBundleToolsInputs();
+  const tools = {};
+  servers.forEach((sid) => {
+    const cfg = bundleToolsDraft[sid];
+    if (!cfg) return;
+    const entry = {};
+    if (cfg.prefix) entry.prefix = cfg.prefix;
+    if (Array.isArray(cfg.allow) && cfg.allow.length > 0) entry.allow = cfg.allow;
+    if (Array.isArray(cfg.deny) && cfg.deny.length > 0) entry.deny = cfg.deny;
+    if (Object.keys(entry).length > 0) {
+      tools[sid] = entry;
+    }
+  });
 
   if (!id) {
     errEl.textContent = "Bundle ID is required (e.g. dev-kit).";
@@ -390,9 +634,15 @@ export async function saveBundleForm(evt) {
   const isEdit = Boolean(state.editingBundleId);
   const url = isEdit ? `/api/bundles/${encodeURIComponent(state.editingBundleId)}` : "/api/bundles";
   const method = isEdit ? "PUT" : "POST";
-  const res = await apiFetch(url, { method, body: { id, description, servers } });
+  const res = await apiFetch(url, {
+    method,
+    body: { id, description, host_alias, scopes, servers, tools },
+  });
 
   if (res.ok && res.data) {
+    if (reloadBannerCallback) {
+      reloadBannerCallback(res.data.reload, isEdit ? `Updated bundle /mcp/${id}` : `Created bundle /mcp/${id}`);
+    }
     showToast(isEdit ? `Bundle ${id} updated` : `Bundle ${id} created`);
     resetBundleForm();
     if (serversReloadCallback) await serversReloadCallback();
@@ -407,6 +657,9 @@ export async function deleteBundle(bundleId, buttonEl = null) {
   const execute = async () => {
     const res = await apiFetch(`/api/bundles/${encodeURIComponent(bundleId)}`, { method: "DELETE" });
     if (res.ok && res.data) {
+      if (reloadBannerCallback) {
+        reloadBannerCallback(res.data.reload, `Deleted bundle /mcp/${bundleId}`);
+      }
       showToast(`Deleted bundle /mcp/${bundleId}`);
       if (state.editingBundleId === bundleId) resetBundleForm();
       if (serversReloadCallback) await serversReloadCallback();
@@ -435,7 +688,23 @@ function renderConnectDrawerContent() {
   const data = state.connectDrawerData;
   if (!data) return;
 
+  const kind = String(data.kind || "server").toLowerCase();
+  const kindBadge = $("connect-drawer-kind-badge");
+  if (kindBadge) {
+    kindBadge.textContent = kind === "aggregated" ? "AGGREGATED" : (kind === "bundle" ? "BUNDLE" : "SERVER");
+    kindBadge.classList.remove("hidden");
+  }
   $("connect-drawer-server").textContent = `${data.endpoint_path} · ${data.primary_url}`;
+  const membersEl = $("connect-drawer-members");
+  if (membersEl) {
+    if (Array.isArray(data.members) && data.members.length > 0) {
+      membersEl.textContent = `Members (${data.members.length}): ${data.members.join(", ")}`;
+      membersEl.classList.remove("hidden");
+    } else {
+      membersEl.textContent = "";
+      membersEl.classList.add("hidden");
+    }
+  }
   const hostBanner = $("connect-drawer-host-banner");
   if (hostBanner) {
     hostBanner.classList.toggle("hidden", Boolean(data.public_host_configured));
@@ -476,14 +745,22 @@ function renderConnectDrawerContent() {
   }
 }
 
-export async function openConnectDrawer(serverId, triggerEl = null) {
+export async function openConnectDrawer(targetId, triggerEl = null, kind = "server") {
   state.connectDrawerTriggerEl = triggerEl || document.activeElement;
-  const res = await apiFetch(`/api/servers/${encodeURIComponent(serverId)}/snippets`);
+  let endpoint;
+  if (kind === "aggregated") {
+    endpoint = "/api/aggregated/snippets";
+  } else if (kind === "bundle") {
+    endpoint = `/api/bundles/${encodeURIComponent(targetId)}/snippets`;
+  } else {
+    endpoint = `/api/servers/${encodeURIComponent(targetId)}/snippets`;
+  }
+  const res = await apiFetch(endpoint);
   if (!res.ok || !res.data) {
     showToast((res.data && (res.data.detail || res.data.error)) || "Failed to load client snippets", true);
     return;
   }
-  state.connectDrawerServerId = serverId;
+  state.connectDrawerServerId = targetId;
   state.connectDrawerData = res.data;
   state.connectDrawerClient = "gemini_web";
   renderConnectDrawerContent();
@@ -526,6 +803,13 @@ export function initConnectListeners() {
     baseInput.addEventListener("input", () => {
       state.customBaseDomain = baseInput.value;
       renderGeminiConnectPanel();
+    });
+  }
+
+  const connectAggBtn = $("btn-connect-aggregated");
+  if (connectAggBtn) {
+    connectAggBtn.addEventListener("click", () => {
+      openConnectDrawer("aggregated", connectAggBtn, "aggregated");
     });
   }
 
