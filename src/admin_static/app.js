@@ -1,5 +1,5 @@
 import { state, $ } from "./js/state.js";
-import { initToastControls } from "./js/api.js";
+import { initToastControls, updateTabBarOverflow } from "./js/api.js";
 import { checkSession, submitLogin, logout } from "./js/auth.js";
 import { renderAstrolabe, renderWorkersAndSessions, setTabActivator } from "./js/overview.js";
 import { renderLogs, initLogsListeners, setLogsTabActivator } from "./js/logs.js";
@@ -49,15 +49,6 @@ function activateTab(target, { focusTab = false } = {}) {
   }
 }
 
-function updateTabBarOverflow() {
-  const wrap = $("tab-bar-wrap");
-  const bar = $("admin-tab-bar");
-  if (!wrap || !bar) return;
-  const maxScroll = Math.max(0, bar.scrollWidth - bar.clientWidth);
-  wrap.classList.toggle("has-overflow-left", bar.scrollLeft > 4);
-  wrap.classList.toggle("has-overflow-right", maxScroll > 4 && bar.scrollLeft < maxScroll - 4);
-}
-
 function initEventListeners() {
   initToastControls();
   setTabActivator((tab) => activateTab(tab, { focusTab: false }));
@@ -102,6 +93,17 @@ function initEventListeners() {
       statusDrawer.classList.remove("is-open");
       statusToggle.setAttribute("aria-expanded", "false");
     }
+    if (statusToggle) {
+      if (state.widgetMode) {
+        statusToggle.setAttribute("inert", "");
+        statusToggle.setAttribute("tabindex", "-1");
+        statusToggle.setAttribute("aria-hidden", "true");
+      } else {
+        statusToggle.removeAttribute("inert");
+        statusToggle.removeAttribute("tabindex");
+        statusToggle.removeAttribute("aria-hidden");
+      }
+    }
     window.requestAnimationFrame(updateTabBarOverflow);
   });
 
@@ -134,6 +136,10 @@ function initEventListeners() {
   if (tabBar) {
     tabBar.addEventListener("scroll", updateTabBarOverflow, { passive: true });
     window.addEventListener("resize", updateTabBarOverflow);
+    if (typeof ResizeObserver !== "undefined") {
+      const ro = new ResizeObserver(() => updateTabBarOverflow());
+      ro.observe(tabBar);
+    }
     window.requestAnimationFrame(updateTabBarOverflow);
   }
 

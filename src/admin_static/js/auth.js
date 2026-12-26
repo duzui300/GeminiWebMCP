@@ -1,5 +1,6 @@
 import { state, $, POLL_INTERVAL_MS } from "./state.js";
-import { apiFetch, setUnauthorizedHandler, showToast } from "./api.js";
+import { apiFetch, setUnauthorizedHandler, showToast, updateTabBarOverflow } from "./api.js";
+import { closeConnectDrawer } from "./connect.js";
 import { loadOverview, startDialTimer, stopDialTimer } from "./overview.js";
 import { loadLogs } from "./logs.js";
 import { loadServers } from "./servers.js";
@@ -14,6 +15,7 @@ export function handleSessionExpired() {
   stopDialTimer();
   stopPendingCountdownTimer();
 
+  closeConnectDrawer({ restoreFocus: false });
   const drawer = $("connect-drawer");
   const backdrop = $("connect-drawer-backdrop");
   if (drawer) drawer.classList.add("hidden");
@@ -179,6 +181,7 @@ export function enterApp() {
   state.adminOffline = false;
   $("login-gate").classList.add("hidden");
   $("app-shell").classList.remove("hidden");
+  window.requestAnimationFrame(updateTabBarOverflow);
   refreshAll();
   startPolling();
   startDialTimer();

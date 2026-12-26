@@ -1,5 +1,5 @@
 import { state, $ } from "./state.js";
-import { apiFetch, showToast } from "./api.js";
+import { apiFetch, showToast, updateTabBarOverflow } from "./api.js";
 
 const DEFAULT_CATEGORIES = [
   { id: "runtime_registry", label: "Runtime & Registry" },
@@ -114,6 +114,7 @@ export function renderDiagnostics(report) {
     badge.textContent = String(issueCount);
     badge.classList.toggle("hidden", issueCount === 0);
     badge.classList.toggle("is-eclipse", failCount > 0);
+    window.requestAnimationFrame(updateTabBarOverflow);
   }
 
   // Context warnings (missing MCP_PUBLIC_HOST, synthetic fallback, registry_error)

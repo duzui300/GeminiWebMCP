@@ -201,12 +201,6 @@
     <!-- Polite Screen-Reader Live Region for Destructive Confirmations -->
     <div id="sr-status-region" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
 
-    <!-- Toast / Global Status Banner -->
-    <div id="global-toast" class="toast hidden mono" role="status" aria-live="polite">
-      <span id="global-toast-msg" class="toast-msg"></span>
-      <button id="global-toast-close" type="button" class="toast-close mono" aria-label="Dismiss notification">&times;</button>
-    </div>
-
     <!-- Main Split Two-Pane Workspace -->
     <main id="workspace" class="workspace">
       <!-- Left Pane: Concentric Astrolabe Dial, Telemetry Counters & Celestial Almanac -->
@@ -217,6 +211,7 @@
         <span class="pane-corner pane-corner-bl" aria-hidden="true"></span>
         <span class="pane-corner pane-corner-br" aria-hidden="true"></span>
 
+        <div class="pane-left-scroll">
         <div class="pane-header">
           <h2 class="ceremonial-label">ORBITAL TELEMETRY</h2>
           <span id="telemetry-epoch" class="mono text-brass">EPOCH —</span>
@@ -396,6 +391,20 @@
             <!-- Dynamic 0..N-1 Worker Satellite Runes (populated via polar coordinates in overview.js) -->
             <g id="svg-worker-runes"></g>
           </svg>
+          <div id="astrolabe-rune-popover" class="astrolabe-rune-popover hidden mono" role="tooltip">
+            <div class="rune-popover-head">
+              <span id="rune-popover-slot" class="rune-popover-slot text-brass">SLOT_00</span>
+              <span id="rune-popover-status" class="state-pill">IDLE</span>
+            </div>
+            <div class="rune-popover-grid">
+              <span class="text-muted">PID</span>
+              <span id="rune-popover-pid">—</span>
+              <span class="text-muted">In-Flight</span>
+              <span id="rune-popover-inflight">0</span>
+              <span class="text-muted">Streams</span>
+              <span id="rune-popover-streams">0</span>
+            </div>
+          </div>
         </div>
 
         <!-- Bottom Telemetry Counters -->
@@ -553,6 +562,7 @@
             </svg>
           </div>
         </div>
+        </div>
       </section>
 
       <!-- Right Pane: 5 Administration Tabs -->
@@ -682,15 +692,15 @@
                 <h4 class="ceremonial-label">GEMINI WEB CONNECT &amp; COPY</h4>
                 <p class="help-text mono">Conflict-free multi-MCP endpoints for Gemini Web, ChatGPT &amp; desktop clients</p>
               </div>
-              <div class="segmented" role="tablist" aria-label="Gemini Web connection mode">
-                <button id="connect-mode-aggregated" class="seg-btn active mono" role="tab" aria-selected="true" data-connect-mode="aggregated" type="button">Aggregated /mcp</button>
-                <button id="connect-mode-bundles" class="seg-btn mono" role="tab" aria-selected="false" data-connect-mode="bundles" type="button">Virtual Bundles</button>
-                <button id="connect-mode-subdomains" class="seg-btn mono" role="tab" aria-selected="false" data-connect-mode="subdomains" type="button">Subdomains</button>
+              <div id="connect-mode-tablist" class="segmented" role="tablist" aria-label="Gemini Web connection mode">
+                <button id="connect-mode-aggregated" class="seg-btn active mono" role="tab" aria-selected="true" aria-controls="connect-pane-aggregated" tabindex="0" data-connect-mode="aggregated" type="button">Aggregated /mcp</button>
+                <button id="connect-mode-bundles" class="seg-btn mono" role="tab" aria-selected="false" aria-controls="connect-pane-bundles" tabindex="-1" data-connect-mode="bundles" type="button">Virtual Bundles</button>
+                <button id="connect-mode-subdomains" class="seg-btn mono" role="tab" aria-selected="false" aria-controls="connect-pane-subdomains" tabindex="-1" data-connect-mode="subdomains" type="button">Subdomains</button>
               </div>
             </div>
 
             <!-- Mode 1: Aggregated /mcp -->
-            <div id="connect-pane-aggregated" class="connect-pane">
+            <div id="connect-pane-aggregated" class="connect-pane" role="tabpanel" aria-labelledby="connect-mode-aggregated">
               <p class="help-text mono">Exposes all enabled MCP servers behind a single origin with namespaced tool routing. Recommended for Gemini Web when running 2+ servers.</p>
               <div class="connect-url-row">
                 <code id="connect-aggregated-url" class="connect-url-code mono">http://127.0.0.1:8020/mcp</code>
@@ -703,13 +713,13 @@
             </div>
 
             <!-- Mode 2: Virtual Bundles -->
-            <div id="connect-pane-bundles" class="connect-pane hidden">
+            <div id="connect-pane-bundles" class="connect-pane hidden" role="tabpanel" aria-labelledby="connect-mode-bundles">
               <p class="help-text mono">Curated subsets of MCP servers under <code>/mcp/&lt;bundle&gt;</code> to stay within Gemini Web tool budgets.</p>
               <div id="connect-bundles-urls" class="connect-urls-list"></div>
             </div>
 
             <!-- Mode 3: Subdomains + Reverse Proxy Snippets -->
-            <div id="connect-pane-subdomains" class="connect-pane hidden">
+            <div id="connect-pane-subdomains" class="connect-pane hidden" role="tabpanel" aria-labelledby="connect-mode-subdomains">
               <div class="form-row-inline">
                 <label class="field-label mono" for="connect-base-domain">Base Domain (MCP_PUBLIC_BASE_DOMAIN)</label>
                 <input id="connect-base-domain" type="text" class="input-sm mono connect-domain-input" placeholder="mcp.example.com">
@@ -719,15 +729,15 @@
                 <div class="section-head">
                   <span class="field-label mono">REVERSE-PROXY SNIPPET GENERATOR (READ-ONLY)</span>
                   <div class="action-row">
-                    <div class="segmented" role="tablist" aria-label="Reverse proxy provider">
-                      <button class="seg-btn active mono" role="tab" aria-selected="true" data-proxy-tab="cloudflare" type="button">Cloudflare Tunnel</button>
-                      <button class="seg-btn mono" role="tab" aria-selected="false" data-proxy-tab="caddy" type="button">Caddy</button>
-                      <button class="seg-btn mono" role="tab" aria-selected="false" data-proxy-tab="nginx" type="button">Nginx</button>
+                    <div id="proxy-provider-tablist" class="segmented" role="tablist" aria-label="Reverse proxy provider">
+                      <button id="proxy-tab-cloudflare" class="seg-btn active mono" role="tab" aria-selected="true" aria-controls="proxy-snippet-code" tabindex="0" data-proxy-tab="cloudflare" type="button">Cloudflare Tunnel</button>
+                      <button id="proxy-tab-caddy" class="seg-btn mono" role="tab" aria-selected="false" aria-controls="proxy-snippet-code" tabindex="-1" data-proxy-tab="caddy" type="button">Caddy</button>
+                      <button id="proxy-tab-nginx" class="seg-btn mono" role="tab" aria-selected="false" aria-controls="proxy-snippet-code" tabindex="-1" data-proxy-tab="nginx" type="button">Nginx</button>
                     </div>
                     <button id="btn-copy-proxy-snippet" type="button" class="btn btn-outline-sm mono">Copy Snippet</button>
                   </div>
                 </div>
-                <pre id="proxy-snippet-code" class="proxy-snippet-pre mono"></pre>
+                <pre id="proxy-snippet-code" class="proxy-snippet-pre mono" role="tabpanel" aria-labelledby="proxy-tab-cloudflare"></pre>
               </div>
             </div>
           </section>
@@ -1178,7 +1188,7 @@
 
     <div id="connect-drawer-tabs" class="drawer-tabs" role="tablist" aria-label="MCP Client Format"></div>
 
-    <div class="connect-drawer-body">
+    <div id="connect-drawer-panel" class="connect-drawer-body" role="tabpanel">
       <div class="section-head">
         <span id="connect-drawer-client-label" class="field-label mono">GEMINI WEB &amp; CHATGPT</span>
         <div class="action-row">
@@ -1194,6 +1204,12 @@
       <code id="connect-drawer-cli">python3 src/registry.py snippets default</code>
     </div>
   </aside>
+
+  <!-- Toast / Global Status Banner (root stacking context above drawer) -->
+  <div id="global-toast" class="toast hidden mono" role="status" aria-live="polite">
+    <span id="global-toast-msg" class="toast-msg"></span>
+    <button id="global-toast-close" type="button" class="toast-close mono" aria-label="Dismiss notification">&times;</button>
+  </div>
 
   <script type="module" src="/static/app.js"></script>
 </body>
