@@ -1,5 +1,5 @@
 import { state, $ } from "./state.js";
-import { apiFetch, showToast, armOrConfirmAction, disarmButton } from "./api.js";
+import { apiFetch, showToast, armOrConfirmAction, disarmButton, reconcileKeyedRows } from "./api.js";
 import { loadOverview } from "./overview.js";
 
 export async function loadOAuthState() {
@@ -56,6 +56,7 @@ function syncPendingCountdownTimer(hasPending) {
 }
 
 function applyCardInFlightState(card, requestId) {
+  if (card.dataset.exiting === "1") return;
   const inFlightAction = state.pendingActionsInFlight.get(requestId) || null;
   const approveBtn = card.querySelector(".btn-seal-approve");
   const denyBtn = card.querySelector("[data-covenant-action='deny']");
@@ -68,9 +69,14 @@ function applyCardInFlightState(card, requestId) {
   card.classList.toggle("is-sealing", inFlightAction === "approve");
   card.classList.toggle("is-denying", inFlightAction === "deny");
 
-  const nextApproveText = inFlightAction === "approve" ? "SEALING..." : "APPROVE";
-  if (approveBtn.textContent !== nextApproveText) {
-    approveBtn.textContent = nextApproveText;
+  if (inFlightAction === "approve") {
+    if (approveBtn.textContent !== "SEALING...") {
+      approveBtn.textContent = "SEALING...";
+    }
+  } else if (approveBtn.dataset.armed !== "1") {
+    if (approveBtn.textContent !== "APPROVE") {
+      approveBtn.textContent = "APPROVE";
+    }
   }
   const nextDenyText = inFlightAction === "deny" ? "DENYING..." : "Deny";
   if (denyBtn.textContent !== nextDenyText) {
@@ -78,8 +84,59 @@ function applyCardInFlightState(card, requestId) {
   }
 }
 
+function ensureEmptyPendingPlaceholder(grid) {
+  if (!grid) return;
+  const remainingCards = grid.querySelectorAll(".covenant-card");
+  if (remainingCards.length > 0) return;
+  const hasOnlyEmpty = grid.children.length === 1 && grid.firstElementChild.classList.contains("empty-cell");
+  if (!hasOnlyEmpty) {
+    grid.textContent = "";
+    const div = document.createElement("div");
+    div.className = "empty-cell mono";
+    div.textContent = "No pending OAuth authorization requests.";
+    grid.appendChild(div);
+  }
+}
+
+function removeCovenantCardWithExit(card, grid) {
+  const approveBtn = card.querySelector(".btn-seal-approve");
+  if (approveBtn) disarmButton(approveBtn);
+  if (card.dataset.exitScheduled === "1") return;
+
+  const exitAction = card.dataset.exitAction || "";
+  const reduced = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  if (!exitAction || reduced) {
+    card.remove();
+    ensureEmptyPendingPlaceholder(grid);
+    return;
+  }
+
+  card.dataset.exitScheduled = "1";
+  card.classList.remove("is-sealing", "is-denying");
+  card.classList.add(exitAction === "approve" ? "is-sealed" : "is-denied");
+
+  let removed = false;
+  const finish = () => {
+    if (removed) return;
+    removed = true;
+    card.removeEventListener("transitionend", onEnd);
+    card.remove();
+    const pendingList = (state.oauthState && state.oauthState.pending) || [];
+    if (pendingList.length === 0) {
+      ensureEmptyPendingPlaceholder(grid);
+    }
+  };
+  const onEnd = (evt) => {
+    if (evt.target === card) {
+      finish();
+    }
+  };
+  card.addEventListener("transitionend", onEnd);
+  setTimeout(finish, 360);
+}
+
 function createCovenantCard(req) {
-  const card = document.createElement("div");
+  const card = document.createElement("article");
   card.className = "covenant-card";
   card.dataset.requestId = req.request_id;
 
@@ -140,7 +197,19 @@ function createCovenantCard(req) {
   approveBtn.className = "btn-seal-approve";
   approveBtn.dataset.covenantAction = "approve";
   approveBtn.textContent = "APPROVE";
-  approveBtn.addEventListener("click", () => handlePendingAction(req.request_id, "approve"));
+  approveBtn.addEventListener("click", () => {
+    if (card.dataset.trusted === "0") {
+      const clientLabel = card.dataset.clientLabel || req.client_id || "this client";
+      armOrConfirmAction(approveBtn, {
+        confirmLabel: "CONFIRM?",
+        busyLabel: "SEALING...",
+        announceText: `Untrusted redirect host for ${clientLabel}. Click CONFIRM? again to approve, or press Escape to cancel.`,
+        onConfirm: () => handlePendingAction(req.request_id, "approve"),
+      });
+    } else {
+      handlePendingAction(req.request_id, "approve");
+    }
+  });
 
   const denyBtn = document.createElement("button");
   denyBtn.type = "button";
@@ -162,11 +231,32 @@ function createCovenantCard(req) {
 function updateCovenantCard(card, req) {
   const isTrusted = req.redirect_host_trusted !== false;
   card.classList.toggle("is-untrusted", !isTrusted);
+  card.dataset.trusted = isTrusted ? "1" : "0";
 
   const cName = card.querySelector(".covenant-client");
   const nextClientName = req.client_name || req.client_id || "";
+  card.dataset.clientLabel = nextClientName;
   if (cName && cName.textContent !== nextClientName) {
     cName.textContent = nextClientName;
+  }
+
+  const cardAria = `OAuth Covenant for ${nextClientName}`;
+  if (card.getAttribute("aria-label") !== cardAria) {
+    card.setAttribute("aria-label", cardAria);
+  }
+  const approveBtn = card.querySelector(".btn-seal-approve");
+  if (approveBtn) {
+    const appAria = `Approve OAuth request for ${nextClientName}`;
+    if (approveBtn.getAttribute("aria-label") !== appAria) {
+      approveBtn.setAttribute("aria-label", appAria);
+    }
+  }
+  const denyBtn = card.querySelector("[data-covenant-action='deny']");
+  if (denyBtn) {
+    const denAria = `Deny OAuth request for ${nextClientName}`;
+    if (denyBtn.getAttribute("aria-label") !== denAria) {
+      denyBtn.setAttribute("aria-label", denAria);
+    }
   }
 
   const cue = card.querySelector(".covenant-untrusted-cue");
@@ -220,13 +310,11 @@ export function renderOAuthState(data) {
   const grid = $("oauth-pending-grid");
   if (pending.length === 0) {
     syncPendingCountdownTimer(false);
-    const hasOnlyEmpty = grid.children.length === 1 && grid.firstElementChild.classList.contains("empty-cell");
-    if (!hasOnlyEmpty) {
-      grid.textContent = "";
-      const div = document.createElement("div");
-      div.className = "empty-cell mono";
-      div.textContent = "No pending OAuth authorization requests.";
-      grid.appendChild(div);
+    const existingCards = Array.from(grid.querySelectorAll(".covenant-card"));
+    if (existingCards.length > 0) {
+      existingCards.forEach((card) => removeCovenantCardWithExit(card, grid));
+    } else {
+      ensureEmptyPendingPlaceholder(grid);
     }
   } else {
     // Remove empty placeholder if present
@@ -258,7 +346,7 @@ export function renderOAuthState(data) {
     // Remove cards no longer pending
     existingCards.forEach((card, reqId) => {
       if (!activeIds.has(reqId)) {
-        card.remove();
+        removeCovenantCardWithExit(card, grid);
       }
     });
 
@@ -267,52 +355,37 @@ export function renderOAuthState(data) {
 
   // Registered Clients (keyed reconciliation by client_id)
   const cTbody = $("oauth-clients-tbody");
-  if (clients.length === 0) {
-    Array.from(cTbody.querySelectorAll("tr[data-client-id] button")).forEach((btn) => disarmButton(btn));
-    const hasOnlyEmpty = cTbody.children.length === 1 && cTbody.firstElementChild.dataset.emptyRow === "1";
-    if (!hasOnlyEmpty) {
-      cTbody.textContent = "";
+  const clientItems = clients.length === 0 ? [{ _empty: true }] : clients;
+  reconcileKeyedRows(cTbody, clientItems, {
+    getKey: (cli) => (cli._empty ? "__empty__" : String(cli.client_id || "")),
+    createRow: (cli) => {
       const tr = document.createElement("tr");
-      tr.dataset.emptyRow = "1";
-      const td = document.createElement("td");
-      td.colSpan = 5;
-      td.className = "empty-cell";
-      td.textContent = "No registered OAuth clients.";
-      tr.appendChild(td);
-      cTbody.appendChild(tr);
-    }
-  } else {
-    Array.from(cTbody.children).forEach((child) => {
-      if (!child.dataset || !child.dataset.clientId) child.remove();
-    });
-    const existingClientRows = new Map();
-    Array.from(cTbody.children).forEach((tr) => {
-      if (tr.dataset && tr.dataset.clientId) {
-        existingClientRows.set(tr.dataset.clientId, tr);
+      if (cli._empty) {
+        tr.dataset.emptyRow = "1";
+        const td = document.createElement("td");
+        td.colSpan = 5;
+        td.className = "empty-cell";
+        td.textContent = "No registered OAuth clients.";
+        tr.appendChild(td);
+        return tr;
       }
-    });
-    const activeClientIds = new Set();
-    clients.forEach((cli, idx) => {
       const cid = String(cli.client_id || "");
-      activeClientIds.add(cid);
-      let tr = existingClientRows.get(cid);
-      if (!tr) {
-        tr = document.createElement("tr");
-        tr.dataset.clientId = cid;
-        for (let i = 0; i < 4; i++) {
-          tr.appendChild(document.createElement("td"));
-        }
-        const actTd = document.createElement("td");
-        const revBtn = document.createElement("button");
-        revBtn.type = "button";
-        revBtn.className = "btn btn-eclipse-sm mono";
-        revBtn.textContent = "Revoke Client";
-        revBtn.addEventListener("click", () => revokeClient(cid, revBtn));
-        actTd.appendChild(revBtn);
-        tr.appendChild(actTd);
-        const refNode = cTbody.children[idx] || null;
-        cTbody.insertBefore(tr, refNode);
+      tr.setAttribute("data-client-id", cid);
+      for (let i = 0; i < 4; i++) {
+        tr.appendChild(document.createElement("td"));
       }
+      const actTd = document.createElement("td");
+      const revBtn = document.createElement("button");
+      revBtn.type = "button";
+      revBtn.className = "btn btn-eclipse-sm mono";
+      revBtn.textContent = "Revoke Client";
+      revBtn.addEventListener("click", () => revokeClient(cid, revBtn));
+      actTd.appendChild(revBtn);
+      tr.appendChild(actTd);
+      return tr;
+    },
+    updateRow: (tr, cli) => {
+      if (cli._empty) return;
       const vals = [
         `${cli.client_name || "Unnamed"} (${cli.client_id})`,
         cli.auth_method || "—",
@@ -325,64 +398,46 @@ export function renderOAuthState(data) {
           td.textContent = v;
         }
       });
-    });
-    existingClientRows.forEach((tr, cid) => {
-      if (!activeClientIds.has(cid)) {
-        const btn = tr.querySelector("button");
-        if (btn) disarmButton(btn);
-        tr.remove();
-      }
-    });
-  }
+    },
+    onRemove: (tr) => {
+      const btn = tr.querySelector("button");
+      if (btn) disarmButton(btn);
+    },
+  });
 
   // Active Tokens (keyed reconciliation by token_id)
   const tTbody = $("oauth-tokens-tbody");
-  if (tokens.length === 0) {
-    Array.from(tTbody.querySelectorAll("tr[data-token-id] button")).forEach((btn) => disarmButton(btn));
-    const hasOnlyEmpty = tTbody.children.length === 1 && tTbody.firstElementChild.dataset.emptyRow === "1";
-    if (!hasOnlyEmpty) {
-      tTbody.textContent = "";
+  const tokenItems = tokens.length === 0 ? [{ _empty: true }] : tokens;
+  reconcileKeyedRows(tTbody, tokenItems, {
+    getKey: (tok) => (tok._empty ? "__empty__" : String(tok.token_id || "")),
+    createRow: (tok) => {
       const tr = document.createElement("tr");
-      tr.dataset.emptyRow = "1";
-      const td = document.createElement("td");
-      td.colSpan = 7;
-      td.className = "empty-cell";
-      td.textContent = "No active access or refresh tokens.";
-      tr.appendChild(td);
-      tTbody.appendChild(tr);
-    }
-  } else {
-    Array.from(tTbody.children).forEach((child) => {
-      if (!child.dataset || !child.dataset.tokenId) child.remove();
-    });
-    const existingTokenRows = new Map();
-    Array.from(tTbody.children).forEach((tr) => {
-      if (tr.dataset && tr.dataset.tokenId) {
-        existingTokenRows.set(tr.dataset.tokenId, tr);
+      if (tok._empty) {
+        tr.dataset.emptyRow = "1";
+        const td = document.createElement("td");
+        td.colSpan = 7;
+        td.className = "empty-cell";
+        td.textContent = "No active access or refresh tokens.";
+        tr.appendChild(td);
+        return tr;
       }
-    });
-    const activeTokenIds = new Set();
-    tokens.forEach((tok, idx) => {
       const tid = String(tok.token_id || "");
-      activeTokenIds.add(tid);
-      let tr = existingTokenRows.get(tid);
-      if (!tr) {
-        tr = document.createElement("tr");
-        tr.dataset.tokenId = tid;
-        for (let i = 0; i < 6; i++) {
-          tr.appendChild(document.createElement("td"));
-        }
-        const actTd = document.createElement("td");
-        const revBtn = document.createElement("button");
-        revBtn.type = "button";
-        revBtn.className = "btn btn-eclipse-sm mono";
-        revBtn.textContent = "Revoke";
-        revBtn.addEventListener("click", () => revokeSingleToken(tid, revBtn));
-        actTd.appendChild(revBtn);
-        tr.appendChild(actTd);
-        const refNode = tTbody.children[idx] || null;
-        tTbody.insertBefore(tr, refNode);
+      tr.setAttribute("data-token-id", tid);
+      for (let i = 0; i < 6; i++) {
+        tr.appendChild(document.createElement("td"));
       }
+      const actTd = document.createElement("td");
+      const revBtn = document.createElement("button");
+      revBtn.type = "button";
+      revBtn.className = "btn btn-eclipse-sm mono";
+      revBtn.textContent = "Revoke";
+      revBtn.addEventListener("click", () => revokeSingleToken(tid, revBtn));
+      actTd.appendChild(revBtn);
+      tr.appendChild(actTd);
+      return tr;
+    },
+    updateRow: (tr, tok) => {
+      if (tok._empty) return;
       const expiryLabel = tok.non_expiring ? "NON-EXPIRING" : formatRemaining(tok.expires_at);
       const vals = [
         tok.token_preview || "***",
@@ -408,15 +463,12 @@ export function renderOAuthState(data) {
           td.textContent = v;
         }
       });
-    });
-    existingTokenRows.forEach((tr, tid) => {
-      if (!activeTokenIds.has(tid)) {
-        const btn = tr.querySelector("button");
-        if (btn) disarmButton(btn);
-        tr.remove();
-      }
-    });
-  }
+    },
+    onRemove: (tr) => {
+      const btn = tr.querySelector("button");
+      if (btn) disarmButton(btn);
+    },
+  });
 }
 
 export async function handlePendingAction(requestId, action) {
@@ -436,6 +488,12 @@ export async function handlePendingAction(requestId, action) {
     });
     state.pendingActionsInFlight.delete(requestId);
     if (res.ok && res.data) {
+      if (card && card.isConnected) {
+        card.dataset.exiting = "1";
+        card.dataset.exitAction = action;
+        card.classList.remove("is-sealing", "is-denying");
+        card.classList.add(action === "approve" ? "is-sealed" : "is-denied");
+      }
       showToast(`OAuth request ${action === "approve" ? "approved" : "denied"}`);
       const banner = $("oauth-redirect-banner");
       if (action === "approve" && res.data.redirect_url) {

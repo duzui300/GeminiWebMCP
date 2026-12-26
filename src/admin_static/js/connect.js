@@ -1,11 +1,19 @@
 import { state, $ } from "./state.js";
-import { apiFetch, showToast, armOrConfirmAction } from "./api.js";
+import {
+  apiFetch,
+  showToast,
+  armOrConfirmAction,
+  createFocusTrap,
+  initRovingTablist,
+  registerEscapeHandler,
+} from "./api.js";
 import { loadOverview } from "./overview.js";
 
 let serversReloadCallback = null;
 let reloadBannerCallback = null;
 let serverEditCallback = null;
 let bundleToolsDraft = {};
+let drawerFocusTrap = null;
 
 const DNS_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 
@@ -218,6 +226,7 @@ export function renderGeminiConnectPanel(data = state.serversData) {
     const isAct = btn.dataset.connectMode === state.connectMode;
     btn.classList.toggle("active", isAct);
     btn.setAttribute("aria-selected", isAct ? "true" : "false");
+    btn.setAttribute("tabindex", isAct ? "0" : "-1");
   });
   ["aggregated", "bundles", "subdomains"].forEach((mode) => {
     const pane = $(`connect-pane-${mode}`);
@@ -338,9 +347,11 @@ export function renderGeminiConnectPanel(data = state.serversData) {
     const isAct = btn.dataset.proxyTab === state.proxySnippetTab;
     btn.classList.toggle("active", isAct);
     btn.setAttribute("aria-selected", isAct ? "true" : "false");
+    btn.setAttribute("tabindex", isAct ? "0" : "-1");
   });
   const snippetPre = $("proxy-snippet-code");
   if (snippetPre) {
+    snippetPre.setAttribute("aria-labelledby", `proxy-tab-${state.proxySnippetTab}`);
     const iso = (state.overview && state.overview.isolation) || {};
     const proxyPort = (iso.proxy_bind || "127.0.0.1:8020").split(":").pop();
     snippetPre.textContent = buildReverseProxySnippet(
@@ -711,31 +722,57 @@ function renderConnectDrawerContent() {
   }
 
   const tabsWrap = $("connect-drawer-tabs");
-  tabsWrap.textContent = "";
   const clients = data.clients || [];
   if (!clients.some((c) => c.id === state.connectDrawerClient) && clients.length > 0) {
     state.connectDrawerClient = clients[0].id;
   }
 
   let activeClient = clients[0] || null;
-  clients.forEach((c) => {
-    const isAct = c.id === state.connectDrawerClient;
-    if (isAct) activeClient = c;
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.role = "tab";
-    btn.className = "drawer-tab-btn mono" + (isAct ? " active" : "");
-    btn.setAttribute("aria-selected", isAct ? "true" : "false");
-    btn.dataset.drawerClient = c.id;
-    btn.textContent = c.label;
-    btn.addEventListener("click", () => {
-      state.connectDrawerClient = c.id;
-      renderConnectDrawerContent();
-    });
-    tabsWrap.appendChild(btn);
-  });
+  const existingBtns = Array.from(tabsWrap.querySelectorAll("[data-drawer-client]"));
+  const sameClientOrder =
+    existingBtns.length === clients.length &&
+    clients.every((c, i) => existingBtns[i].dataset.drawerClient === c.id);
 
+  if (sameClientOrder) {
+    clients.forEach((c, i) => {
+      const isAct = c.id === state.connectDrawerClient;
+      if (isAct) activeClient = c;
+      const btn = existingBtns[i];
+      btn.classList.toggle("active", isAct);
+      btn.setAttribute("aria-selected", isAct ? "true" : "false");
+      btn.setAttribute("tabindex", isAct ? "0" : "-1");
+      if (btn.textContent !== c.label) {
+        btn.textContent = c.label;
+      }
+    });
+  } else {
+    tabsWrap.textContent = "";
+    clients.forEach((c) => {
+      const isAct = c.id === state.connectDrawerClient;
+      if (isAct) activeClient = c;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.id = `drawer-tab-${c.id}`;
+      btn.setAttribute("role", "tab");
+      btn.className = "drawer-tab-btn mono" + (isAct ? " active" : "");
+      btn.setAttribute("aria-selected", isAct ? "true" : "false");
+      btn.setAttribute("aria-controls", "connect-drawer-panel");
+      btn.setAttribute("tabindex", isAct ? "0" : "-1");
+      btn.dataset.drawerClient = c.id;
+      btn.textContent = c.label;
+      btn.addEventListener("click", () => {
+        state.connectDrawerClient = c.id;
+        renderConnectDrawerContent();
+      });
+      tabsWrap.appendChild(btn);
+    });
+  }
+
+  const drawerPanel = $("connect-drawer-panel");
   if (activeClient) {
+    if (drawerPanel) {
+      drawerPanel.setAttribute("aria-labelledby", `drawer-tab-${activeClient.id}`);
+    }
     $("connect-drawer-client-label").textContent = activeClient.label.toUpperCase();
     $("connect-drawer-code").textContent = activeClient.snippet || "";
   }
@@ -768,16 +805,28 @@ export async function openConnectDrawer(targetId, triggerEl = null, kind = "serv
   $("connect-drawer-backdrop").classList.remove("hidden");
   const drawer = $("connect-drawer");
   drawer.classList.remove("hidden");
-  drawer.focus();
+  if (!drawerFocusTrap) {
+    drawerFocusTrap = createFocusTrap(drawer);
+  }
+  drawerFocusTrap.activate();
+  const activeTab = drawer.querySelector('.drawer-tab-btn[aria-selected="true"]');
+  if (activeTab) {
+    activeTab.focus();
+  } else {
+    drawer.focus();
+  }
 }
 
-export function closeConnectDrawer() {
+export function closeConnectDrawer({ restoreFocus = true } = {}) {
   const drawer = $("connect-drawer");
   const backdrop = $("connect-drawer-backdrop");
   if (drawer) drawer.classList.add("hidden");
   if (backdrop) backdrop.classList.add("hidden");
+  if (drawerFocusTrap) {
+    drawerFocusTrap.deactivate();
+  }
   state.connectDrawerServerId = null;
-  if (state.connectDrawerTriggerEl && typeof state.connectDrawerTriggerEl.focus === "function") {
+  if (restoreFocus && state.connectDrawerTriggerEl && typeof state.connectDrawerTriggerEl.focus === "function") {
     state.connectDrawerTriggerEl.focus();
   }
   state.connectDrawerTriggerEl = null;
@@ -791,12 +840,48 @@ export function initConnectListeners() {
     });
   });
 
+  const modeTablist = $("connect-mode-tablist");
+  if (modeTablist) {
+    initRovingTablist(modeTablist, {
+      onActivate: (tabBtn) => {
+        if (tabBtn.dataset.connectMode) {
+          state.connectMode = tabBtn.dataset.connectMode;
+          renderGeminiConnectPanel();
+        }
+      },
+    });
+  }
+
   document.querySelectorAll("[data-proxy-tab]").forEach((btn) => {
     btn.addEventListener("click", () => {
       state.proxySnippetTab = btn.dataset.proxyTab;
       renderGeminiConnectPanel();
     });
   });
+
+  const proxyTablist = $("proxy-provider-tablist");
+  if (proxyTablist) {
+    initRovingTablist(proxyTablist, {
+      onActivate: (tabBtn) => {
+        if (tabBtn.dataset.proxyTab) {
+          state.proxySnippetTab = tabBtn.dataset.proxyTab;
+          renderGeminiConnectPanel();
+        }
+      },
+    });
+  }
+
+  const drawerTabs = $("connect-drawer-tabs");
+  if (drawerTabs) {
+    initRovingTablist(drawerTabs, {
+      onActivate: (tabBtn) => {
+        if (tabBtn.dataset.drawerClient) {
+          state.connectDrawerClient = tabBtn.dataset.drawerClient;
+          renderConnectDrawerContent();
+        }
+      },
+    });
+  }
 
   const baseInput = $("connect-base-domain");
   if (baseInput) {
@@ -875,13 +960,12 @@ export function initConnectListeners() {
     });
   }
 
-  document.addEventListener("keydown", (evt) => {
-    if (evt.key === "Escape") {
-      const drawer = $("connect-drawer");
-      if (drawer && !drawer.classList.contains("hidden")) {
-        evt.preventDefault();
-        closeConnectDrawer();
-      }
+  registerEscapeHandler("connect-drawer", 60, () => {
+    const drawer = $("connect-drawer");
+    if (drawer && !drawer.classList.contains("hidden")) {
+      closeConnectDrawer();
+      return true;
     }
+    return false;
   });
 }

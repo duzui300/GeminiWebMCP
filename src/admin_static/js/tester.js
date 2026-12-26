@@ -321,6 +321,17 @@ export async function runEndpointTest(withToolCall) {
   }
 }
 
+function updateActiveStepSelection() {
+  const list = $("tester-steps-list");
+  if (!list) return;
+  const buttons = list.querySelectorAll(".step-item");
+  buttons.forEach((btn, idx) => {
+    const isAct = idx === state.selectedStepIdx;
+    btn.classList.toggle("active", isAct);
+    btn.setAttribute("aria-pressed", isAct ? "true" : "false");
+  });
+}
+
 export function renderTestResult(result) {
   const tools = Array.isArray(result.tools) ? result.tools : [];
   state.discoveredTools = tools;
@@ -354,7 +365,9 @@ export function renderTestResult(result) {
   steps.forEach((step, idx) => {
     const btn = document.createElement("button");
     btn.type = "button";
-    btn.className = "step-item" + (idx === state.selectedStepIdx ? " active" : "");
+    const isAct = idx === state.selectedStepIdx;
+    btn.className = "step-item" + (isAct ? " active" : "");
+    btn.setAttribute("aria-pressed", isAct ? "true" : "false");
 
     const left = document.createElement("span");
     const badge = document.createElement("span");
@@ -373,7 +386,8 @@ export function renderTestResult(result) {
     btn.appendChild(latency);
     btn.addEventListener("click", () => {
       state.selectedStepIdx = idx;
-      renderTestResult(state.testResult);
+      updateActiveStepSelection();
+      renderInspector();
     });
     list.appendChild(btn);
   });

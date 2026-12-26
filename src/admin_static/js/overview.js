@@ -1,5 +1,5 @@
 import { state, $, SVG_NS } from "./state.js";
-import { apiFetch } from "./api.js";
+import { apiFetch, updateTabBarOverflow, registerEscapeHandler, reconcileKeyedRows } from "./api.js";
 import { updateTesterEndpointPreview, resetTesterServerState } from "./tester.js";
 import { jumpToFaultLogs } from "./logs.js";
 
@@ -7,6 +7,8 @@ const OUTER_RING_RADIUS = 160;
 const OUTER_CIRC = 2 * Math.PI * OUTER_RING_RADIUS;
 
 let tabActivator = null;
+let activePopoverRune = null;
+let popoverEscapeRegistered = false;
 
 export function setTabActivator(fn) {
   tabActivator = typeof fn === "function" ? fn : null;
@@ -187,6 +189,7 @@ export function renderTopBar(ov) {
   const badge = $("tab-oauth-badge");
   badge.textContent = String(pendingCount);
   badge.classList.toggle("hidden", pendingCount === 0);
+  window.requestAnimationFrame(updateTabBarOverflow);
 }
 
 function synthesizeCombinedHealth(bridgeServers, memberIds) {
@@ -261,7 +264,7 @@ export function updateOuterOAuthArc(ov = state.overview) {
     outerArc.setAttribute("stroke", "#DC2626");
     outerArc.setAttribute("stroke-dashoffset", (OUTER_CIRC * 0.88).toFixed(2));
     outerArc.classList.add("is-offline");
-    outerSub.setAttribute("fill", "#DC2626");
+    outerSub.setAttribute("fill", "#F87171");
     outerSub.textContent = `PROXY OFFLINE · ${pendingCount} PENDING (STORE)`;
     return;
   }
@@ -404,6 +407,63 @@ function ensureAstrolabeTicks() {
   });
 }
 
+function ensurePopoverEscapeHandler() {
+  if (popoverEscapeRegistered) return;
+  popoverEscapeRegistered = true;
+  registerEscapeHandler("rune-popover", 80, () => {
+    const pop = $("astrolabe-rune-popover");
+    if (pop && !pop.classList.contains("hidden")) {
+      hideRunePopover();
+      return true;
+    }
+    return false;
+  });
+}
+
+function updateRunePopoverContent(g) {
+  const pop = $("astrolabe-rune-popover");
+  if (!pop || !g) return;
+  const slotEl = $("rune-popover-slot");
+  const statusEl = $("rune-popover-status");
+  const pidEl = $("rune-popover-pid");
+  const infEl = $("rune-popover-inflight");
+  const strEl = $("rune-popover-streams");
+
+  if (slotEl) slotEl.textContent = g.dataset.slotTag || `SLOT_${String(g.dataset.slot || "0").padStart(2, "0")}`;
+  if (statusEl) {
+    statusEl.textContent = g.dataset.statusLabel || "IDLE";
+    statusEl.className = "state-pill" + (g.dataset.statusClass ? ` ${g.dataset.statusClass}` : "");
+  }
+  if (pidEl) pidEl.textContent = g.dataset.pid || "—";
+  if (infEl) infEl.textContent = g.dataset.inFlight || "0";
+  if (strEl) strEl.textContent = g.dataset.activeStreams || "0";
+
+  pop.classList.remove("quad-tl", "quad-tr", "quad-bl", "quad-br");
+  pop.classList.add(g.dataset.quadrant || "quad-tr");
+}
+
+function showRunePopover(g) {
+  ensurePopoverEscapeHandler();
+  const pop = $("astrolabe-rune-popover");
+  if (!pop || !g) return;
+  if (activePopoverRune && activePopoverRune !== g) {
+    activePopoverRune.removeAttribute("aria-describedby");
+  }
+  activePopoverRune = g;
+  updateRunePopoverContent(g);
+  g.setAttribute("aria-describedby", "astrolabe-rune-popover");
+  pop.classList.remove("hidden");
+}
+
+export function hideRunePopover() {
+  const pop = $("astrolabe-rune-popover");
+  if (pop) pop.classList.add("hidden");
+  if (activePopoverRune) {
+    activePopoverRune.removeAttribute("aria-describedby");
+    activePopoverRune = null;
+  }
+}
+
 function createWorkerRuneElement(workerKey, slot) {
   const g = document.createElementNS(SVG_NS, "g");
   g.setAttribute("class", "worker-rune");
@@ -411,9 +471,6 @@ function createWorkerRuneElement(workerKey, slot) {
   g.setAttribute("role", "button");
   g.dataset.workerKey = String(workerKey);
   g.dataset.slot = String(slot);
-
-  const titleEl = document.createElementNS(SVG_NS, "title");
-  g.appendChild(titleEl);
 
   const filament = document.createElementNS(SVG_NS, "line");
   filament.setAttribute("class", "worker-rune-filament");
@@ -476,10 +533,29 @@ function createWorkerRuneElement(workerKey, slot) {
       activate();
     }
   });
-  g.addEventListener("mouseenter", () => setWorkerRowHover(g.dataset.workerKey || g.dataset.slot, true));
-  g.addEventListener("mouseleave", () => setWorkerRowHover(g.dataset.workerKey || g.dataset.slot, false));
-  g.addEventListener("focus", () => setWorkerRowHover(g.dataset.workerKey || g.dataset.slot, true));
-  g.addEventListener("blur", () => setWorkerRowHover(g.dataset.workerKey || g.dataset.slot, false));
+  g.addEventListener("mouseenter", () => {
+    setWorkerRowHover(g.dataset.workerKey || g.dataset.slot, true);
+    showRunePopover(g);
+  });
+  g.addEventListener("mouseleave", () => {
+    setWorkerRowHover(g.dataset.workerKey || g.dataset.slot, false);
+    if (document.activeElement !== g) {
+      hideRunePopover();
+    }
+  });
+  g.addEventListener("focus", () => {
+    setWorkerRowHover(g.dataset.workerKey || g.dataset.slot, true);
+    showRunePopover(g);
+  });
+  g.addEventListener("blur", () => {
+    setWorkerRowHover(g.dataset.workerKey || g.dataset.slot, false);
+    if (activePopoverRune === g) {
+      hideRunePopover();
+    }
+  });
+  g.addEventListener("touchstart", () => {
+    showRunePopover(g);
+  }, { passive: true });
 
   return g;
 }
@@ -553,7 +629,7 @@ export function renderAstrolabe(ov) {
       corePulse.classList.remove("is-online");
       corePulse.classList.add("is-offline");
     }
-    coreState.setAttribute("fill", "#DC2626");
+    coreState.setAttribute("fill", "#F87171");
     coreState.textContent = "ECLIPSE · OFFLINE";
   }
 
@@ -574,10 +650,14 @@ export function renderAstrolabe(ov) {
   const poolSize = (srvHealth && srvHealth.pool_size) || workers.length || (configuredSrv ? configuredSrv.pool_size : 0);
   const count = isCombined ? workers.length : Math.max(poolSize, workers.length);
 
-  let busyCount = 0;
-  const orbitRadius = 126;
+  // 3 Density Tiers: Standard (1-8), Compact (9-16), Dual-Orbit (17-64)
+  const isDense = count >= 17;
+  const isCompact = count >= 9 && count <= 16;
   const innerRingRadius = 96;
-  const socketRadius = 11;
+  const socketRadius = isDense ? 7 : (isCompact ? 9 : 11);
+  const ringRadius = isDense ? 10 : (isCompact ? 12 : 15);
+
+  let busyCount = 0;
   const activeSlotKeys = new Set();
 
   for (let i = 0; i < count; i++) {
@@ -590,6 +670,7 @@ export function renderAstrolabe(ov) {
     const isFault = iso.bridge_reachable && w.pid && !w.alive;
     if (isBusy) busyCount += 1;
 
+    const orbitRadius = isDense ? (i % 2 === 0 ? 114 : 138) : 126;
     const angle = -Math.PI / 2 + (2 * Math.PI * i) / Math.max(count, 1);
     const cosA = Math.cos(angle);
     const sinA = Math.sin(angle);
@@ -612,6 +693,8 @@ export function renderAstrolabe(ov) {
     g.classList.toggle("is-busy", isBusy && iso.bridge_reachable && !isFault);
     g.classList.toggle("is-fault", Boolean(isFault || !iso.bridge_reachable));
     g.classList.toggle("is-selected", state.selectedWorkerSlot === slotKey);
+    g.classList.toggle("is-compact", isCompact);
+    g.classList.toggle("is-dense", isDense);
     g.dataset.workerKey = slotKey;
     g.dataset.slot = String(slotNum);
     g.dataset.fault = isFault ? "1" : "0";
@@ -644,10 +727,13 @@ export function renderAstrolabe(ov) {
       }
     }
 
+    const ring = g.querySelector(".worker-rune-ring");
+    if (ring) ring.setAttribute("r", String(ringRadius));
     const socket = g.querySelector(".worker-rune-socket");
+    if (socket) socket.setAttribute("r", String(socketRadius));
     const corePip = g.querySelector(".worker-rune-core");
     const poly = g.querySelector(".worker-rune-poly");
-    const size = isBusy ? 8.2 : 6.8;
+    const size = isDense ? (isBusy ? 5.2 : 4.2) : (isCompact ? (isBusy ? 6.6 : 5.4) : (isBusy ? 8.2 : 6.8));
     poly.setAttribute("points", `0,-${size} ${size},0 0,${size} -${size},0`);
 
     if (isFault || !iso.bridge_reachable) {
@@ -677,16 +763,32 @@ export function renderAstrolabe(ov) {
     }
 
     const label = g.querySelector(".svg-rune-label");
-    label.setAttribute("y", y < 200 ? "-15" : "21");
+    if (isDense) {
+      const inward = socketRadius + 5.5;
+      label.setAttribute("x", (-inward * cosA).toFixed(1));
+      label.setAttribute("y", (-inward * sinA + 2.2).toFixed(1));
+    } else if (isCompact) {
+      const inward = socketRadius + 7;
+      label.setAttribute("x", (-inward * cosA).toFixed(1));
+      label.setAttribute("y", (-inward * sinA + 2.5).toFixed(1));
+    } else {
+      label.setAttribute("x", "0");
+      label.setAttribute("y", sinA > 0.25 ? String(-(socketRadius + 5)) : String(socketRadius + 9));
+    }
+
     let statusLabel = "STANDBY";
+    let statusClass = "";
     if (!iso.bridge_reachable) {
       statusLabel = "OFF";
-      label.setAttribute("fill", "#DC2626");
+      statusClass = "is-error";
+      label.setAttribute("fill", "#F87171");
     } else if (isFault) {
       statusLabel = "FAULT";
-      label.setAttribute("fill", "#DC2626");
+      statusClass = "is-error";
+      label.setAttribute("fill", "#F87171");
     } else if (isBusy) {
       statusLabel = "BUSY";
+      statusClass = "is-busy";
       label.setAttribute("fill", "#F2CA50");
     } else if (w.alive) {
       statusLabel = "IDLE";
@@ -696,28 +798,40 @@ export function renderAstrolabe(ov) {
       label.setAttribute("fill", "#9CA3AF");
     }
     const nextLabelText = isCombined && w._server_id
-      ? (count > 8 ? `${w._server_id.slice(0, 3)}:${slotNum}` : `${w._server_id.slice(0, 4)}:${slotNum}·${statusLabel}`)
-      : `W${slotNum}·${statusLabel}`;
+      ? ((isCompact || isDense) ? `${w._server_id.slice(0, 3)}:${slotNum}` : `${w._server_id.slice(0, 4)}:${slotNum}·${statusLabel}`)
+      : ((isCompact || isDense) ? `W${slotNum}` : `W${slotNum}·${statusLabel}`);
     if (label.textContent !== nextLabelText) {
       label.textContent = nextLabelText;
     }
 
     const pidText = w.pid ? `PID ${w.pid}` : "not spawned";
     const inFlight = w.in_flight || 0;
+    const activeStreams = w.active_streams || 0;
     const slotTag = isCombined && w._server_id
       ? `${w._server_id} · SLOT_${String(slotNum).padStart(2, "0")}`
       : `SLOT_${String(slotNum).padStart(2, "0")}`;
     const infoText = `${slotTag} · ${statusLabel} · ${pidText} · ${inFlight} in-flight`;
     g.setAttribute("aria-label", `Inspect ${infoText}`);
-    const titleEl = g.querySelector("title");
-    if (titleEl && titleEl.textContent !== infoText) {
-      titleEl.textContent = infoText;
+    g.dataset.slotTag = slotTag;
+    g.dataset.statusLabel = statusLabel;
+    g.dataset.statusClass = statusClass;
+    g.dataset.inFlight = String(inFlight);
+    g.dataset.activeStreams = String(activeStreams);
+    // Position popover in the opposite vertical half so it does not cover the active rune
+    g.dataset.quadrant = y < 200
+      ? (x < 200 ? "quad-br" : "quad-bl")
+      : (x < 200 ? "quad-tr" : "quad-tl");
+    if (activePopoverRune === g) {
+      updateRunePopoverContent(g);
     }
   }
 
   // Remove stale runes no longer in the pool
   existingRunes.forEach((node, key) => {
     if (!activeSlotKeys.has(key)) {
+      if (activePopoverRune === node) {
+        hideRunePopover();
+      }
       node.remove();
     }
   });
@@ -898,114 +1012,114 @@ export function renderWorkersAndSessions(ov) {
     : `/mcp/${state.selectedServerId}`;
   $("workers-meta").textContent = `${routeLabel} · ${poolSize} slots`;
 
+  let workerItems;
   if (!ov.isolation || !ov.isolation.bridge_reachable) {
     const bridgeBind = (ov.isolation && ov.isolation.bridge_bind) || "127.0.0.1:8010";
-    const headText = `Bridge unreachable at ${bridgeBind} (${ov.bridge_error || "connection refused"})`;
-    let existing = workersTbody.querySelector('tr[data-empty-state="unreachable"]');
-    if (!existing) {
-      workersTbody.textContent = "";
-      const tr = document.createElement("tr");
-      tr.dataset.emptyState = "unreachable";
-      const td = document.createElement("td");
-      td.colSpan = 9;
-      td.className = "empty-cell bridge-unreachable-cell";
-
-      const wrap = document.createElement("div");
-      wrap.className = "bridge-unreachable-box";
-
-      const head = document.createElement("div");
-      head.className = "text-eclipse bridge-unreachable-head";
-      head.textContent = headText;
-
-      const hint = document.createElement("div");
-      hint.className = "bridge-unreachable-hint text-muted";
-      hint.textContent = "Next steps: Start the local bridge (`python3 src/bridge.py`), check port 8010 parity, or run Readiness & Doctor.";
-
-      const actions = document.createElement("div");
-      actions.className = "action-row";
-      const diagBtn = document.createElement("button");
-      diagBtn.type = "button";
-      diagBtn.className = "btn btn-brass-outline-sm mono";
-      diagBtn.textContent = "Open Readiness & Doctor";
-      diagBtn.addEventListener("click", () => {
-        if (tabActivator) tabActivator("diagnostics");
-      });
-      actions.appendChild(diagBtn);
-
-      wrap.appendChild(head);
-      wrap.appendChild(hint);
-      wrap.appendChild(actions);
-      td.appendChild(wrap);
-      tr.appendChild(td);
-      workersTbody.appendChild(tr);
-    } else {
-      const headEl = existing.querySelector(".bridge-unreachable-head");
-      if (headEl && headEl.textContent !== headText) {
-        headEl.textContent = headText;
-      }
-    }
+    workerItems = [{
+      _placeholder: "unreachable",
+      headText: `Bridge unreachable at ${bridgeBind} (${ov.bridge_error || "connection refused"})`,
+    }];
   } else if (workers.length === 0) {
-    const existing = workersTbody.querySelector('tr[data-empty-state="empty"]');
-    if (!existing || workersTbody.children.length !== 1) {
-      workersTbody.textContent = "";
-      const tr = document.createElement("tr");
-      tr.dataset.emptyState = "empty";
-      const td = document.createElement("td");
-      td.colSpan = 9;
-      td.className = "empty-cell";
-      td.textContent = "No worker slots spawned yet (lazy pool).";
-      tr.appendChild(td);
-      workersTbody.appendChild(tr);
-    }
+    workerItems = [{ _placeholder: "empty" }];
   } else {
-    Array.from(workersTbody.children).forEach((child) => {
-      if (!child.dataset || !child.dataset.workerKey) child.remove();
-    });
-    const existingRows = new Map();
-    Array.from(workersTbody.children).forEach((tr) => {
-      if (tr.dataset && tr.dataset.workerKey) {
-        existingRows.set(tr.dataset.workerKey, tr);
-      }
-    });
-    const activeKeys = new Set();
+    workerItems = workers;
+  }
 
-    workers.forEach((w, idx) => {
+  reconcileKeyedRows(workersTbody, workerItems, {
+    getKey: (w, idx) => {
+      if (w._placeholder) return `__placeholder__:${w._placeholder}`;
+      const slotNum = w.slot !== undefined ? w.slot : idx;
+      return w._worker_key || `${w._server_id || state.selectedServerId}:${slotNum}`;
+    },
+    createRow: (w, idx) => {
+      const tr = document.createElement("tr");
+      if (w._placeholder === "unreachable") {
+        tr.dataset.emptyState = "unreachable";
+        const td = document.createElement("td");
+        td.colSpan = 9;
+        td.className = "empty-cell bridge-unreachable-cell";
+
+        const wrap = document.createElement("div");
+        wrap.className = "bridge-unreachable-box";
+
+        const head = document.createElement("div");
+        head.className = "text-eclipse bridge-unreachable-head";
+        head.textContent = w.headText;
+
+        const hint = document.createElement("div");
+        hint.className = "bridge-unreachable-hint text-muted";
+        hint.textContent = "Next steps: Start the local bridge (`python3 src/bridge.py`), check port 8010 parity, or run Readiness & Doctor.";
+
+        const actions = document.createElement("div");
+        actions.className = "action-row";
+        const diagBtn = document.createElement("button");
+        diagBtn.type = "button";
+        diagBtn.className = "btn btn-brass-outline-sm mono";
+        diagBtn.textContent = "Open Readiness & Doctor";
+        diagBtn.addEventListener("click", () => {
+          if (tabActivator) tabActivator("diagnostics");
+        });
+        actions.appendChild(diagBtn);
+
+        wrap.appendChild(head);
+        wrap.appendChild(hint);
+        wrap.appendChild(actions);
+        td.appendChild(wrap);
+        tr.appendChild(td);
+        return tr;
+      }
+      if (w._placeholder === "empty") {
+        tr.dataset.emptyState = "empty";
+        const td = document.createElement("td");
+        td.colSpan = 9;
+        td.className = "empty-cell";
+        td.textContent = "No worker slots spawned yet (lazy pool).";
+        tr.appendChild(td);
+        return tr;
+      }
+
       const slotNum = w.slot !== undefined ? w.slot : idx;
       const workerKey = w._worker_key || `${w._server_id || state.selectedServerId}:${slotNum}`;
-      activeKeys.add(workerKey);
-
-      let tr = existingRows.get(workerKey);
-      if (!tr) {
-        tr = document.createElement("tr");
-        tr.dataset.workerKey = workerKey;
-        tr.dataset.slot = String(slotNum);
-        for (let c = 0; c < 9; c++) {
-          const td = document.createElement("td");
-          if (c === 2) {
-            const span = document.createElement("span");
-            span.className = "state-pill";
-            td.appendChild(span);
-          }
-          tr.appendChild(td);
+      tr.dataset.workerKey = workerKey;
+      tr.dataset.slot = String(slotNum);
+      for (let c = 0; c < 9; c++) {
+        const td = document.createElement("td");
+        if (c === 2) {
+          const span = document.createElement("span");
+          span.className = "state-pill";
+          td.appendChild(span);
         }
-        const onJump = () => {
-          if (tr.dataset.fault === "1") {
-            const sNum = Number(tr.dataset.slot);
-            const pVal = tr.dataset.pid ? Number(tr.dataset.pid) : null;
-            jumpToFaultLogs(sNum, pVal);
-          }
-        };
-        tr.addEventListener("click", onJump);
-        tr.addEventListener("keydown", (evt) => {
-          if (tr.dataset.fault === "1" && (evt.key === "Enter" || evt.key === " ")) {
-            evt.preventDefault();
-            onJump();
-          }
-        });
-        const refNode = workersTbody.children[idx] || null;
-        workersTbody.insertBefore(tr, refNode);
+        tr.appendChild(td);
       }
+      const onJump = () => {
+        if (tr.dataset.fault === "1") {
+          const sNum = Number(tr.dataset.slot);
+          const pVal = tr.dataset.pid ? Number(tr.dataset.pid) : null;
+          jumpToFaultLogs(sNum, pVal);
+        }
+      };
+      tr.addEventListener("click", onJump);
+      tr.addEventListener("keydown", (evt) => {
+        if (tr.dataset.fault === "1" && (evt.key === "Enter" || evt.key === " ")) {
+          evt.preventDefault();
+          onJump();
+        }
+      });
+      return tr;
+    },
+    updateRow: (tr, w, idx) => {
+      if (w._placeholder === "unreachable") {
+        const headEl = tr.querySelector(".bridge-unreachable-head");
+        if (headEl && headEl.textContent !== w.headText) {
+          headEl.textContent = w.headText;
+        }
+        return;
+      }
+      if (w._placeholder) return;
 
+      const slotNum = w.slot !== undefined ? w.slot : idx;
+      const workerKey = w._worker_key || `${w._server_id || state.selectedServerId}:${slotNum}`;
+      tr.dataset.workerKey = workerKey;
       tr.dataset.slot = String(slotNum);
       tr.dataset.pid = w.pid ? String(w.pid) : "";
       tr.classList.toggle("is-selected", state.selectedWorkerSlot === workerKey);
@@ -1057,12 +1171,8 @@ export function renderWorkersAndSessions(ov) {
           td.textContent = val;
         }
       });
-    });
-
-    existingRows.forEach((tr, key) => {
-      if (!activeKeys.has(key)) tr.remove();
-    });
-  }
+    },
+  });
 
   const sessions = (srvHealth && Array.isArray(srvHealth.sessions)) ? srvHealth.sessions : [];
   $("sessions-meta").textContent = `${sessions.length} active`;
