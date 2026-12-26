@@ -40,10 +40,12 @@ _SRC_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 _JS_MODULES: Tuple[str, ...] = (
     "state.js",
+    "ui_helpers.js",
     "dom_utils.js",
     "api.js",
     "auth.js",
     "almanac.js",
+    "astrolabe_runes.js",
     "astrolabe.js",
     "overview.js",
     "logs.js",
@@ -53,6 +55,7 @@ _JS_MODULES: Tuple[str, ...] = (
     "bundles.js",
     "connect_drawer.js",
     "connect.js",
+    "oauth_covenants.js",
     "oauth.js",
     "tester.js",
     "diagnostics.js",

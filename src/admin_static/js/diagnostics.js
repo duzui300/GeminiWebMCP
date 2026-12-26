@@ -1,5 +1,6 @@
 import { state, $, setState } from "./state.js";
-import { apiFetch, showToast, updateTabBarOverflow } from "./api.js";
+import { apiFetch } from "./api.js";
+import { showToast, updateTabBarOverflow } from "./ui_helpers.js";
 import { copyTextWithToast } from "./dom_utils.js";
 
 const DEFAULT_CATEGORIES = [

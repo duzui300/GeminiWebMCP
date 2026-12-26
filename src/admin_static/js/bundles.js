@@ -1,17 +1,39 @@
 import { state, $, setState } from "./state.js";
-import { apiFetch, showToast, armOrConfirmAction } from "./api.js";
+import { apiFetch } from "./api.js";
+import { showToast, armOrConfirmAction } from "./ui_helpers.js";
 import { copyTextWithToast, getPrimaryEndpointUrl } from "./dom_utils.js";
 import { loadOverview } from "./overview.js";
 import {
   openConnectDrawer,
 } from "./connect_drawer.js";
-import {
-  invokeServersReloadCallback,
-  invokeReloadBannerCallback,
-  hasReloadBannerCallback,
-} from "./connect.js";
 
 let bundleToolsDraft = {};
+let serversReloadCallback = null;
+let reloadBannerCallback = null;
+
+export function setServersReloadCallback(fn) {
+  serversReloadCallback = typeof fn === "function" ? fn : null;
+}
+
+export function setReloadBannerCallback(fn) {
+  reloadBannerCallback = typeof fn === "function" ? fn : null;
+}
+
+export async function invokeServersReloadCallback() {
+  if (serversReloadCallback) {
+    await serversReloadCallback();
+  }
+}
+
+export function hasReloadBannerCallback() {
+  return Boolean(reloadBannerCallback);
+}
+
+export function invokeReloadBannerCallback(reloadInfo, prefix) {
+  if (typeof reloadBannerCallback === "function") {
+    reloadBannerCallback(reloadInfo, prefix);
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Virtual Bundles Editor

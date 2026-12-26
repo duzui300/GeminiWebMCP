@@ -1,5 +1,5 @@
 import { state, $, setState } from "./state.js";
-import { initRovingTablist, registerEscapeHandler } from "./api.js";
+import { initRovingTablist, registerEscapeHandler } from "./ui_helpers.js";
 import { copyTextWithToast, getPrimaryEndpointUrl } from "./dom_utils.js";
 import {
   renderBundleMemberCheckboxes,
@@ -8,6 +8,11 @@ import {
   resetBundleForm,
   saveBundleForm,
   deleteBundle,
+  setServersReloadCallback,
+  setReloadBannerCallback,
+  invokeServersReloadCallback,
+  hasReloadBannerCallback,
+  invokeReloadBannerCallback,
 } from "./bundles.js";
 import {
   renderConnectDrawerContent,
@@ -23,12 +28,15 @@ export {
   resetBundleForm,
   saveBundleForm,
   deleteBundle,
+  setServersReloadCallback,
+  setReloadBannerCallback,
+  invokeServersReloadCallback,
+  hasReloadBannerCallback,
+  invokeReloadBannerCallback,
   openConnectDrawer,
   closeConnectDrawer,
 };
 
-let serversReloadCallback = null;
-let reloadBannerCallback = null;
 let serverEditCallback = null;
 
 const DNS_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
@@ -37,32 +45,8 @@ export function isValidDnsLabel(label) {
   return Boolean(label && DNS_LABEL_RE.test(String(label).trim().toLowerCase()));
 }
 
-export function setServersReloadCallback(fn) {
-  serversReloadCallback = typeof fn === "function" ? fn : null;
-}
-
-export function setReloadBannerCallback(fn) {
-  reloadBannerCallback = typeof fn === "function" ? fn : null;
-}
-
 export function setServerEditCallback(fn) {
   serverEditCallback = typeof fn === "function" ? fn : null;
-}
-
-export async function invokeServersReloadCallback() {
-  if (serversReloadCallback) {
-    await serversReloadCallback();
-  }
-}
-
-export function hasReloadBannerCallback() {
-  return Boolean(reloadBannerCallback);
-}
-
-export function invokeReloadBannerCallback(reloadInfo, prefix) {
-  if (reloadBannerCallback) {
-    reloadBannerCallback(reloadInfo, prefix);
-  }
 }
 
 export function getAggregatedUrl(data = state.serversData) {

@@ -1,5 +1,6 @@
 import { state, $, setState } from "./state.js";
-import { apiFetch, showToast, createFocusTrap } from "./api.js";
+import { apiFetch } from "./api.js";
+import { showToast, createFocusTrap } from "./ui_helpers.js";
 
 let drawerFocusTrap = null;
 

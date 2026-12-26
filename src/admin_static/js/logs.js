@@ -1,5 +1,6 @@
 import { state, $, setState, appendLogEntries } from "./state.js";
-import { apiFetch, showToast } from "./api.js";
+import { apiFetch } from "./api.js";
+import { showToast } from "./ui_helpers.js";
 import { downloadBlobFile, copyWithDownloadFallback } from "./dom_utils.js";
 
 let logsTabActivator = null;

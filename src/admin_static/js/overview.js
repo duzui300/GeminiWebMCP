@@ -1,5 +1,6 @@
 import { state, $, setState } from "./state.js";
-import { apiFetch, updateTabBarOverflow, reconcileKeyedRows } from "./api.js";
+import { apiFetch } from "./api.js";
+import { updateTabBarOverflow, reconcileKeyedRows } from "./ui_helpers.js";
 import { updateTesterEndpointPreview, resetTesterServerState } from "./tester.js";
 import { jumpToFaultLogs } from "./logs.js";
 import {
@@ -8,6 +9,7 @@ import {
   startDialTimer,
   stopDialTimer,
   hideRunePopover,
+  setAstrolabeHandlers,
 } from "./astrolabe.js";
 import { computeLunarPhase, renderCelestialAlmanac } from "./almanac.js";
 
@@ -22,6 +24,13 @@ export {
 };
 
 let tabActivator = null;
+
+setAstrolabeHandlers({
+  getSelectedServerHealth,
+  selectWorkerSlot,
+  setWorkerRowHover,
+  jumpToFaultLogs,
+});
 
 export function setTabActivator(fn) {
   tabActivator = typeof fn === "function" ? fn : null;

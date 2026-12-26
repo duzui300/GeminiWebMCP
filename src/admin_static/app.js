@@ -1,5 +1,5 @@
 import { state, $, setState, toggleStateFlag, clearLogEntries } from "./js/state.js";
-import { initToastControls, updateTabBarOverflow } from "./js/api.js";
+import { initToastControls, updateTabBarOverflow, initRovingTablist } from "./js/ui_helpers.js";
 import { checkSession, submitLogin, logout } from "./js/auth.js";
 import { renderAstrolabe, renderWorkersAndSessions, setTabActivator } from "./js/overview.js";
 import { renderLogs, initLogsListeners, setLogsTabActivator } from "./js/logs.js";
@@ -109,31 +109,19 @@ function initEventListeners() {
 
   // Right pane tabs: click + roving tabindex keyboard navigation (ArrowLeft/ArrowRight/Home/End)
   const tabBtns = Array.from(document.querySelectorAll(".tab-btn"));
-  tabBtns.forEach((btn, idx) => {
+  tabBtns.forEach((btn) => {
     btn.addEventListener("click", () => {
       activateTab(btn.dataset.tab, { focusTab: false });
     });
-    btn.addEventListener("keydown", (evt) => {
-      let nextIdx = null;
-      if (evt.key === "ArrowRight") {
-        nextIdx = (idx + 1) % tabBtns.length;
-      } else if (evt.key === "ArrowLeft") {
-        nextIdx = (idx - 1 + tabBtns.length) % tabBtns.length;
-      } else if (evt.key === "Home") {
-        nextIdx = 0;
-      } else if (evt.key === "End") {
-        nextIdx = tabBtns.length - 1;
-      }
-      if (nextIdx !== null) {
-        evt.preventDefault();
-        activateTab(tabBtns[nextIdx].dataset.tab, { focusTab: true });
-      }
-    });
   });
 
-  // Tab bar overflow cues
+  // Tab bar roving keyboard navigation & overflow cues
   const tabBar = $("admin-tab-bar");
   if (tabBar) {
+    initRovingTablist(tabBar, {
+      tabSelector: ".tab-btn",
+      onActivate: (tabBtn) => activateTab(tabBtn.dataset.tab, { focusTab: true }),
+    });
     tabBar.addEventListener("scroll", updateTabBarOverflow, { passive: true });
     window.addEventListener("resize", updateTabBarOverflow);
     if (typeof ResizeObserver !== "undefined") {

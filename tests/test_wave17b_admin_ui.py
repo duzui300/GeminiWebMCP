@@ -314,17 +314,21 @@ class TestWave17BAdminUI(unittest.TestCase):
         )
 
     def test_astrolabe_js_imports_jumpToFaultLogs_and_toggles_is_fault(self) -> None:
-        astrolabe_js = self.modules["js/astrolabe.js"]
+        overview_js = self.modules["js/overview.js"]
+        astrolabe_runes_js = self.modules["js/astrolabe_runes.js"]
         self.assertRegex(
-            astrolabe_js,
+            overview_js,
             r'import\s*\{[^}]*\bjumpToFaultLogs\b[^}]*\}\s*from\s*["\']\./logs\.js["\']',
         )
+        self.assertIn("setAstrolabeHandlers(", overview_js)
+        self.assertIn("jumpToFaultLogs", overview_js)
+        self.assertIn("jumpToFaultLogsHandler(", astrolabe_runes_js)
         m = re.search(
             r"function\s+updateRunePopoverContent\s*\([^)]*\)\s*\{(?P<body>.*?)\n\}",
-            astrolabe_js,
+            astrolabe_runes_js,
             re.DOTALL,
         )
-        self.assertIsNotNone(m, "updateRunePopoverContent() not found in astrolabe.js")
+        self.assertIsNotNone(m, "updateRunePopoverContent() not found in astrolabe_runes.js")
         body = m.group("body")
         self.assertIn('classList.toggle("is-fault"', body)
         self.assertIn('g.dataset.fault === "1"', body)

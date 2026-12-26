@@ -1,9 +1,20 @@
 import { state, $, setState } from "./state.js";
-import { apiFetch, showToast } from "./api.js";
+import { apiFetch } from "./api.js";
+import { showToast } from "./ui_helpers.js";
 import { loadOverview } from "./overview.js";
-import { loadServers, showReloadBanner } from "./servers.js";
 
 let importDebounceTimer = null;
+let loadServersCallback = null;
+let showReloadBannerCallback = null;
+
+export function setImportCallbacks({ loadServers, showReloadBanner } = {}) {
+  if (loadServers !== undefined) {
+    loadServersCallback = typeof loadServers === "function" ? loadServers : null;
+  }
+  if (showReloadBanner !== undefined) {
+    showReloadBannerCallback = typeof showReloadBanner === "function" ? showReloadBanner : null;
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Split-Pane Import: Live JSON Validation, Preflight Diff & Replace Guard
@@ -251,9 +262,14 @@ export async function runImport(dryRun, { forceConfirmReplace = false } = {}) {
     if (!dryRun) {
       $("import-confirm-replace").checked = false;
       $("btn-import-confirm-apply").disabled = true;
-      showReloadBanner(d.reload, `Imported ${d.imported_ids.length} server(s)`);
+      if (showReloadBannerCallback) {
+        showReloadBannerCallback(d.reload, `Imported ${d.imported_ids.length} server(s)`);
+      }
       showToast(`Imported ${d.imported_ids.length} server(s)`);
-      await Promise.all([loadServers(), loadOverview()]);
+      await Promise.all([
+        loadServersCallback ? loadServersCallback() : Promise.resolve(),
+        loadOverview(),
+      ]);
     }
   } else if (res.status === 409 && res.data && res.data.error === "confirmation_required") {
     renderImportDiffPreview(Object.assign({ dry_run: true }, res.data));
