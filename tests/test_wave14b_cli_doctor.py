@@ -237,6 +237,24 @@ class TestWave14BWindowsACL(unittest.TestCase):
         self.assertIn(os.path.abspath(os.path.join(self.tmp, "s2")), paths)
         self.assertIn(os.path.abspath(os.path.join(self.tmp, "s3.json")), paths)
 
+    def test_extract_icacls_handles_short_vs_long_windows_path(self) -> None:
+        short_target = r"C:\Users\RUNNER~1\AppData\Local\Temp\doctor_test_abc\conf"
+        stdout = (
+            r"C:\Users\runneradmin\AppData\Local\Temp\doctor_test_abc\conf "
+            "NT AUTHORITY\\SYSTEM:(I)(OI)(CI)(F)\n"
+            "                                                               "
+            "HOST\\runneradmin:(I)(OI)(CI)(F)\n"
+            "Successfully processed 1 files; Failed processing 0 files\n"
+        )
+        entries = win_acl._extract_icacls_principals(stdout, short_target)
+        self.assertEqual(
+            entries,
+            [
+                ("NT AUTHORITY\\SYSTEM", "(I)(OI)(CI)(F)"),
+                ("HOST\\runneradmin", "(I)(OI)(CI)(F)"),
+            ],
+        )
+
 
 class TestWave14BDoctorHardening(unittest.TestCase):
     """Requirements 4, 5, 6: doctor custom ports, allow_remote, funnel, services, preflight, tokens, parity, client IP, disabled bundles."""

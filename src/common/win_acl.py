@@ -181,7 +181,9 @@ def harden_windows_acl(
 def _extract_icacls_principals(stdout: str, target_path: str) -> List[Tuple[str, str]]:
     """Extract ``(principal, rights)`` tuples from ``icacls <path>`` output."""
     entries: List[Tuple[str, str]] = []
-    norm_target = target_path.strip()
+    norm_target = target_path.strip().rstrip("\\/")
+    norm_prefix = norm_target.replace("/", "\\")
+    base_name = norm_prefix.rsplit("\\", 1)[-1] if norm_prefix else ""
     for raw_line in (stdout or "").splitlines():
         line = raw_line.rstrip()
         if not line.strip():
@@ -190,12 +192,21 @@ def _extract_icacls_principals(stdout: str, target_path: str) -> List[Tuple[str,
         if low.startswith("successfully processed "):
             continue
         body = line
-        if norm_target and body.lower().startswith(norm_target.lower()):
-            body = body[len(norm_target):]
+        if norm_prefix:
+            norm_line = body.replace("/", "\\")
+            if norm_line.lower().startswith(norm_prefix.lower()):
+                body = body[len(norm_target):]
+            elif not line[0].isspace() and base_name:
+                # Handle Windows 8.3 short-path vs expanded long-path mismatch
+                # (e.g. C:\Users\RUNNER~1\...\conf vs C:\Users\runneradmin\...\conf).
+                marker = "\\" + base_name.lower() + " "
+                idx = norm_line.lower().find(marker)
+                if idx != -1:
+                    body = body[idx + len(marker):]
         body = body.strip()
         if not body or ":" not in body:
             continue
-        principal, rights = body.split(":", 1)
+        principal, rights = body.rsplit(":", 1)
         principal = principal.strip()
         rights = rights.strip()
         if principal and rights:

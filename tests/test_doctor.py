@@ -23,6 +23,7 @@ if _SRC_DIR not in sys.path:
     sys.path.insert(0, _SRC_DIR)
 
 import doctor  # noqa: E402
+from common import win_acl  # noqa: E402
 
 
 class _MockLocalHTTPServer:
@@ -82,6 +83,8 @@ def _make_healthy_conf_dir(base_dir: str, public_host: str = "my-box.tailnet.ts.
     os.makedirs(conf_dir, mode=0o700, exist_ok=True)
     if os.name != "nt":
         os.chmod(conf_dir, 0o700)
+    else:
+        win_acl.harden_windows_acl(conf_dir, is_dir=True)
     _write_file(os.path.join(conf_dir, "bridge_token"), "bt_secret_value_12345\n", 0o600)
     _write_file(os.path.join(conf_dir, "owner_code"), "owner_secret_pass_67890\n", 0o600)
     _write_file(os.path.join(conf_dir, "master_bearer"), "mb_secret_token_abcde\n", 0o600)
@@ -166,7 +169,7 @@ class DoctorUnitTests(unittest.TestCase):
                     "default_server": "py-mcp",
                     "servers": {
                         "py-mcp": {
-                            "command": "python3",
+                            "command": sys.executable,
                             "args": ["-m", "my_mcp_server"],
                             "enabled": True,
                         }
@@ -539,7 +542,7 @@ class DoctorUnitTests(unittest.TestCase):
                     "default_server": "custom-py",
                     "servers": {
                         "custom-py": {
-                            "command": "python3",
+                            "command": sys.executable,
                             "args": ["-c", "pass"],
                             "env": {"GITHUB_TOKEN": per_server_secret},
                             "enabled": True,
