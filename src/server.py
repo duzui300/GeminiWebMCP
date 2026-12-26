@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import re
 import sys
+import threading
 import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -187,11 +188,11 @@ class ProxyServer(BoundedThreadingHTTPServer):
     ) -> None:
         cap = int(_config.get_setting("MAX_CONNECTIONS")) if max_connections is None else max(1, int(max_connections))
         super().__init__(server_address, handler_cls, max_connections=cap)
+        self._overload_sem: threading.BoundedSemaphore = threading.BoundedSemaphore(max(4, min(32, cap)))
 
     def process_request(self, request: Any, client_address: Any) -> None:
         if not self._conn_sem.acquire(blocking=False):
-            _errors.send_overload_503(request)
-            self.shutdown_request(request)
+            _errors.dispatch_overload_503(self, request, self._overload_sem)
             return
         try:
             ThreadingHTTPServer.process_request(self, request, client_address)

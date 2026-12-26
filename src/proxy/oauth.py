@@ -9,14 +9,14 @@ import json
 import secrets
 import time
 import urllib.parse
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 try:
     from common.net import ct_eq as _ct_eq
 except ImportError:
     from ..common.net import ct_eq as _ct_eq  # type: ignore[no-redef]
 
-from . import config, origin as origin_mod, routing, security, store
+from . import config, origin as origin_mod, routing, security, store, target_binding
 from .oauth_consent import (
     handle_authorize_form,
     handle_authorize_status,
@@ -58,9 +58,8 @@ def _parse_dcr_payload(
         return None
     raw, err = handler._body(max_bytes=int(config.get_setting("FORM_MAX_BYTES")))
     if raw is None:
-        security._send_json(
-            handler, err, {"error": "too_large" if err == 413 else "invalid_request"}
-        )
+        err_code = "too_large" if err == 413 else ("request_timeout" if err == 408 else "invalid_request")
+        security._send_json(handler, err, {"error": err_code})
         return None
     try:
         req = json.loads(raw.decode("utf-8") or "{}")
@@ -185,6 +184,7 @@ def issue_access_token(
     client_id: str,
     scope: str,
     resource: Optional[str] = None,
+    target: Optional[Mapping[str, Any]] = None,
 ) -> str:
     """Issue a new access token, enforcing per-(client_id, resource) cap."""
     resource_url = str(config.get_setting("RESOURCE_URL"))
@@ -204,13 +204,15 @@ def issue_access_token(
     at = new_id("mcp_at", 32)
     now = time.time()
     access_ttl = int(config.get_setting("ACCESS_TTL"))
-    data["access"][at] = {
+    rec: Dict[str, Any] = {
         "client_id": client_id,
         "scope": scope,
         "resource": canon_resource,
         "exp": now + access_ttl,
         "created": now,
     }
+    target_binding.apply_target_binding(rec, target)
+    data["access"][at] = rec
     return at
 
 
@@ -219,6 +221,7 @@ def issue_refresh_token(
     client_id: str,
     scope: str,
     resource: Optional[str] = None,
+    target: Optional[Mapping[str, Any]] = None,
 ) -> str:
     """Issue a new refresh token, enforcing per-(client_id, resource) cap."""
     resource_url = str(config.get_setting("RESOURCE_URL"))
@@ -237,7 +240,7 @@ def issue_refresh_token(
     new_id = config.resolve_attr("_new_id", store._new_id)
     rt = new_id("mcp_rt", 32)
     refresh_ttl = int(config.get_setting("REFRESH_TTL"))
-    data["refresh"][rt] = {
+    rec: Dict[str, Any] = {
         "client_id": client_id,
         "scope": scope,
         "resource": canon_resource,
@@ -245,6 +248,8 @@ def issue_refresh_token(
         "created": time.time(),
         "non_expiring": refresh_ttl == 0,
     }
+    target_binding.apply_target_binding(rec, target)
+    data["refresh"][rt] = rec
     return rt
 
 
@@ -281,9 +286,8 @@ def handle_token(
         return security._send_json(handler, 403, {"error": "forbidden_origin"})
     raw, err = handler._body(max_bytes=int(config.get_setting("FORM_MAX_BYTES")))
     if raw is None:
-        return security._send_json(
-            handler, err, {"error": "too_large" if err == 413 else "invalid_request"}
-        )
+        err_code = "too_large" if err == 413 else ("request_timeout" if err == 408 else "invalid_request")
+        return security._send_json(handler, err, {"error": err_code})
     form = _parse_token_form(handler, raw)
     if form is None:
         return
@@ -327,7 +331,8 @@ def handle_grant_code(
         bound_resource = store._record_resource(rec)
         if req_route is not None and req_route.resource != bound_resource:
             return security._send_json(handler, 400, {"error": "invalid_target"})
-        if routing._resolve_target_resource(bound_resource, origin=resolved) is None:
+        target_route = routing._resolve_target_resource(bound_resource, origin=resolved)
+        if target_route is None or not target_binding.record_matches_route(rec, target_route):
             return security._send_json(handler, 400, {"error": "invalid_target"})
         chal = rec.get("challenge")
         if chal:
@@ -343,8 +348,9 @@ def handle_grant_code(
                 return security._send_json(handler, 400, {"error": "invalid_grant"})
         del data["codes"][code]
         scope = rec.get("scope", " ".join(config.SCOPES))
-        at = issue_access_token(data, cid, scope, resource=bound_resource)
-        rt = issue_refresh_token(data, cid, scope, resource=bound_resource)
+        binding = target_binding.target_binding_from_record(rec) or target_binding.target_binding_from_route(target_route)
+        at = issue_access_token(data, cid, scope, resource=bound_resource, target=binding)
+        rt = issue_refresh_token(data, cid, scope, resource=bound_resource, target=binding)
         store._save_store(data)
     return security._send_json(handler, 200, {
         "access_token": at,
@@ -383,7 +389,7 @@ def handle_grant_refresh(
         if req_route is not None and req_route.resource != bound_resource:
             return security._send_json(handler, 400, {"error": "invalid_target"})
         target_route = routing._resolve_target_resource(bound_resource, origin=resolved)
-        if target_route is None:
+        if target_route is None or not target_binding.record_matches_route(rec, target_route):
             return security._send_json(handler, 400, {"error": "invalid_target"})
         allowed_scopes = target_route.scopes
         granted_scope = rec.get("scope", "")
@@ -398,10 +404,11 @@ def handle_grant_refresh(
             if not preserved:
                 return security._send_json(handler, 400, {"error": "invalid_scope"})
             scope = " ".join(preserved)
-        at = issue_access_token(data, cid, scope, resource=bound_resource)
+        binding = target_binding.target_binding_from_record(rec) or target_binding.target_binding_from_route(target_route)
+        at = issue_access_token(data, cid, scope, resource=bound_resource, target=binding)
         if bool(config.get_setting("REFRESH_ROTATE")):
             del data["refresh"][rt]
-            rt = issue_refresh_token(data, cid, scope, resource=bound_resource)
+            rt = issue_refresh_token(data, cid, scope, resource=bound_resource, target=binding)
         store._save_store(data)
     return security._send_json(handler, 200, {
         "access_token": at,

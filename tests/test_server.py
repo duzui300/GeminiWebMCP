@@ -1160,11 +1160,18 @@ class ServerUnitTests(unittest.TestCase):
             self.assertEqual(rec["bridge_token"], self.bridge_token)
             self.assertIsNone(rec["origin"])
 
-        # Default /mcp forwards to /mcp/<default_server> when explicit registry exists
+        # Bare /mcp auto-aggregates when >=2 servers are enabled and aggregate_mode is omitted (aligned with bridge)
         self.upstream_seen.clear()
         st, _, _ = self._req("GET", "/mcp?q=1", headers=auth)
         self.assertEqual(st, 200)
-        self.assertEqual(self.upstream_seen[0]["path"], "/mcp/alpha?q=1")
+        self.assertEqual(self.upstream_seen[0]["path"], "/mcp?q=1")
+
+        # When aggregate_mode="default", bare /mcp forwards to /mcp/<default_server>
+        self.upstream_seen.clear()
+        with mock.patch.object(self.server_mod, "AGGREGATE_MODE", "default"):
+            st, _, _ = self._req("GET", "/mcp?q=1", headers=auth)
+            self.assertEqual(st, 200)
+            self.assertEqual(self.upstream_seen[0]["path"], "/mcp/alpha?q=1")
 
         # Unknown, disabled, reserved, and malformed paths return 404 BEFORE auth and without upstream call
         self.upstream_seen.clear()

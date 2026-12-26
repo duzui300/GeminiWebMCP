@@ -111,7 +111,11 @@ OWNER_COOKIE_TTL: int = 30 * 86400
 
 AUTH_FAIL_WINDOW: int = 300
 AUTH_FAIL_MAX: int = 5
+AUTH_FAIL_GLOBAL_MAX: int = 20
 AUTH_FAIL_DELAY: float = 0.0
+AUTHORIZE_WINDOW: int = 60
+AUTHORIZE_MAX_PER_WINDOW: int = 30
+AUTHORIZE_GLOBAL_MAX_PER_WINDOW: int = 120
 DCR_WINDOW: int = 3600
 DCR_MAX_PER_WINDOW: int = 30
 DCR_GLOBAL_MAX_PER_WINDOW: int = 120
@@ -125,6 +129,7 @@ FORM_MAX_BYTES: int = 65536
 MAX_CONNECTIONS: int = 64
 CLIENT_IP_HEADER: str = ""
 CLIENT_SOCKET_TIMEOUT: float = 30.0
+BODY_READ_TIMEOUT: float = 30.0
 UPSTREAM_TIMEOUT: float = 135.0
 UPSTREAM_SSE_TIMEOUT: float = 600.0
 
@@ -139,12 +144,13 @@ CONFIG_NAMES: Tuple[str, ...] = (
     "ACCESS_TTL", "REFRESH_TTL", "REFRESH_ROTATE",
     "CODE_TTL", "PENDING_TTL", "MAX_PENDING_REQUESTS", "CSRF_TTL",
     "TRUSTED_REDIRECT_HOSTS", "OWNER_COOKIE_NAME", "OWNER_COOKIE_TTL",
-    "AUTH_FAIL_WINDOW", "AUTH_FAIL_MAX", "AUTH_FAIL_DELAY",
+    "AUTH_FAIL_WINDOW", "AUTH_FAIL_MAX", "AUTH_FAIL_GLOBAL_MAX", "AUTH_FAIL_DELAY",
+    "AUTHORIZE_WINDOW", "AUTHORIZE_MAX_PER_WINDOW", "AUTHORIZE_GLOBAL_MAX_PER_WINDOW",
     "DCR_WINDOW", "DCR_MAX_PER_WINDOW", "DCR_GLOBAL_MAX_PER_WINDOW",
     "DCR_MAX_CLIENTS", "DCR_MAX_REDIRECT_URIS", "DCR_MAX_REDIRECT_URI_LEN",
     "MAX_ACCESS_PER_CLIENT", "MAX_REFRESH_PER_CLIENT",
     "MAX_BODY_BYTES", "FORM_MAX_BYTES", "MAX_CONNECTIONS",
-    "CLIENT_IP_HEADER", "CLIENT_SOCKET_TIMEOUT",
+    "CLIENT_IP_HEADER", "CLIENT_SOCKET_TIMEOUT", "BODY_READ_TIMEOUT",
     "UPSTREAM_TIMEOUT", "UPSTREAM_SSE_TIMEOUT",
     "HOP_BY_HOP", "RESPONSE_HOP_BY_HOP",
     "LOG_RING_MAX_ENTRIES", "LOG_RING_MAX_LINE_LEN",
@@ -205,7 +211,9 @@ def _parse_network_and_paths(env_map: Mapping[str, str]) -> Dict[str, Any]:
 
 def _parse_oauth_and_limits(env_map: Mapping[str, str]) -> Dict[str, Any]:
     """Parse OAuth TTLs, trusted redirect hosts, rate limits, and body/timeout caps."""
+    auth_fail_max = _env_int("MCP_AUTH_FAIL_MAX", 5, minimum=1, env=env_map)
     dcr_per = _env_int("MCP_DCR_MAX_PER_WINDOW", 30, minimum=1, env=env_map)
+    client_timeout = _env_float("MCP_CLIENT_TIMEOUT", 30.0, minimum=0.0, env=env_map)
     trusted_raw = env_map.get(
         "MCP_TRUSTED_REDIRECT_HOSTS",
         "oauth-redirect.googleusercontent.com,gemini.google.com,chatgpt.com",
@@ -219,8 +227,12 @@ def _parse_oauth_and_limits(env_map: Mapping[str, str]) -> Dict[str, Any]:
         "TRUSTED_REDIRECT_HOSTS": trusted,
         "OWNER_COOKIE_TTL": _env_int("MCP_OWNER_COOKIE_TTL", 30 * 86400, minimum=60, env=env_map),
         "AUTH_FAIL_WINDOW": _env_int("MCP_AUTH_FAIL_WINDOW", 300, minimum=1, env=env_map),
-        "AUTH_FAIL_MAX": _env_int("MCP_AUTH_FAIL_MAX", 5, minimum=1, env=env_map),
+        "AUTH_FAIL_MAX": auth_fail_max,
+        "AUTH_FAIL_GLOBAL_MAX": max(auth_fail_max * 4, 20),
         "AUTH_FAIL_DELAY": _env_float("MCP_AUTH_FAIL_DELAY", 0.0, minimum=0.0, env=env_map),
+        "AUTHORIZE_WINDOW": 60,
+        "AUTHORIZE_MAX_PER_WINDOW": 30,
+        "AUTHORIZE_GLOBAL_MAX_PER_WINDOW": 120,
         "DCR_WINDOW": _env_int("MCP_DCR_WINDOW", 3600, minimum=1, env=env_map),
         "DCR_MAX_PER_WINDOW": dcr_per,
         "DCR_GLOBAL_MAX_PER_WINDOW": _env_int(
@@ -235,7 +247,8 @@ def _parse_oauth_and_limits(env_map: Mapping[str, str]) -> Dict[str, Any]:
         "FORM_MAX_BYTES": _env_int("MCP_FORM_MAX_BYTES", 65536, minimum=1024, env=env_map),
         "MAX_CONNECTIONS": _env_int("MCP_MAX_CONNECTIONS", 64, minimum=4, env=env_map),
         "CLIENT_IP_HEADER": env_map.get("MCP_CLIENT_IP_HEADER", "").strip(),
-        "CLIENT_SOCKET_TIMEOUT": _env_float("MCP_CLIENT_TIMEOUT", 30.0, minimum=0.0, env=env_map),
+        "CLIENT_SOCKET_TIMEOUT": client_timeout,
+        "BODY_READ_TIMEOUT": client_timeout,
         "UPSTREAM_TIMEOUT": _env_float("MCP_UPSTREAM_TIMEOUT", 135.0, minimum=1.0, env=env_map),
         "UPSTREAM_SSE_TIMEOUT": _env_float("MCP_UPSTREAM_SSE_TIMEOUT", 600.0, minimum=1.0, env=env_map),
     }
