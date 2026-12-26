@@ -215,12 +215,9 @@ class MCPChildPool:
 
 
 
-from .pool_registry import PoolRegistry  # noqa: E402
-
 __all__ = [
     "MCPChildPool",
     "PoolCapacityError",
-    "PoolRegistry",
     "ServerPoolConfig",
     "_extract_bundles_and_mode",
     "_extract_configs_and_default",

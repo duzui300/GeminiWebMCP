@@ -8,6 +8,8 @@ import http
 import json
 from typing import Any, Dict, Optional, Sequence, Tuple
 
+from common.http_body import validate_body_framing as _common_validate_body_framing
+
 from . import auth as admin_auth
 from .config import MAX_REQUEST_BODY_BYTES
 
@@ -297,25 +299,12 @@ def validate_body_framing(
     max_body_bytes: int = MAX_REQUEST_BODY_BYTES,
 ) -> Tuple[Optional[int], Optional[Tuple[int, str]]]:
     """Validate HTTP/1.1 Transfer-Encoding and Content-Length headers strictly."""
-    if headers is None:
-        return 0, None
-    te_vals = headers.get_all("Transfer-Encoding") or []
-    cl_vals = headers.get_all("Content-Length") or []
-    if te_vals:
-        if cl_vals:
-            return None, (400, "invalid_framing")
-        return None, (400, "unsupported_transfer_encoding")
-    if len(cl_vals) > 1:
-        return None, (400, "invalid_content_length")
-    if len(cl_vals) == 1:
-        raw_cl = (cl_vals[0] or "").strip()
-        if not (raw_cl.isascii() and raw_cl.isdigit()) or len(raw_cl) > 16:
-            return None, (400, "invalid_content_length")
-        length = int(raw_cl)
-        if length > max_body_bytes:
-            return None, (413, "payload_too_large")
-        return length, None
-    return 0, None
+    length, _, err = _common_validate_body_framing(
+        headers,
+        max_body_bytes,
+        allow_chunked=False,
+    )
+    return length, err
 
 
 def prepare_connection_for_response(handler: Any, status: int) -> None:

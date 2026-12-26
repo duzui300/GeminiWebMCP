@@ -29,7 +29,8 @@ from bridge_pkg.multiplex import (
     is_tool_allowed,
     merge_tool_filters,
 )
-from bridge_pkg.pool import MCPChildPool, PoolRegistry
+from bridge_pkg.pool import MCPChildPool
+from bridge_pkg.pool_registry import PoolRegistry
 from bridge_pkg.sessions import SessionManager
 from bridge_pkg.stdio_transport import _sanitized_child_env
 from bridge_pkg.worker import MCPChildWorker

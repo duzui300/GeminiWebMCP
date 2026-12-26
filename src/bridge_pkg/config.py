@@ -28,11 +28,12 @@ from common.files import (
 )
 from common.logging import (
     LogRingBuffer,
-    _RotatingLogStream,
+    RotatingLogStream,
     escape_control_chars as _escape_control_chars,
     redact_log_secrets as _redact_log_secrets,
     sanitize_log_message as _common_sanitize_log_message,
 )
+_RotatingLogStream = RotatingLogStream
 from common.net import (
     ct_eq as _ct_eq,
     is_loopback_host as _is_loopback_bind,
@@ -359,6 +360,7 @@ __all__ = [
     "LOG_RING_MAX_CHARS",
     "LOG_RING_MAX_ENTRIES",
     "LogRingBuffer",
+    "RotatingLogStream",
     "_RotatingLogStream",
     "_ct_eq",
     "_ensure_bridge_token",

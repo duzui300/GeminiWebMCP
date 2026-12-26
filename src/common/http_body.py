@@ -18,6 +18,13 @@ import socket
 import time
 from typing import Any, Callable, Optional, Tuple
 
+from .types import (
+    HeadersLike,
+    HttpBodyHandlerProtocol,
+    ReadableStream,
+    SocketLike,
+)
+
 HEX_CHUNK_RE: re.Pattern[bytes] = re.compile(rb"^[0-9a-fA-F]{1,8}$")
 MAX_CHUNKS: int = 4096
 MAX_CHUNK_LINE_BYTES: int = 4096
@@ -25,7 +32,7 @@ MAX_TRAILER_LINES: int = 64
 MAX_CONTENT_LENGTH_DIGITS: int = 16
 
 
-def _apply_remaining_timeout(conn: Any, deadline: Optional[float]) -> bool:
+def _apply_remaining_timeout(conn: Optional[SocketLike], deadline: Optional[float]) -> bool:
     """Update socket timeout to remaining deadline; return False if already expired."""
     if deadline is None:
         return True
@@ -40,7 +47,7 @@ def _apply_remaining_timeout(conn: Any, deadline: Optional[float]) -> bool:
     return True
 
 
-def _restore_socket_timeout(conn: Any, orig_timeout: Optional[float]) -> None:
+def _restore_socket_timeout(conn: Optional[SocketLike], orig_timeout: Optional[float]) -> None:
     if conn is not None and hasattr(conn, "settimeout"):
         try:
             conn.settimeout(orig_timeout)
@@ -49,9 +56,9 @@ def _restore_socket_timeout(conn: Any, orig_timeout: Optional[float]) -> None:
 
 
 def _read_exact_bounded(
-    rfile: Any,
+    rfile: ReadableStream,
     length: int,
-    conn: Any,
+    conn: Optional[SocketLike],
     deadline: Optional[float],
 ) -> Tuple[Optional[bytes], int]:
     out = bytearray()
@@ -73,9 +80,9 @@ def _read_exact_bounded(
 
 
 def _readline_bounded(
-    rfile: Any,
+    rfile: ReadableStream,
     max_len: int,
-    conn: Any,
+    conn: Optional[SocketLike],
     deadline: Optional[float],
 ) -> Tuple[Optional[bytes], int]:
     if not _apply_remaining_timeout(conn, deadline):
@@ -92,9 +99,9 @@ def _readline_bounded(
 
 
 def _read_chunked_loop(
-    rfile: Any,
+    rfile: ReadableStream,
     limit: int,
-    conn: Any,
+    conn: Optional[SocketLike],
     deadline: Optional[float],
 ) -> Tuple[Optional[bytes], int]:
     out = bytearray()
@@ -131,7 +138,7 @@ def _read_chunked_loop(
 
 
 def read_chunked_body(
-    handler: Any,
+    handler: HttpBodyHandlerProtocol,
     max_bytes: int,
     *,
     timeout: Optional[float] = None,
@@ -152,8 +159,45 @@ def read_chunked_body(
     return data, 0
 
 
+def validate_body_framing(
+    headers: Optional[HeadersLike],
+    max_body_bytes: int,
+    *,
+    allow_chunked: bool = True,
+) -> Tuple[Optional[int], bool, Optional[Tuple[int, str]]]:
+    """Validate RFC 9112 Transfer-Encoding and Content-Length headers strictly.
+
+    Returns ``(content_length, is_chunked, error)`` where ``error`` is
+    ``(status_code, reason)`` on failure or ``None`` when valid.
+    """
+    if headers is None:
+        return 0, False, None
+    te_vals = headers.get_all("Transfer-Encoding") or []
+    cl_vals = headers.get_all("Content-Length") or []
+    if te_vals and cl_vals:
+        return None, False, (400, "invalid_framing")
+    if te_vals:
+        if not allow_chunked:
+            return None, False, (400, "unsupported_transfer_encoding")
+        tokens = [t.strip().lower() for v in te_vals for t in v.split(",") if t.strip()]
+        if tokens != ["chunked"]:
+            return None, False, (400, "unsupported_transfer_encoding")
+        return None, True, None
+    if len(cl_vals) > 1:
+        return None, False, (400, "invalid_content_length")
+    if not cl_vals:
+        return 0, False, None
+    raw_cl = (cl_vals[0] or "").strip()
+    if not (raw_cl.isascii() and raw_cl.isdigit()) or len(raw_cl) > MAX_CONTENT_LENGTH_DIGITS:
+        return None, False, (400, "invalid_content_length")
+    length = int(raw_cl)
+    if length > max_body_bytes:
+        return None, False, (413, "payload_too_large")
+    return length, False, None
+
+
 def read_request_body(
-    handler: Any,
+    handler: HttpBodyHandlerProtocol,
     max_bytes: int,
     *,
     timeout: Optional[float] = None,
@@ -164,16 +208,13 @@ def read_request_body(
     Always sets ``handler.close_connection = True`` on any framing, size, or
     timeout error so keep-alive connections cannot be desynchronized.
     """
-    te_vals = handler.headers.get_all("Transfer-Encoding") or []
-    cl_vals = handler.headers.get_all("Content-Length") or []
-    if te_vals and cl_vals:
+    length, is_chunked, err_info = validate_body_framing(
+        handler.headers, max_bytes, allow_chunked=True
+    )
+    if err_info is not None:
         handler.close_connection = True
-        return None, 400
-    if te_vals:
-        tokens = [t.strip().lower() for v in te_vals for t in v.split(",") if t.strip()]
-        if tokens != ["chunked"]:
-            handler.close_connection = True
-            return None, 400
+        return None, err_info[0]
+    if is_chunked:
         if chunked_reader is not None:
             res, err = chunked_reader(max_bytes)
         else:
@@ -182,20 +223,7 @@ def read_request_body(
             handler.close_connection = True
             return None, err
         return res, 0
-    if len(cl_vals) > 1:
-        handler.close_connection = True
-        return None, 400
-    if not cl_vals:
-        return b"", 0
-    raw_cl = cl_vals[0].strip()
-    if not (raw_cl.isascii() and raw_cl.isdigit()) or len(raw_cl) > MAX_CONTENT_LENGTH_DIGITS:
-        handler.close_connection = True
-        return None, 400
-    length = int(raw_cl)
-    if length > max_bytes:
-        handler.close_connection = True
-        return None, 413
-    if length == 0:
+    if not length:
         return b"", 0
     deadline = time.monotonic() + timeout if (timeout is not None and timeout > 0.0) else None
     conn = getattr(handler, "connection", None)
@@ -220,4 +248,5 @@ __all__ = [
     "MAX_TRAILER_LINES",
     "read_chunked_body",
     "read_request_body",
+    "validate_body_framing",
 ]

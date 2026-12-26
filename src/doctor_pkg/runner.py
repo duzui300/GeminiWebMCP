@@ -8,6 +8,7 @@ import os
 from typing import Tuple, Any, Dict, List, Mapping, Optional, Set
 
 from common.envfile import load_merged_env as _common_load_merged_env
+from common.types import CheckResultDict, DiagnosticsReportDict, DiagnosticsSummaryDict
 
 from .checks_config import (
     check_bridge_token_alignment,
@@ -62,7 +63,7 @@ def run_diagnostics(
     remote_http_get_fn: Any = None,
     which_fn: Any = None,
     run_fn: Any = None,
-) -> Dict[str, Any]:
+) -> DiagnosticsReportDict:
     """Run all read-only diagnostic checks and return a structured report dict."""
     base_env: Dict[str, str] = dict(os.environ if env is None else env)
     resolved_conf_dir = _resolve_conf_dir(conf_dir, base_env)
@@ -233,12 +234,12 @@ def run_diagnostics(
     )
 
     # Defensive redaction pass across every emitted string.
-    sanitized_checks: List[Dict[str, Any]] = []
+    sanitized_checks: List[CheckResultDict] = []
     counts: Dict[str, int] = {"pass": 0, "warn": 0, "fail": 0, "skip": 0}
     for item in results:
         status = item.status if item.status in VALID_STATUSES else "fail"
         counts[status] += 1
-        entry: Dict[str, Any] = {
+        entry: CheckResultDict = {
             "id": item.id,
             "status": status,
             "message": redact_text(item.message, known_secrets),
@@ -247,7 +248,7 @@ def run_diagnostics(
             entry["remediation"] = redact_text(item.remediation, known_secrets)
         sanitized_checks.append(entry)
 
-    summary = {
+    summary: DiagnosticsSummaryDict = {
         "total": len(sanitized_checks),
         "pass": counts["pass"],
         "warn": counts["warn"],

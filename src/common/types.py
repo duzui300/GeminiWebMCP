@@ -19,9 +19,6 @@ from typing import (
 # JSON-RPC 2.0 Types
 # ---------------------------------------------------------------------------
 
-JsonPrimitive = Union[str, int, float, bool, None]
-JsonValue = Any
-JsonObject = Dict[str, Any]
 JsonRpcId = Union[str, int, None]
 
 
@@ -71,6 +68,7 @@ class BundleSpecDict(TypedDict, total=False):
     description: str
     host_alias: Optional[str]
     auth: AuthConfigDict
+    tools: Dict[str, ToolFilterDict]
     tool_overrides: Dict[str, ToolFilterDict]
 
 
@@ -89,6 +87,7 @@ class ServerSpecDict(TypedDict, total=False):
 
 
 class RegistryDict(TypedDict, total=False):
+    version: int
     schema_version: int
     default_server: Optional[str]
     aggregate_mode: str
@@ -138,11 +137,11 @@ class OAuthTokenRecord(TypedDict, total=False):
 
 
 class OAuthStoreDict(TypedDict, total=False):
-    clients: Dict[str, Dict[str, Any]]
+    clients: Dict[str, OAuthClientRecord]
     codes: Dict[str, Dict[str, Any]]
-    access: Dict[str, Dict[str, Any]]
-    refresh: Dict[str, Dict[str, Any]]
-    pending: Dict[str, Dict[str, Any]]
+    access: Dict[str, OAuthTokenRecord]
+    refresh: Dict[str, OAuthTokenRecord]
+    pending: Dict[str, OAuthPendingRecord]
 
 
 class SanitizedPendingDict(TypedDict):
@@ -202,11 +201,17 @@ class CheckResultDict(TypedDict, total=False):
     label: str
 
 
-class DiagnosticsSummaryDict(TypedDict):
-    pass_count: int
-    warn: int
-    fail: int
-    skip: int
+DiagnosticsSummaryDict = TypedDict(
+    "DiagnosticsSummaryDict",
+    {
+        "total": int,
+        "pass": int,
+        "warn": int,
+        "fail": int,
+        "skip": int,
+    },
+    total=False,
+)
 
 
 class DiagnosticsReportDict(TypedDict, total=False):
@@ -214,7 +219,7 @@ class DiagnosticsReportDict(TypedDict, total=False):
     local_only: bool
     conf_dir: str
     platform: str
-    summary: Dict[str, int]
+    summary: DiagnosticsSummaryDict
     checks: List[CheckResultDict]
 
 
@@ -224,17 +229,19 @@ class DiagnosticsReportDict(TypedDict, total=False):
 
 class ApiErrorItem(TypedDict, total=False):
     field: str
+    server_id: Optional[str]
     message: str
     code: str
 
 
 class LogEntryDict(TypedDict, total=False):
     seq: int
-    ts: float
+    ts: Union[str, float]
     timestamp: str
     level: str
     service: str
     message: str
+    epoch: str
 
 
 # ---------------------------------------------------------------------------
@@ -294,9 +301,7 @@ class ProxyCallerProtocol(Protocol):
         self,
         method: str,
         path: str,
-        *,
-        body: Optional[bytes] = None,
-        timeout: Optional[float] = None,
+        **kwargs: Any,
     ) -> Tuple[Optional[int], Any, Optional[str]]: ...
 
 
@@ -310,12 +315,9 @@ __all__ = [
     "DiagnosticsSummaryDict",
     "HeadersLike",
     "HttpBodyHandlerProtocol",
-    "JsonObject",
-    "JsonPrimitive",
     "JsonRpcErrorDict",
     "JsonRpcId",
     "JsonRpcMessageDict",
-    "JsonValue",
     "LogEntryDict",
     "OAuthClientRecord",
     "OAuthPendingRecord",

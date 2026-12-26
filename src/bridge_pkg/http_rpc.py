@@ -6,7 +6,9 @@ from __future__ import annotations
 
 import json
 import time
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+
+from common.types import JsonRpcErrorDict, JsonRpcId, JsonRpcMessageDict
 
 from .config import _log, format_mcp_log_summary, summarize_jsonrpc_messages
 from .multiplex import (
@@ -18,11 +20,13 @@ from .multiplex import (
 from .pool import PoolCapacityError
 from .worker import MCPChildWorker, RequestContext, extract_progress_token
 
-def first_rpc_error_code(responses: Sequence[Dict[str, Any]]) -> Optional[Any]:
+def first_rpc_error_code(responses: Sequence[Mapping[str, Any]]) -> Optional[JsonRpcId]:
     for resp in responses:
-        err = resp.get("error") if isinstance(resp, dict) else None
+        err: Optional[JsonRpcErrorDict] = resp.get("error") if isinstance(resp, dict) else None
         if isinstance(err, dict) and "code" in err:
-            return err["code"]
+            code = err["code"]
+            if isinstance(code, (int, str)):
+                return code
     return None
 
 
@@ -32,10 +36,10 @@ def log_post_summary(
     *,
     worker: Optional[Any],
     sid: Optional[str],
-    messages: Sequence[Dict[str, Any]],
+    messages: Sequence[Union[JsonRpcMessageDict, Mapping[str, Any]]],
     is_batch: bool,
     status: int,
-    responses: Sequence[Dict[str, Any]] = (),
+    responses: Sequence[Mapping[str, Any]] = (),
     rpc_err: Optional[Any] = None,
     t0: float,
 ) -> None:

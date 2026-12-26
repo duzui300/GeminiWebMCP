@@ -18,7 +18,12 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple
 from .files import atomic_write_json, write_secret_file
 from .net import ct_eq
 from .types import (
+    OAuthClientRecord,
+    OAuthPendingRecord,
+    OAuthStoreDict,
+    OAuthTokenRecord,
     SanitizedClientDict,
+    SanitizedOAuthStateDict,
     SanitizedPendingDict,
     SanitizedTokenDict,
 )
@@ -60,15 +65,21 @@ def record_resource(
     return "/mcp"
 
 
-def empty_store() -> Dict[str, Dict[str, Any]]:
+def empty_store() -> OAuthStoreDict:
     """Return a fresh empty OAuth store dictionary."""
-    return {bucket: {} for bucket in STORE_BUCKETS}
+    return {
+        "clients": {},
+        "codes": {},
+        "access": {},
+        "refresh": {},
+        "pending": {},
+    }
 
 
 def read_store_file_locked(store_path: str) -> Dict[str, Any]:
     """Read and validate ``store.json`` (caller must hold the store file lock)."""
     if not os.path.exists(store_path):
-        return empty_store()
+        return dict(empty_store())
     with open(store_path, "r", encoding="utf-8") as fh:
         data = json.load(fh)
     if not isinstance(data, dict):
@@ -91,7 +102,7 @@ def write_store_file_locked(store_path: str, data: Mapping[str, Any]) -> None:
 
 
 def sanitize_pending_records(
-    pending_map: Mapping[str, Any],
+    pending_map: Mapping[str, OAuthPendingRecord],
     now: float,
     *,
     default_resource: Optional[str] = None,
@@ -120,7 +131,7 @@ def sanitize_pending_records(
     return pending_out
 
 
-def sanitize_client_records(clients_map: Mapping[str, Any]) -> List[SanitizedClientDict]:
+def sanitize_client_records(clients_map: Mapping[str, OAuthClientRecord]) -> List[SanitizedClientDict]:
     """Return sanitized registered OAuth client summaries (never exposing secrets)."""
     clients_out: List[SanitizedClientDict] = []
     for cid, cli in clients_map.items():
@@ -139,8 +150,8 @@ def sanitize_client_records(clients_map: Mapping[str, Any]) -> List[SanitizedCli
 
 
 def sanitize_token_records(
-    access_map: Mapping[str, Any],
-    refresh_map: Mapping[str, Any],
+    access_map: Mapping[str, OAuthTokenRecord],
+    refresh_map: Mapping[str, OAuthTokenRecord],
     now: float,
     *,
     refresh_ttl: int = 0,
@@ -197,7 +208,7 @@ def build_sanitized_oauth_state(
     now: Optional[float] = None,
     refresh_ttl: int = 0,
     default_resource: Optional[str] = None,
-) -> Dict[str, List[Any]]:
+) -> SanitizedOAuthStateDict:
     """Build sanitized ``pending`` / ``clients`` / ``tokens`` snapshot from store data."""
     ts = time.time() if now is None else float(now)
     return {

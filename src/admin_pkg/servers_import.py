@@ -130,7 +130,7 @@ def import_servers(
             else:
                 existing_default = existing_snap.default_server
                 for sid, sp in existing_snap.servers.items():
-                    existing_servers[sid] = sp.to_dict()
+                    existing_servers[sid] = dict(sp.to_dict())
                 if mode == "merge":
                     merged_servers.update(existing_servers)
 
@@ -183,7 +183,7 @@ def import_servers(
                         _make_error_item("bundles", reason, server_id=bid, code="bundle_invalidated")
                     )
                 else:
-                    preserved_bundles[bid] = bundle.to_dict()
+                    preserved_bundles[bid] = dict(bundle.to_dict())
 
         final_payload = _build_registry_payload(
             existing_snap,

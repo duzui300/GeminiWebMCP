@@ -19,8 +19,8 @@ from bridge_pkg import (
     AggregatedRouter, BridgeConfig, BridgeHandler, BridgeServer, BundlePoolConfig,
     DEFAULT_LOG_BUFFER, LOG_QUERY_MAX_LIMIT, LOG_RING_MAX_CHARS, LOG_RING_MAX_ENTRIES,
     LogRingBuffer, MCPChildPool, MCPChildWorker, MultiplexSessionManager, PoolCapacityError,
-    PoolRegistry, RequestContext, RouteTarget, ServerPoolConfig, SessionManager, ToolFilter,
-    _CHILD_ENV_STRIP_EXACT, _CHILD_ENV_STRIP_PREFIXES, _RotatingLogStream, _SSEStream,
+    PoolRegistry, RequestContext, RotatingLogStream, RouteTarget, ServerPoolConfig, SessionManager, ToolFilter,
+    _CHILD_ENV_STRIP_EXACT, _CHILD_ENV_STRIP_PREFIXES, _SSEStream,
     _close_proc_pipes, _ct_eq, _dc_package_version, _ensure_bridge_token, _ensure_secret_file,
     _env_float, _env_int, _escape_control_chars, _extract_configs_and_default,
     _find_cached_dc_entrypoint, _is_loopback_bind, _is_loopback_host_header,
@@ -64,6 +64,7 @@ MAX_STDIO_LINE_BYTES: int = _CONFIG.max_stdio_line_bytes
 MAX_BATCH_SIZE: int = _CONFIG.max_batch_size
 
 _LOG_BUFFER: LogRingBuffer = DEFAULT_LOG_BUFFER
+_RotatingLogStream = RotatingLogStream
 
 register_facade(sys.modules[__name__])
 
@@ -175,9 +176,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
         return 1
     if cfg.log_file:
-        log_fh = _RotatingLogStream(cfg.log_file, max_bytes=cfg.log_max_bytes)
-        sys.stdout = log_fh  # type: ignore[assignment]
-        sys.stderr = log_fh  # type: ignore[assignment]
+        log_fh = RotatingLogStream(cfg.log_file, max_bytes=cfg.log_max_bytes)
+        sys.stdout = log_fh
+        sys.stderr = log_fh
     _run_server_loop(srv, pool_registry, cfg)
     return 0
 

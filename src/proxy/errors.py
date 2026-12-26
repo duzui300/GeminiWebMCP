@@ -6,10 +6,13 @@ from __future__ import annotations
 
 import http
 import json
-import socket
 import threading
-import time
 from typing import Any, Dict, Mapping, Optional, Tuple
+
+from common.http_server import (
+    _drain_overload_socket as _common_drain_overload_socket,
+    send_overload_503 as _common_send_overload_503,
+)
 
 JSONRPC_INVALID_REQUEST: int = -32600
 JSONRPC_INTERNAL_ERROR: int = -32603
@@ -325,24 +328,11 @@ def _drain_overload_socket(
     max_drain_bytes: int = 65536,
 ) -> None:
     """Half-close write side and drain unread peer bytes/EOF to avoid TCP RST."""
-    try:
-        request.shutdown(socket.SHUT_WR)
-    except (AttributeError, OSError):
-        pass
-    deadline = time.monotonic() + max(0.0, drain_timeout)
-    drained = 0
-    while drained < max_drain_bytes:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            break
-        try:
-            request.settimeout(remaining)
-            chunk = request.recv(min(4096, max_drain_bytes - drained))
-        except (AttributeError, OSError):
-            break
-        if not chunk:
-            break
-        drained += len(chunk)
+    _common_drain_overload_socket(
+        request,
+        drain_timeout=drain_timeout,
+        max_drain_bytes=max_drain_bytes,
+    )
 
 
 def send_overload_503(
@@ -358,22 +348,14 @@ def send_overload_503(
         retryable=True,
         reason="connection_limit_reached",
     )
-    body = json.dumps(payload).encode("utf-8")
-    raw_resp = (
-        "HTTP/1.1 503 Service Unavailable\r\n"
-        "Content-Type: application/json\r\n"
-        f"Retry-After: {int(retry_after)}\r\n"
-        f"Content-Length: {len(body)}\r\n"
-        "Cache-Control: no-store\r\n"
-        "Connection: close\r\n"
-        "\r\n"
-    ).encode("ascii") + body
-    try:
-        request.settimeout(0.5)
-        request.sendall(raw_resp)
-    except OSError:
-        return
-    _drain_overload_socket(request, drain_timeout=drain_timeout)
+    _common_send_overload_503(
+        request,
+        retry_after=retry_after,
+        drain_timeout=drain_timeout,
+        write_timeout=0.5,
+        payload=payload,
+        drain_fn=_drain_overload_socket,
+    )
 
 
 def dispatch_overload_503(

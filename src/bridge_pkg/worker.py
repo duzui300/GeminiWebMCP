@@ -166,7 +166,8 @@ class MCPChildWorker:
             state = self._proc_states.get(proc)
             if state is None:
                 return None
-            entry = state["pending"].pop(iid, None)
+            pending: Dict[int, PendingEntry] = state["pending"]
+            entry = pending.pop(iid, None)
             if entry is not None and entry[3] is not None:
                 state["progress_tokens"].pop(entry[3], None)
             return entry
@@ -367,7 +368,8 @@ class MCPChildWorker:
             except (OSError, ValueError) as e:
                 self._pop_pending(proc, iid)
                 if ev.is_set() and "resp" in box:
-                    return box["resp"]
+                    resp: Dict[str, Any] = box["resp"]
+                    return resp
                 raise RuntimeError(f"failed writing to child: {e}") from e
             if not ev.wait(timeout):
                 self._pop_pending(proc, iid)
@@ -376,7 +378,8 @@ class MCPChildWorker:
                     "id": orig_id,
                     "error": {"code": -32003, "message": f"MCP request timed out after {timeout}s"},
                 }
-            return box["resp"]
+            final_resp: Dict[str, Any] = box["resp"]
+            return final_resp
         finally:
             with self._pending_lock:
                 if track_in_flight:

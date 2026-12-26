@@ -10,6 +10,8 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import doctor as doctor_mod
 import registry as mcp_registry
+from common.net import format_http_host as _common_format_http_host
+from common.types import CheckResultDict, DiagnosticsReportDict
 from .rpc_client import redact_text
 
 DEFAULT_CACHE_TTL_SECONDS = 10.0
@@ -41,9 +43,7 @@ def parse_diagnostics_query(query: str) -> Tuple[bool, bool]:
 
 
 def _format_host_for_url(host: str) -> str:
-    if ":" in host and not host.startswith("["):
-        return f"[{host}]"
-    return host
+    return _common_format_http_host(host)
 
 
 def _build_inprocess_local_getter(
@@ -183,8 +183,8 @@ def get_diagnostics(
         safe_local_getter = _build_inprocess_local_getter(
             bind_host, bound_port, base_getter=local_http_get_fn
         )
-        runner = run_diagnostics_fn or doctor_mod.run_diagnostics
-        raw_report = runner(
+        runner: Callable[..., DiagnosticsReportDict] = run_diagnostics_fn or doctor_mod.run_diagnostics  # type: ignore[assignment]
+        raw_report: DiagnosticsReportDict = runner(
             conf_dir=conf_dir,
             local_only=local_only,
             env=diag_env,
@@ -197,13 +197,13 @@ def get_diagnostics(
         )
 
         # Extra defensive redaction pass across every returned string.
-        sanitized_checks: List[Dict[str, Any]] = []
+        sanitized_checks: List[CheckResultDict] = []
         for item in raw_report.get("checks", []):
             if not isinstance(item, dict):
                 continue
             cid = str(item.get("id") or "unknown")
             category, label = doctor_mod.get_check_metadata(cid)
-            entry: Dict[str, Any] = {
+            entry: CheckResultDict = {
                 "id": cid,
                 "category": category,
                 "label": label,

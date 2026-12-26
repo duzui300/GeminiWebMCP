@@ -53,7 +53,8 @@ from .http_sse import (
     stream_sse_events,
 )
 from .multiplex import RouteTarget
-from .pool import MCPChildPool, PoolRegistry
+from .pool import MCPChildPool
+from .pool_registry import PoolRegistry
 from .sessions import SessionManager, _SSEStream
 from .worker import MCPChildWorker
 

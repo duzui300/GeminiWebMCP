@@ -68,6 +68,101 @@ class Wave15AModularityInvariantsTests(unittest.TestCase):
                     for alias in node.names:
                         self.assertNotEqual(alias.name, "routing", f"{rel} imports routing")
 
+    def test_no_python_import_cycles_in_src(self):
+        """Non-__init__.py modules under src/ must form an acyclic import graph (including lazy imports)."""
+        modules = {}
+        for path in sorted(SRC_DIR.rglob("*.py")):
+            if path.name == "__init__.py":
+                continue
+            rel = path.relative_to(SRC_DIR)
+            mod_name = ".".join(rel.with_suffix("").parts)
+            modules[mod_name] = path
+
+        graph = {m: set() for m in modules}
+
+        def _resolve_target(current_mod: str, level: int, module: str | None) -> str:
+            if level == 0:
+                return module or ""
+            pkg_parts = current_mod.split(".")[:-level]
+            if module:
+                pkg_parts.extend(module.split("."))
+            return ".".join(pkg_parts)
+
+        for mod_name, path in modules.items():
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        if alias.name in modules and alias.name != mod_name:
+                            graph[mod_name].add(alias.name)
+                elif isinstance(node, ast.ImportFrom):
+                    base = _resolve_target(mod_name, node.level, node.module)
+                    if base in modules and base != mod_name:
+                        graph[mod_name].add(base)
+                    for alias in node.names:
+                        cand = f"{base}.{alias.name}" if base else alias.name
+                        if cand in modules and cand != mod_name:
+                            graph[mod_name].add(cand)
+
+        # Tarjan's strongly connected components algorithm
+        index = 0
+        stack = []
+        on_stack = set()
+        indices = {}
+        lowlink = {}
+        sccs = []
+
+        def strongconnect(v: str) -> None:
+            nonlocal index
+            indices[v] = index
+            lowlink[v] = index
+            index += 1
+            stack.append(v)
+            on_stack.add(v)
+
+            for w in sorted(graph[v]):
+                if w not in indices:
+                    strongconnect(w)
+                    lowlink[v] = min(lowlink[v], lowlink[w])
+                elif w in on_stack:
+                    lowlink[v] = min(lowlink[v], indices[w])
+
+            if lowlink[v] == indices[v]:
+                comp = []
+                while True:
+                    w = stack.pop()
+                    on_stack.remove(w)
+                    comp.append(w)
+                    if w == v:
+                        break
+                if len(comp) > 1:
+                    sccs.append(sorted(comp))
+
+        for v in sorted(graph):
+            if v not in indices:
+                strongconnect(v)
+
+        self.assertEqual(
+            sccs,
+            [],
+            f"Found Python import cycle(s) among non-__init__.py src/ modules: {sccs}",
+        )
+
+    def test_admin_facade_and_pool_boundaries(self):
+        """src/admin.py < 200 lines, admin_pkg/config.py has no admin back-import, bridge_pkg/pool.py has no PoolRegistry."""
+        admin_lines = len((SRC_DIR / "admin.py").read_text(encoding="utf-8").splitlines())
+        self.assertLess(admin_lines, 200, f"src/admin.py has {admin_lines} lines (must be < 200)")
+
+        cfg_source = (SRC_DIR / "admin_pkg" / "config.py").read_text(encoding="utf-8")
+        self.assertLess(len(cfg_source.splitlines()), 250)
+        self.assertNotIn("import admin", cfg_source)
+        self.assertNotIn('sys.modules.get("admin")', cfg_source)
+        self.assertNotIn("_default_handler_class", cfg_source)
+
+        pool_source = (SRC_DIR / "bridge_pkg" / "pool.py").read_text(encoding="utf-8")
+        self.assertNotIn("pool_registry", pool_source)
+        self.assertNotIn("PoolRegistry", pool_source)
+
 
 class Wave15ADoctorAndDiagnosticsBoundaryTests(unittest.TestCase):
     def test_doctor_public_api_and_metadata_canonical(self):

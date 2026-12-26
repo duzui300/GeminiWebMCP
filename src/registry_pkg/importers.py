@@ -116,7 +116,7 @@ def parse_mcp_servers_config(
 
         spec = _validate_server_entry(slug, candidate, defaults, errors)
         if spec is not None:
-            normalized_servers[slug] = spec.to_dict()
+            normalized_servers[slug] = dict(spec.to_dict())
 
     if errors:
         summary = "Invalid mcpServers import config:\n  - " + "\n  - ".join(errors)
@@ -160,7 +160,7 @@ def import_mcp_servers(
     if mode == "merge" and os.path.exists(resolved_target):
         existing_snapshot = load_registry(path=resolved_target, env=env)
         for sid, spec in existing_snapshot.servers.items():
-            merged_servers[sid] = spec.to_dict()
+            merged_servers[sid] = dict(spec.to_dict())
         existing_default = existing_snapshot.default_server
 
     for sid, spec_dict in imported_servers.items():
@@ -205,7 +205,7 @@ def import_mcp_servers(
             if bid in merged_servers:
                 continue
             if all(member in merged_servers for member in bundle.servers):
-                preserved_bundles[bid] = bundle.to_dict()
+                preserved_bundles[bid] = dict(bundle.to_dict())
         if preserved_bundles:
             final_payload["bundles"] = preserved_bundles
 
