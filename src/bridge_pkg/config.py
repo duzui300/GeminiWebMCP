@@ -16,6 +16,7 @@ try:
 except ImportError:
     mcp_registry = None  # type: ignore[assignment]
 
+from common.aggregate import normalize_aggregate_mode_value as _normalize_aggregate_mode
 from common.env import (
     env_float as _env_float,
     env_int as _env_int,
@@ -128,8 +129,7 @@ class BridgeConfig:
         max_sse_streams = _env_int(
             "MCP_MAX_SSE_STREAMS", 16, minimum=1, maximum=max(1, max_connections - 1), env=src
         )
-        raw_agg = src.get("MCP_AGGREGATE_MODE", "").strip().lower()
-        agg_mode = raw_agg if raw_agg in ("auto", "default", "aggregated") else None
+        agg_mode = _normalize_aggregate_mode(src.get("MCP_AGGREGATE_MODE"))
         raw_sep = src.get("MCP_TOOL_SEPARATOR", "").strip()
         tool_sep = raw_sep if raw_sep else "__"
         return cls(

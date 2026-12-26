@@ -7,6 +7,10 @@ from __future__ import annotations
 import re
 from typing import Any, List, Mapping, Optional, Sequence, Tuple
 
+from common.aggregate import (
+    AGGREGATE_OFF_VALUES as _AGGREGATE_OFF_VALUES,
+    resolve_aggregate_mode as _resolve_aggregate_mode,
+)
 from common.net import (
     host_header_hostname as _host_header_hostname,
     is_loopback_host as _is_loopback_bind,
@@ -16,7 +20,6 @@ from common.net import (
 from . import config, registry_loader, target_binding
 
 _DNS_LABEL_RE: re.Pattern[str] = re.compile(r"\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
-_AGGREGATE_OFF_VALUES: frozenset[str] = frozenset({"0", "false", "off", "default", "none"})
 
 
 class _RequestOrigin:
@@ -135,28 +138,14 @@ def resolve_bundle(
 
 def is_aggregate_mode_active(snap: Any) -> bool:
     """Return True when bare /mcp should route to aggregated mode (aligned with bridge)."""
-    env_mode = str(config.get_setting("AGGREGATE_MODE") or "").strip().lower()
-    if env_mode:
-        if env_mode in _AGGREGATE_OFF_VALUES:
-            return False
-        mode = "aggregated" if env_mode == "aggregated" else "auto"
-    else:
-        snap_mode = getattr(snap, "aggregate_mode", None)
-        if snap_mode is None or snap_mode == "":
-            mode = "auto"
-        elif isinstance(snap_mode, bool):
-            if not snap_mode:
-                return False
-            mode = "auto"
-        else:
-            norm = str(snap_mode).strip().lower()
-            if norm in _AGGREGATE_OFF_VALUES:
-                return False
-            mode = "aggregated" if norm == "aggregated" else "auto"
-    enabled_count = len(snap.list_enabled_servers())
-    if mode == "aggregated":
-        return enabled_count >= 1
-    return enabled_count >= 2
+    raw_env_mode = str(config.get_setting("AGGREGATE_MODE") or "").strip()
+    res = _resolve_aggregate_mode(
+        getattr(snap, "aggregate_mode", None),
+        enabled_count=len(snap.list_enabled_servers()),
+        env={},
+        env_mode=raw_env_mode if raw_env_mode else None,
+    )
+    return res.active
 
 
 def union_enabled_scopes(snap: Any) -> Tuple[str, ...]:

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from . import (
+    aggregate,
     child_cmd,
     cli,
     env,
@@ -14,6 +15,13 @@ from . import (
     oauth_store,
     types,
     win_acl,
+)
+from .aggregate import (
+    AGGREGATE_OFF_VALUES,
+    AGGREGATE_VALID_MODES,
+    AggregateModeResolution,
+    normalize_aggregate_mode_value,
+    resolve_aggregate_mode,
 )
 from .child_cmd import (
     DEFAULT_DC_VERSION,
@@ -81,6 +89,7 @@ from .win_acl import (
 )
 
 __all__ = [
+    "aggregate",
     "child_cmd",
     "cli",
     "env",
@@ -90,6 +99,9 @@ __all__ = [
     "logging",
     "net",
     "win_acl",
+    "AGGREGATE_OFF_VALUES",
+    "AGGREGATE_VALID_MODES",
+    "AggregateModeResolution",
     "DEFAULT_CONF_DIR",
     "DEFAULT_DC_VERSION",
     "DEFAULT_LOG_MAX_BYTES",
@@ -120,10 +132,12 @@ __all__ = [
     "is_loopback_host",
     "is_loopback_host_header",
     "load_merged_env",
+    "normalize_aggregate_mode_value",
     "parse_env_file",
     "parse_host_header",
     "redact_log_secrets",
     "redact_text",
+    "resolve_aggregate_mode",
     "resolve_child_argv",
     "resolve_conf_dir",
     "sanitize_log_message",

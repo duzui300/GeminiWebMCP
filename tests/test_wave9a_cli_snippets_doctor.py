@@ -639,8 +639,8 @@ class TestDoctorMultiMcpAndSubdomainChecks(unittest.TestCase):
 
     def test_gemini_multi_mcp_readiness_detects_dedup_risk_and_mitigations(self):
         with tempfile.TemporaryDirectory() as tmpdir:
-            # 2 enabled servers without aggregation, bundles, or subdomains -> warn
-            snap_risk = self._make_snapshot(aggregate_mode=None)
+            # 2 enabled servers with aggregation disabled (default), no bundles/subdomains -> warn
+            snap_risk = self._make_snapshot(aggregate_mode="default")
             res_warn = doctor.check_gemini_multi_mcp_readiness(snap_risk, tmpdir, {})
             self.assertEqual(res_warn.status, "warn")
             self.assertIn("deduplication", res_warn.message.lower())

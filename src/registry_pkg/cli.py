@@ -10,6 +10,7 @@ import os
 import sys
 from typing import Any, Dict, List, Optional, Sequence
 
+from common.aggregate import resolve_aggregate_mode as _resolve_aggregate_mode
 from common.cli import JsonArgumentParser
 
 from .importers import import_mcp_servers
@@ -252,6 +253,11 @@ def _handle_snippets_cli(args: argparse.Namespace, *, as_json: bool) -> int:
     pub_host = endpoint["public_host"]
     pub_base_domain = endpoint["public_base_domain"]
     proxy_port = endpoint["proxy_port"]
+    enabled_specs = snapshot.list_enabled_servers()
+    agg = _resolve_aggregate_mode(
+        snapshot.aggregate_mode,
+        enabled_count=len(enabled_specs),
+    )
 
     targets: List[Dict[str, Any]] = []
     req_id = args.server_id
@@ -277,6 +283,7 @@ def _handle_snippets_cli(args: argparse.Namespace, *, as_json: bool) -> int:
                         is_default=(spec.id == snapshot.default_server),
                         public_base_domain=pub_base_domain,
                         client=canonical_client,
+                        aggregate_active=agg.active,
                     )
                 )
             elif req_id in snapshot.bundles:
@@ -297,8 +304,7 @@ def _handle_snippets_cli(args: argparse.Namespace, *, as_json: bool) -> int:
                     f"Unknown server or bundle ID: {req_id!r} (available: {available})"
                 )
     else:
-        enabled_specs = snapshot.list_enabled_servers()
-        if len(enabled_specs) >= 2 or (snapshot.aggregate_mode or "").lower() == "aggregated":
+        if agg.active:
             targets.append(
                 build_aggregated_snippets(
                     snapshot,
@@ -317,6 +323,7 @@ def _handle_snippets_cli(args: argparse.Namespace, *, as_json: bool) -> int:
                     is_default=(spec.id == snapshot.default_server),
                     public_base_domain=pub_base_domain,
                     client=canonical_client,
+                    aggregate_active=agg.active,
                 )
             )
         for bundle in snapshot.list_bundles():

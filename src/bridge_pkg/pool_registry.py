@@ -8,6 +8,8 @@ import os
 import threading
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
+from common.aggregate import resolve_aggregate_mode as _resolve_aggregate_mode
+
 from .config import (
     BridgeConfig,
     _is_valid_server_id,
@@ -173,22 +175,16 @@ class PoolRegistry:
 
     def is_aggregated_mcp(self) -> bool:
         """Return True iff bare /mcp should route through the aggregated multiplexer."""
-        mode: Optional[str] = None
-        if self._config is not None and self._config.aggregate_mode is not None:
-            mode = self._config.aggregate_mode
-        else:
-            raw_env = os.environ.get("MCP_AGGREGATE_MODE", "").strip().lower()
-            if raw_env in ("auto", "default", "aggregated"):
-                mode = raw_env
+        cfg_mode = self._config.aggregate_mode if self._config is not None else None
         with self._lock:
-            if mode is None:
-                mode = self._aggregate_mode or "auto"
+            reg_mode = self._aggregate_mode
             enabled_count = sum(1 for cfg in self._configs.values() if cfg.enabled)
-        if mode == "default":
-            return False
-        if mode == "aggregated":
-            return enabled_count >= 1
-        return enabled_count >= 2
+        res = _resolve_aggregate_mode(
+            reg_mode,
+            enabled_count=enabled_count,
+            env_mode=cfg_mode,
+        )
+        return res.active
 
     def resolve_route(self, route_id: Optional[str] = None) -> Optional[RouteTarget]:
         """Resolve bare /mcp or /mcp/<id> to a direct server, aggregate, or bundle RouteTarget."""
@@ -393,6 +389,33 @@ class PoolRegistry:
         result["servers"] = servers
         return result
 
+    def _collect_reload_invalidations(
+        self,
+        new_configs: Dict[str, ServerPoolConfig],
+        new_bundles: Dict[str, BundlePoolConfig],
+    ) -> Tuple[List[str], List[str]]:
+        """Identify servers and bundles whose discovery ownership caches must be invalidated."""
+        invalidated_servers: List[str] = []
+        for sid, new_cfg in new_configs.items():
+            old_cfg = self._configs.get(sid)
+            if (
+                old_cfg is None
+                or old_cfg.enabled != new_cfg.enabled
+                or old_cfg.tool_filter_signature() != new_cfg.tool_filter_signature()
+            ):
+                invalidated_servers.append(sid)
+
+        invalidated_bundles: List[str] = []
+        for bid, new_bundle in new_bundles.items():
+            old_bundle = self._bundles.get(bid)
+            if (
+                old_bundle is None
+                or old_bundle.servers != new_bundle.servers
+                or old_bundle.tools != new_bundle.tools
+            ):
+                invalidated_bundles.append(bid)
+        return invalidated_servers, invalidated_bundles
+
     def reload(
         self,
         configs: Any = None,
@@ -406,9 +429,7 @@ class PoolRegistry:
                 mcp_registry.clear_cache()
             configs = mcp_registry.load_registry(path=self._registry_path, env=self._registry_env)
 
-        new_configs, new_default = _extract_configs_and_default(
-            configs, default_server, config=self._config
-        )
+        new_configs, new_default = _extract_configs_and_default(configs, default_server, config=self._config)
         new_bundles, new_agg_mode = _extract_bundles_and_mode(configs)
         to_stop: List[Tuple[str, Tuple[MCPChildPool, SessionManager]]] = []
 
@@ -417,14 +438,15 @@ class PoolRegistry:
                 if self._default_server in new_configs and new_configs[self._default_server].enabled:
                     new_default = self._default_server
 
+            inv_servers, inv_bundles = self._collect_reload_invalidations(new_configs, new_bundles)
             for sid in list(self._entries.keys()):
                 old_cfg = self._configs.get(sid)
-                new_cfg = new_configs.get(sid)
+                upd_cfg = new_configs.get(sid)
                 if (
-                    new_cfg is None
-                    or not new_cfg.enabled
+                    upd_cfg is None
+                    or not upd_cfg.enabled
                     or old_cfg is None
-                    or old_cfg.runtime_signature() != new_cfg.runtime_signature()
+                    or old_cfg.runtime_signature() != upd_cfg.runtime_signature()
                 ):
                     to_stop.append((sid, self._entries.pop(sid)))
 
@@ -442,6 +464,8 @@ class PoolRegistry:
             enabled_servers=enabled_servers,
             registry=self,
             stopped_entries=stopped_entries,
+            invalidated_servers=inv_servers,
+            invalidated_bundles=inv_bundles,
         )
         for sid, (pool, sessions) in to_stop:
             _log(f"mcp[{sid}] stopping pool on registry reload")
@@ -449,7 +473,6 @@ class PoolRegistry:
                 sessions.close_all()
             finally:
                 pool.stop()
-
         return {"servers": server_ids, "default_server": new_default}
 
     def stop_all(self) -> None:

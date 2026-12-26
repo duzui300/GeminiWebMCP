@@ -27,7 +27,7 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Collection, Dict, Optional, Sequence
+from typing import Any, Collection, Dict, Mapping, Optional, Sequence
 
 _SRC_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SRC_DIR not in sys.path:
@@ -230,6 +230,94 @@ def _format_http_host(host: str) -> str:
     return h
 
 
+def _validate_target_host(raw: str) -> str:
+    """Validate and normalize a forwarded Host header hostname."""
+    if not isinstance(raw, str) or not raw:
+        raise ValueError("target host must be a non-empty hostname")
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+        raise ValueError(f"invalid target host {raw!r}: contains whitespace or control characters")
+    if "://" in raw or "/" in raw or "\\" in raw or "@" in raw or "?" in raw or "#" in raw or "," in raw:
+        raise ValueError(f"invalid target host {raw!r}: must be a bare hostname without scheme or path")
+    norm = raw.lower().rstrip(".")
+    if not norm:
+        raise ValueError(f"invalid target host {raw!r}")
+    return norm
+
+
+def _lookup_pending_origin_host(conf_dir: str, params: Mapping[str, str]) -> Optional[str]:
+    """Find the latest matching pending record in store.json and return its origin_host."""
+    store_path = os.path.join(conf_dir, "store.json")
+    try:
+        with open(store_path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (FileNotFoundError, OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    pending = data.get("pending")
+    if not isinstance(pending, dict):
+        return None
+    client_id = params.get("client_id", "")
+    redirect_uri = params.get("redirect_uri", "")
+    state = params.get("state", "")
+    challenge = params.get("code_challenge", "")
+    best_ts = -1.0
+    best_host: Optional[str] = None
+    for rec in pending.values():
+        if not isinstance(rec, dict):
+            continue
+        if rec.get("status", "pending") != "pending":
+            continue
+        if rec.get("client_id") != client_id or rec.get("redirect_uri") != redirect_uri:
+            continue
+        if state and (rec.get("state") or "") != state:
+            continue
+        if challenge and (rec.get("code_challenge") or "") != challenge:
+            continue
+        cand_host = str(rec.get("origin_host") or "").strip()
+        if not cand_host:
+            rec_res = str(rec.get("resource") or "").strip()
+            if rec_res:
+                try:
+                    cand_host = str(urllib.parse.urlsplit(rec_res).hostname or "").strip()
+                except ValueError:
+                    cand_host = ""
+        if not cand_host:
+            continue
+        ts = float(rec.get("created_at") or 0.0)
+        if ts >= best_ts:
+            best_ts = ts
+            best_host = cand_host
+    if best_host:
+        try:
+            return _validate_target_host(best_host)
+        except ValueError:
+            return None
+    return None
+
+
+def _resolve_target_host(
+    params: Mapping[str, str],
+    *,
+    target_host_override: Optional[str] = None,
+    conf_dir: Optional[str] = None,
+) -> Optional[str]:
+    """Derive the forwarded Host header from --target-host, resource param, or store.json."""
+    if target_host_override is not None:
+        return _validate_target_host(target_host_override)
+    raw_res = (params.get("resource") or "").strip()
+    if raw_res:
+        try:
+            u = urllib.parse.urlsplit(raw_res)
+            if u.hostname:
+                return _validate_target_host(u.hostname)
+        except ValueError:
+            return None
+    if conf_dir:
+        return _lookup_pending_origin_host(conf_dir, params)
+    return None
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = JsonArgumentParser(
         prog="approve_latest.py",
@@ -264,6 +352,11 @@ def _build_parser() -> argparse.ArgumentParser:
         "--unit",
         default=None,
         help="Systemd user unit name for journalctl lookup (default: MCP_PROXY_UNIT or gemini-web-mcp-proxy).",
+    )
+    parser.add_argument(
+        "--target-host",
+        default=None,
+        help="Optional target OAuth Host header override for subdomain approvals (e.g. sub.mcp.example.com).",
     )
     return parser
 
@@ -407,6 +500,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             error=f"owner_code file is empty ({owner_code_path})",
         )
 
+    try:
+        target_host = _resolve_target_host(
+            params,
+            target_host_override=args.target_host,
+            conf_dir=conf_dir,
+        )
+    except ValueError as exc:
+        return _emit_result(args.json, ok=False, client_id=client_id, error=str(exc))
+
     post_params = dict(params)
     post_params["owner_code"] = owner_code
     data = urllib.parse.urlencode(post_params).encode()
@@ -416,6 +518,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         data=data,
         method="POST",
     )
+    if target_host:
+        req.add_header("Host", target_host)
     try:
         with opener.open(req, timeout=15) as resp:
             status_code = getattr(resp, "status", None) or resp.getcode()

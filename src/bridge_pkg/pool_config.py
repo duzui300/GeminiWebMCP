@@ -68,6 +68,10 @@ class ServerPoolConfig:
         argv = list(self.command)
         return lambda: list(argv)
 
+    def tool_filter_signature(self) -> Optional[ToolFilter]:
+        """Return tool filter/prefix state for reload cache invalidation without restarting workers."""
+        return self.tools
+
     def runtime_signature(self) -> Tuple[Any, ...]:
         return (
             self.command,

@@ -6,6 +6,7 @@ import threading
 from typing import Mapping, Any, Dict, List, Optional, Tuple
 
 import registry as mcp_registry
+from common.aggregate import resolve_aggregate_mode as _resolve_aggregate_mode
 
 from .servers_serializers import (
     BridgeCaller,
@@ -34,13 +35,21 @@ def get_server_snippets(
     spec = snap.get_server(server_id)
     if spec is None:
         return 404, {"error": "not_found", "detail": f"Server '{server_id}' not found"}
+    agg = _resolve_aggregate_mode(
+        snap.aggregate_mode,
+        enabled_count=len(snap.list_enabled_servers()),
+    )
     snippets = mcp_registry.build_client_snippets(
         spec,
         public_host=public_host,
         proxy_port=proxy_port,
         is_default=(spec.id == snap.default_server),
         public_base_domain=public_base_domain,
+        aggregate_active=agg.active,
     )
+    snippets["effective_aggregate_mode"] = agg.effective_mode
+    snippets["aggregate_mode_source"] = agg.source
+    snippets["aggregate_active"] = agg.active
     return 200, snippets
 
 
@@ -108,6 +117,7 @@ def list_bundles(
     except mcp_registry.RegistryError as exc:
         return 500, {"error": "registry_error", "detail": str(exc)}
     enabled_ids = [sp.id for sp in snap.list_enabled_servers()]
+    agg = _resolve_aggregate_mode(snap.aggregate_mode, enabled_count=len(enabled_ids))
     bundles = [
         serialize_bundle_spec(
             b,
@@ -118,7 +128,13 @@ def list_bundles(
         )
         for b in snap.list_bundles()
     ]
-    return 200, {"bundles": bundles}
+    return 200, {
+        "bundles": bundles,
+        "aggregate_mode": snap.aggregate_mode or mcp_registry.DEFAULT_AGGREGATE_MODE,
+        "effective_aggregate_mode": agg.effective_mode,
+        "aggregate_mode_source": agg.source,
+        "aggregate_active": agg.active,
+    }
 
 
 def _extract_bundle_payload(

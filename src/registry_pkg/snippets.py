@@ -9,6 +9,7 @@ import os
 import shlex
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
+from common.aggregate import resolve_aggregate_mode as _resolve_aggregate_mode
 from common.env import (
     env_lookup as _env_lookup,
     resolve_conf_dir as _common_resolve_conf_dir,
@@ -269,6 +270,7 @@ def build_client_snippets(
     is_default: bool = False,
     public_base_domain: str = "",
     client: Optional[str] = None,
+    aggregate_active: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Generate copy-ready MCP client snippets for a ServerSpec without leaking secrets."""
     clean_host = str(public_host or "").strip().lower().rstrip(".")
@@ -276,8 +278,9 @@ def build_client_snippets(
     endpoint_path = f"/mcp/{spec.id}"
     local_url = f"http://127.0.0.1:{int(proxy_port)}{endpoint_path}"
     public_url = f"https://{clean_host}{endpoint_path}" if clean_host else ""
-    aggregated_public_url = f"https://{clean_host}/mcp" if clean_host else ""
-    aggregated_local_url = f"http://127.0.0.1:{int(proxy_port)}/mcp"
+    show_agg = aggregate_active is not False
+    aggregated_public_url = f"https://{clean_host}/mcp" if (clean_host and show_agg) else ""
+    aggregated_local_url = f"http://127.0.0.1:{int(proxy_port)}/mcp" if show_agg else ""
 
     sub_label = spec.host_alias or spec.id
     subdomain_url = (
@@ -314,7 +317,7 @@ def build_client_snippets(
         "local_url": local_url,
         "public_url": public_url,
         "subdomain_url": subdomain_url,
-        "aggregated_url": aggregated_public_url or aggregated_local_url,
+        "aggregated_url": (aggregated_public_url or aggregated_local_url) if show_agg else "",
         "primary_url": primary_url,
         "cli_command": f"python3 src/registry.py snippets {spec.id}",
         "clients": clients,
@@ -361,6 +364,24 @@ def build_bundle_snippets(
     if not scopes:
         scopes = list(DEFAULT_SCOPES)
 
+    has_enabled_member = True
+    if snapshot is not None:
+        has_enabled_member = any(
+            snapshot.get_server(sid, enabled_only=True) is not None
+            for sid in bundle.servers
+        )
+    warning: Optional[str] = (
+        None
+        if has_enabled_member
+        else (
+            f"Virtual bundle '{bundle.id}' has no enabled member servers and will return "
+            "HTTP 404 or 503 until a member server is enabled."
+        )
+    )
+    extra_note = f"Virtual bundle combining servers: {', '.join(bundle.servers)}"
+    if warning:
+        extra_note = f"{extra_note}\nWarning: {warning}"
+
     clients = _filter_clients(
         _build_endpoint_clients(
             entry_name=bundle.id,
@@ -369,7 +390,7 @@ def build_bundle_snippets(
             scopes=scopes,
             public_host_configured=public_host_configured,
             proxy_port=proxy_port,
-            extra_gemini_note=f"Virtual bundle combining servers: {', '.join(bundle.servers)}",
+            extra_gemini_note=extra_note,
         ),
         client_filter=client,
     )
@@ -380,6 +401,8 @@ def build_bundle_snippets(
         "bundle_id": bundle.id,
         "host_alias": bundle.host_alias,
         "members": list(bundle.servers),
+        "has_enabled_member": has_enabled_member,
+        "warning": warning,
         "public_host": clean_host,
         "public_base_domain": clean_base_domain,
         "public_host_configured": public_host_configured,
@@ -401,6 +424,7 @@ def build_aggregated_snippets(
     proxy_port: int = 8020,
     public_base_domain: str = "",
     client: Optional[str] = None,
+    env: Optional[Mapping[str, str]] = None,
 ) -> Dict[str, Any]:
     """Generate copy-ready MCP client snippets for the aggregated /mcp endpoint."""
     clean_host = str(public_host or "").strip().lower().rstrip(".")
@@ -412,6 +436,11 @@ def build_aggregated_snippets(
     public_host_configured = bool(clean_host)
 
     enabled = snapshot.list_enabled_servers()
+    agg = _resolve_aggregate_mode(
+        snapshot.aggregate_mode,
+        enabled_count=len(enabled),
+        env=env,
+    )
     scopes: List[str] = []
     seen = set()
     for sp in enabled:
@@ -423,6 +452,21 @@ def build_aggregated_snippets(
         scopes = list(DEFAULT_SCOPES)
 
     member_ids = [sp.id for sp in enabled]
+    warning: Optional[str] = (
+        None
+        if agg.active
+        else (
+            f"Aggregated /mcp is currently inactive (effective_aggregate_mode={agg.effective_mode!r}, "
+            f"source={agg.source!r}, enabled_servers={len(member_ids)})."
+        )
+    )
+    extra_note = (
+        f"Aggregated /mcp endpoint combining {len(member_ids)} enabled server(s): "
+        + ", ".join(member_ids)
+    )
+    if warning:
+        extra_note = f"{extra_note}\nWarning: {warning}"
+
     clients = _filter_clients(
         _build_endpoint_clients(
             entry_name="gemini-web-mcp",
@@ -431,10 +475,7 @@ def build_aggregated_snippets(
             scopes=scopes,
             public_host_configured=public_host_configured,
             proxy_port=proxy_port,
-            extra_gemini_note=(
-                f"Aggregated /mcp endpoint combining {len(member_ids)} enabled server(s): "
-                + ", ".join(member_ids)
-            ),
+            extra_gemini_note=extra_note,
         ),
         client_filter=client,
     )
@@ -444,6 +485,10 @@ def build_aggregated_snippets(
         "server_id": "aggregated",
         "members": member_ids,
         "aggregate_mode": snapshot.aggregate_mode or DEFAULT_AGGREGATE_MODE,
+        "effective_aggregate_mode": agg.effective_mode,
+        "aggregate_mode_source": agg.source,
+        "aggregate_active": agg.active,
+        "warning": warning,
         "public_host": clean_host,
         "public_base_domain": clean_base_domain,
         "public_host_configured": public_host_configured,
@@ -477,6 +522,8 @@ def _format_snippet_target_text(target: Mapping[str, Any]) -> str:
     lines.append(f"Local URL: {target.get('local_url', '')}")
     if not target.get("public_host_configured"):
         lines.append("Notice: MCP_PUBLIC_HOST is unset; using local fallback URL.")
+    if target.get("warning"):
+        lines.append(f"Warning: {target['warning']}")
     for client_item in target.get("clients", []):
         lines.append("")
         lines.append(f"--- {client_item['label']} ({client_item['id']}) ---")

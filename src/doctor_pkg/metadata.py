@@ -8,6 +8,10 @@ import re
 from dataclasses import dataclass
 from typing import Any, Dict, Optional, Tuple
 
+from common.aggregate import (
+    AGGREGATE_OFF_VALUES as _COMMON_AGGREGATE_OFF_VALUES,
+    AGGREGATE_VALID_MODES as _COMMON_AGGREGATE_VALID_MODES,
+)
 from common.env import DEFAULT_CONF_DIR, DEFAULT_PUBLIC_HOST
 from common.envfile import SAFE_ENV_FILE_KEYS as _COMMON_SAFE_ENV_FILE_KEYS
 
@@ -66,10 +70,8 @@ _WINDOWS_SCHTASKS_NAMES: Tuple[str, ...] = (
 )
 
 _DNS_LABEL_RE = re.compile(r"\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
-_AGGREGATE_OFF_VALUES = frozenset({"", "0", "false", "off", "default", "none"})
-_AGGREGATE_VALID_MODES = frozenset(
-    {"auto", "default", "aggregated", "0", "1", "true", "false", "on", "off", "none"}
-)
+_AGGREGATE_OFF_VALUES = _COMMON_AGGREGATE_OFF_VALUES
+_AGGREGATE_VALID_MODES = _COMMON_AGGREGATE_VALID_MODES
 
 _NODE_COMMAND_BASENAMES = frozenset({
     "node",
