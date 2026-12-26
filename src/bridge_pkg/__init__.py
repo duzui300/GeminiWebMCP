@@ -33,6 +33,7 @@ from .config import (
     mcp_registry,
     register_facade,
     resolve_cfg_value,
+    set_default_config,
     summarize_jsonrpc_messages,
 )
 from .http_handler import BridgeHandler, BridgeServer
@@ -133,5 +134,6 @@ __all__ = [
     "resolve_cfg_value",
     "resolve_child_cmd",
     "rewrite_and_check_tool_call",
+    "set_default_config",
     "summarize_jsonrpc_messages",
 ]

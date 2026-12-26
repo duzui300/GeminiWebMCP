@@ -15,6 +15,7 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Type
 
+from common.cli import emit_startup_error as _emit_startup_error
 from common.env import env_float as _env_float, env_int as _env_int
 from common.files import write_secret_file as _write_secret_file
 from common.http_server import BoundedThreadingHTTPServer
@@ -188,16 +189,26 @@ class ProxyServer(BoundedThreadingHTTPServer):
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    args = _cli.build_parser().parse_args(argv)
+    parser = _cli.build_parser()
+    args = parser.parse_args(argv)
     if args.check_config:
         return _cli.emit_check_config(as_json=bool(args.json), conf_dir=args.conf_dir)
-    if _CONFIG_LOAD_ERROR is not None:
-        print(f"Error: {_CONFIG_LOAD_ERROR}", file=sys.stderr)
+    try:
+        effective_env = _cli.prepare_startup_env(args.conf_dir)
+        _config.reload_config(env=effective_env)
+        _store.reset_state()
+        _security.reset_state()
+        listen_host = str(_config.get_setting("LISTEN_HOST"))
+        listen_port = int(_config.get_setting("LISTEN_PORT"))
+        _security._validate_bind_host(listen_host)
+        srv = ProxyServer((listen_host, listen_port), Handler)
+    except (ValueError, SystemExit) as exc:
+        _emit_startup_error("proxy", str(exc), as_json=bool(args.json), prog=parser.prog)
+        return 1
+    except OSError as exc:
+        _emit_startup_error("proxy", f"Error binding proxy server: {exc}", as_json=bool(args.json), prog=parser.prog)
         return 1
 
-    listen_host = str(_config.get_setting("LISTEN_HOST"))
-    listen_port = int(_config.get_setting("LISTEN_PORT"))
-    _security._validate_bind_host(listen_host)
     log_file = str(_config.get_setting("LOG_FILE"))
     if log_file:
         log_fh = _RotatingLogStream(log_file, max_bytes=int(_config.get_setting("LOG_MAX_BYTES")))
@@ -216,7 +227,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             _security._log(f"generated {name}")
     with _store._lock, _store.store_file_lock():
         _store._save_store(_store._load_store())
-    srv = ProxyServer((listen_host, listen_port), Handler)
     _security._log(
         f"mcp-auth-proxy listening on {listen_host}:{listen_port} -> upstream "
         f"{_config.get_setting('UPSTREAM_HOST')}:{_config.get_setting('UPSTREAM_PORT')}"

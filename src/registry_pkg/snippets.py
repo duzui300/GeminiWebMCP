@@ -337,9 +337,10 @@ def build_bundle_snippets(
     endpoint_path = f"/mcp/{bundle.id}"
     local_url = f"http://127.0.0.1:{int(proxy_port)}{endpoint_path}"
     public_url = f"https://{clean_host}{endpoint_path}" if clean_host else ""
+    sub_label = bundle.host_alias or bundle.id
     subdomain_url = (
-        f"https://{bundle.id}.{clean_base_domain}/mcp"
-        if clean_base_domain and HOST_ALIAS_RE.match(bundle.id)
+        f"https://{sub_label}.{clean_base_domain}/mcp"
+        if clean_base_domain and HOST_ALIAS_RE.match(sub_label)
         else ""
     )
     primary_url = subdomain_url or public_url or local_url
@@ -377,6 +378,7 @@ def build_bundle_snippets(
         "kind": "bundle",
         "server_id": bundle.id,
         "bundle_id": bundle.id,
+        "host_alias": bundle.host_alias,
         "members": list(bundle.servers),
         "public_host": clean_host,
         "public_base_domain": clean_base_domain,

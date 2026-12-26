@@ -320,6 +320,107 @@ class TestRegistryJsonAndSnippetsCli(unittest.TestCase):
             unk_data = json.loads(proc_unk.stdout)
             self.assertFalse(unk_data["ok"])
 
+    def test_bundle_host_alias_snippets_unit_and_cli(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            reg_path = _write_json(
+                os.path.join(tmpdir, "mcp_servers.json"),
+                {
+                    "version": 1,
+                    "default_server": "alpha",
+                    "servers": {
+                        "alpha": {
+                            "command": sys.executable,
+                            "args": ["-c", "pass"],
+                            "enabled": True,
+                        }
+                    },
+                    "bundles": {
+                        "dev_kit": {"servers": ["alpha"], "host_alias": "dev-kit"},
+                        "coding-tools": {"servers": ["alpha"], "host_alias": "dev"},
+                        "plain-pack": {"servers": ["alpha"]},
+                        "raw_pack": {"servers": ["alpha"]},
+                    },
+                },
+            )
+            snap = mcp_registry.load_registry(reg_path)
+
+            # 1. Underscored bundle ID with host_alias uses alias for subdomain_url
+            res_dk = mcp_registry.build_bundle_snippets(
+                snap.bundles["dev_kit"],
+                snapshot=snap,
+                public_host="mcp.example.org",
+                proxy_port=8020,
+                public_base_domain="mcp.example.org",
+            )
+            self.assertEqual(res_dk["host_alias"], "dev-kit")
+            self.assertEqual(res_dk["subdomain_url"], "https://dev-kit.mcp.example.org/mcp")
+            self.assertEqual(res_dk["primary_url"], "https://dev-kit.mcp.example.org/mcp")
+            self.assertEqual(res_dk["endpoint_path"], "/mcp/dev_kit")
+            self.assertEqual(res_dk["public_url"], "https://mcp.example.org/mcp/dev_kit")
+            self.assertEqual(res_dk["local_url"], "http://127.0.0.1:8020/mcp/dev_kit")
+            self.assertEqual(res_dk["cli_command"], "python3 src/registry.py snippets dev_kit")
+
+            # 2. DNS-valid bundle ID with custom host_alias uses alias instead of ID
+            res_ct = mcp_registry.build_bundle_snippets(
+                snap.bundles["coding-tools"],
+                snapshot=snap,
+                public_host="mcp.example.org",
+                proxy_port=8020,
+                public_base_domain="mcp.example.org",
+            )
+            self.assertEqual(res_ct["host_alias"], "dev")
+            self.assertEqual(res_ct["subdomain_url"], "https://dev.mcp.example.org/mcp")
+            self.assertEqual(res_ct["primary_url"], "https://dev.mcp.example.org/mcp")
+            self.assertEqual(res_ct["endpoint_path"], "/mcp/coding-tools")
+
+            # 3. Bundles without host_alias: DNS-valid gets subdomain, underscored falls back to public_url
+            res_plain = mcp_registry.build_bundle_snippets(
+                snap.bundles["plain-pack"],
+                snapshot=snap,
+                public_host="mcp.example.org",
+                proxy_port=8020,
+                public_base_domain="mcp.example.org",
+            )
+            self.assertIsNone(res_plain["host_alias"])
+            self.assertEqual(res_plain["subdomain_url"], "https://plain-pack.mcp.example.org/mcp")
+
+            res_raw = mcp_registry.build_bundle_snippets(
+                snap.bundles["raw_pack"],
+                snapshot=snap,
+                public_host="mcp.example.org",
+                proxy_port=8020,
+                public_base_domain="mcp.example.org",
+            )
+            self.assertIsNone(res_raw["host_alias"])
+            self.assertEqual(res_raw["subdomain_url"], "")
+            self.assertEqual(res_raw["primary_url"], "https://mcp.example.org/mcp/raw_pack")
+
+            # 4. Empty public_base_domain yields empty subdomain_url
+            res_no_base = mcp_registry.build_bundle_snippets(
+                snap.bundles["dev_kit"],
+                snapshot=snap,
+                public_host="mcp.example.org",
+                proxy_port=8020,
+                public_base_domain="",
+            )
+            self.assertEqual(res_no_base["subdomain_url"], "")
+            self.assertEqual(res_no_base["primary_url"], "https://mcp.example.org/mcp/dev_kit")
+
+            # 5. CLI snippets JSON output honors bundle host_alias
+            for bid, expected_sub in (
+                ("dev_kit", "https://dev-kit.mcp.example.org/mcp"),
+                ("coding-tools", "https://dev.mcp.example.org/mcp"),
+            ):
+                proc = _run_cli(
+                    "registry.py",
+                    ["snippets", bid, "-f", reg_path, "--base-domain", "mcp.example.org", "--json"],
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                tgt = json.loads(proc.stdout)["target"]
+                self.assertEqual(tgt["subdomain_url"], expected_sub)
+                self.assertEqual(tgt["primary_url"], expected_sub)
+                self.assertEqual(tgt["endpoint_path"], f"/mcp/{bid}")
+
 
 class TestApproveHelpersCli(unittest.TestCase):
     def test_approve_latest_json_success_and_error_paths(self):

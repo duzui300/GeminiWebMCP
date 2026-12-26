@@ -6,10 +6,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Collection, Dict, FrozenSet, Mapping, Optional, Set, Tuple
+from typing import Collection, Dict, FrozenSet, Mapping, Optional, Sequence, Set, Tuple
 import os
 import re
 
+from .env import resolve_conf_dir as _resolve_conf_dir
 from .files import read_single_line_file
 
 # Non-secret GeminiWebMCP configuration keys that may be merged from <conf_dir>/env.
@@ -187,6 +188,34 @@ def load_merged_env(
     return effective, parsed
 
 
+def bootstrap_runtime_env(
+    conf_dir: Optional[str] = None,
+    *,
+    base_env: Optional[Mapping[str, str]] = None,
+    env_keys: Sequence[str] = ("MCP_PROXY_CONF",),
+    bind_admin_key: bool = False,
+    safe_keys: Optional[Collection[str]] = None,
+    env_filename: str = "env",
+) -> Tuple[str, Dict[str, str], ParsedEnvFile]:
+    """Resolve ``conf_dir`` and merge safe ``<conf_dir>/env`` values beneath process env.
+
+    Binds ``MCP_PROXY_CONF`` (and ``MCP_CONF_DIR`` when *bind_admin_key* is True)
+    in the returned dict without mutating ``os.environ`` or copying secret keys.
+    """
+    src_env = os.environ if base_env is None else base_env
+    resolved_conf_dir = _resolve_conf_dir(conf_dir, env=src_env, env_keys=env_keys)
+    effective_env, parsed_env = load_merged_env(
+        resolved_conf_dir,
+        base_env=src_env,
+        safe_keys=safe_keys,
+        env_filename=env_filename,
+    )
+    effective_env["MCP_PROXY_CONF"] = resolved_conf_dir
+    if bind_admin_key:
+        effective_env["MCP_CONF_DIR"] = resolved_conf_dir
+    return resolved_conf_dir, effective_env, parsed_env
+
+
 def read_env_file_secret_value(path: str, key: str) -> str:
     """Read a specific key (including secret keys) from a dotenv file without mutating env."""
     if not key or not os.path.isfile(path):
@@ -281,6 +310,7 @@ __all__ = [
     "ParsedEnvFile",
     "parse_env_file",
     "load_merged_env",
+    "bootstrap_runtime_env",
     "read_env_file_secret_value",
     "resolve_public_host",
     "resolve_public_base_domain",

@@ -493,7 +493,8 @@ class TestWave13ASnippetsEndpoints(unittest.TestCase):
                         "alpha": {"command": "python3", "args": ["-c", "pass"], "enabled": True}
                     },
                     "bundles": {
-                        "dev_pack": {"host_alias": "dev-pack", "servers": ["alpha"]}
+                        "dev_pack": {"host_alias": "dev-pack", "servers": ["alpha"]},
+                        "coding-tools": {"host_alias": "dev", "servers": ["alpha"]},
                     },
                 },
                 fh,
@@ -569,11 +570,17 @@ class TestWave13ASnippetsEndpoints(unittest.TestCase):
         status_405, _, _ = self._req("POST", "/api/aggregated/snippets", body={}, headers=mut_hdrs)
         self.assertEqual(status_405, 405)
 
-        # 200 Bundle snippets
+        # 200 Bundle snippets (underscored ID with host_alias)
         status_b, _, body_b = self._req("GET", "/api/bundles/dev_pack/snippets", headers=auth_hdrs)
         self.assertEqual(status_b, 200)
         self.assertEqual(body_b["kind"], "bundle")
         self.assertEqual(body_b["bundle_id"], "dev_pack")
+        self.assertEqual(body_b["host_alias"], "dev-pack")
+        self.assertEqual(body_b["subdomain_url"], "https://dev-pack.mcp.example.com/mcp")
+        self.assertEqual(body_b["primary_url"], "https://dev-pack.mcp.example.com/mcp")
+        self.assertEqual(body_b["endpoint_path"], "/mcp/dev_pack")
+        self.assertEqual(body_b["public_url"], "https://mcp.example.com/mcp/dev_pack")
+        self.assertEqual(body_b["local_url"], "http://127.0.0.1:8020/mcp/dev_pack")
         expected_b = registry_mod.build_bundle_snippets(
             reg.bundles["dev_pack"],
             snapshot=reg,
@@ -582,6 +589,16 @@ class TestWave13ASnippetsEndpoints(unittest.TestCase):
             public_base_domain="mcp.example.com",
         )
         self.assertEqual(body_b["snippets"], expected_b["snippets"])
+
+        # 200 Bundle snippets (DNS-valid ID with custom host_alias)
+        status_c, _, body_c = self._req("GET", "/api/bundles/coding-tools/snippets", headers=auth_hdrs)
+        self.assertEqual(status_c, 200)
+        self.assertEqual(body_c["bundle_id"], "coding-tools")
+        self.assertEqual(body_c["host_alias"], "dev")
+        self.assertEqual(body_c["subdomain_url"], "https://dev.mcp.example.com/mcp")
+        self.assertEqual(body_c["primary_url"], "https://dev.mcp.example.com/mcp")
+        self.assertEqual(body_c["endpoint_path"], "/mcp/coding-tools")
+        self.assertEqual(body_c["public_url"], "https://mcp.example.com/mcp/coding-tools")
 
         # 404 Unknown bundle
         status_404, _, _ = self._req("GET", "/api/bundles/nonexistent/snippets", headers=auth_hdrs)

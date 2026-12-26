@@ -200,10 +200,12 @@ class AdminServer(BoundedThreadingHTTPServer):
         client_socket_timeout: Optional[float] = None,
         login_rate_limiter: Optional[admin_auth.LoginRateLimiter] = None,
         request_handler_class: Optional[Type[Any]] = None,
+        env: Optional[Mapping[str, str]] = None,
     ) -> None:
         host = validate_bind_host(server_address[0])
         port = int(server_address[1])
         self.bind_host = host
+        self._env: Optional[Dict[str, str]] = dict(env) if env is not None else None
         try:
             if ipaddress.ip_address(host).version == 6:
                 self.address_family = socket.AF_INET6
@@ -218,6 +220,7 @@ class AdminServer(BoundedThreadingHTTPServer):
             registry_path=registry_path,
             bridge_token_file=bridge_token_file,
             client_socket_timeout=client_socket_timeout,
+            env=self._env,
         )
         self.admin_config = cfg
         self.conf_dir = cfg.conf_dir
@@ -246,8 +249,11 @@ class AdminServer(BoundedThreadingHTTPServer):
         sec = _read_secret_file(os.path.join(self.conf_dir, "cookie_secret"))
         return sec if sec else self._ephemeral_cookie_secret
 
+    def _runtime_env(self) -> Mapping[str, str]:
+        return os.environ if self._env is None else self._env
+
     def get_bridge_token(self) -> str:
-        env_tok = os.environ.get("MCP_BRIDGE_TOKEN", "").strip()
+        env_tok = self._runtime_env().get("MCP_BRIDGE_TOKEN", "").strip()
         if env_tok:
             return env_tok
         return _read_secret_file(self.bridge_token_file)
@@ -258,7 +264,7 @@ class AdminServer(BoundedThreadingHTTPServer):
     def get_public_host(self) -> str:
         if self.public_host_override is not None:
             return self.public_host_override.strip()
-        env_host = os.environ.get("MCP_PUBLIC_HOST", "").strip()
+        env_host = self._runtime_env().get("MCP_PUBLIC_HOST", "").strip()
         if env_host:
             return env_host
         return _read_secret_file(os.path.join(self.conf_dir, "public_host"))
@@ -266,7 +272,7 @@ class AdminServer(BoundedThreadingHTTPServer):
     def get_public_base_domain(self) -> str:
         if self.public_base_domain_override is not None:
             return self.public_base_domain_override.strip().lower().rstrip(".")
-        env_domain = os.environ.get("MCP_PUBLIC_BASE_DOMAIN", "").strip().lower().rstrip(".")
+        env_domain = self._runtime_env().get("MCP_PUBLIC_BASE_DOMAIN", "").strip().lower().rstrip(".")
         if env_domain:
             return env_domain
         return _read_secret_file(os.path.join(self.conf_dir, "public_base_domain")).lower().rstrip(".")

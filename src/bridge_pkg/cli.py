@@ -11,8 +11,7 @@ import sys
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from common.cli import JsonArgumentParser
-from common.env import resolve_conf_dir as _common_resolve_conf_dir
-from common.envfile import load_merged_env as _load_merged_env
+from common.envfile import bootstrap_runtime_env as _bootstrap_runtime_env
 
 from .config import BridgeConfig, _validate_bind_host, mcp_registry
 
@@ -30,7 +29,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--conf-dir",
         default=None,
-        help="Override MCP_PROXY_CONF config directory (read-only for --check-config).",
+        help="Override MCP_PROXY_CONF config directory for both --check-config and daemon startup.",
     )
     parser.add_argument(
         "--check-config",
@@ -40,7 +39,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--json",
         action="store_true",
-        help="Emit machine-readable JSON output (for use with --check-config).",
+        help="Emit machine-readable JSON output for --check-config and startup errors.",
     )
     return parser
 
@@ -83,6 +82,14 @@ def _build_bridge_config_dict(
     }
 
 
+def validate_startup_ports(env: Mapping[str, str]) -> None:
+    """Validate bridge port bounds strictly, raising ValueError on invalid values."""
+    errors: List[str] = []
+    _validate_port_env(errors, env)
+    if errors:
+        raise ValueError(errors[0])
+
+
 def check_bridge_config(
     conf_dir: Optional[str] = None,
     *,
@@ -90,11 +97,7 @@ def check_bridge_config(
 ) -> Tuple[bool, Dict[str, Any]]:
     """Validate bridge configuration read-only with zero side effects."""
     errors: List[str] = []
-    base_env: Mapping[str, str] = os.environ if env is None else env
-    resolved_conf_dir = _common_resolve_conf_dir(conf_dir, env=base_env)
-    effective_env, parsed_env = _load_merged_env(resolved_conf_dir, base_env=base_env)
-    if conf_dir is not None and str(conf_dir).strip():
-        effective_env["MCP_PROXY_CONF"] = resolved_conf_dir
+    _, effective_env, parsed_env = _bootstrap_runtime_env(conf_dir, base_env=env)
 
     _validate_port_env(errors, effective_env)
     cfg: Optional[BridgeConfig] = None

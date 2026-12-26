@@ -15,9 +15,9 @@ try:
 except ImportError:
     mcp_registry = None  # type: ignore[assignment]
 
-from common.cli import JsonArgumentParser
+from common.cli import JsonArgumentParser, emit_startup_error as _common_emit_startup_error
 from common.env import env_int as _common_env_int
-from common.envfile import load_merged_env as _load_merged_env
+from common.envfile import bootstrap_runtime_env as _bootstrap_runtime_env
 from common.logging import DEFAULT_LOG_MAX_BYTES, _RotatingLogStream
 
 from .config import (
@@ -53,7 +53,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--conf-dir",
         default=None,
-        help="Config directory containing owner_code, cookie_secret, bridge_token, store.json, mcp_servers.json.",
+        help="Config directory (also reads <conf-dir>/env for both --check-config and daemon startup).",
     )
     parser.add_argument(
         "--check-config",
@@ -63,7 +63,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--json",
         action="store_true",
-        help="Emit machine-readable JSON output (for use with --check-config).",
+        help="Emit machine-readable JSON output for --check-config and startup errors.",
     )
     return parser
 
@@ -77,9 +77,12 @@ def _check_admin_config(
 ) -> Tuple[bool, Dict[str, Any]]:
     """Validate admin server configuration read-only with zero side effects."""
     errors: List[str] = []
-    base_env: Mapping[str, str] = os.environ if env is None else env
-    resolved_conf = resolve_conf_dir(conf_dir_arg, env=base_env)
-    effective_env, parsed_env = _load_merged_env(resolved_conf, base_env=base_env)
+    resolved_conf, effective_env, parsed_env = _bootstrap_runtime_env(
+        conf_dir_arg,
+        base_env=env,
+        env_keys=("MCP_CONF_DIR", "MCP_PROXY_CONF"),
+        bind_admin_key=True,
+    )
 
     raw_host = (
         host.strip()
@@ -170,21 +173,7 @@ def _check_admin_config(
 
 
 def _emit_startup_error(message: str, *, as_json: bool, prog: str) -> None:
-    if as_json:
-        print(
-            json.dumps(
-                {
-                    "ok": False,
-                    "service": "admin",
-                    "error": message,
-                    "errors": [message],
-                    "prog": prog,
-                },
-                indent=2,
-            )
-        )
-    else:
-        print(f"Error: {message}", file=sys.stderr)
+    _common_emit_startup_error("admin", message, as_json=as_json, prog=prog)
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -206,7 +195,42 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 print(f"Error: {err}", file=sys.stderr)
         return 0 if ok else 1
 
-    log_file = os.environ.get("MCP_LOG_FILE", "").strip()
+    resolved_conf, effective_env, _ = _bootstrap_runtime_env(
+        args.conf_dir,
+        env_keys=("MCP_CONF_DIR", "MCP_PROXY_CONF"),
+        bind_admin_key=True,
+    )
+    effective_host = (
+        args.host.strip()
+        if args.host is not None and str(args.host).strip()
+        else effective_env.get("MCP_ADMIN_HOST", "").strip() or DEFAULT_ADMIN_HOST
+    )
+    try:
+        effective_port = (
+            args.port
+            if args.port is not None
+            else _env_int("MCP_ADMIN_PORT", DEFAULT_ADMIN_PORT, env=effective_env)
+        )
+        if effective_port < 0 or effective_port > 65535:
+            raise ValueError(f"--port must be between 0 and 65535, got {effective_port}")
+        validate_bind_host(effective_host)
+        httpd = AdminServer(
+            (effective_host, effective_port),
+            conf_dir=resolved_conf,
+            env=effective_env,
+        )
+    except ValueError as exc:
+        _emit_startup_error(str(exc), as_json=bool(args.json), prog=parser.prog)
+        return 2
+    except OSError as exc:
+        _emit_startup_error(
+            f"Error binding admin server: {exc}",
+            as_json=bool(args.json),
+            prog=parser.prog,
+        )
+        return 1
+
+    log_file = effective_env.get("MCP_LOG_FILE", "").strip()
     log_fh: Optional[_RotatingLogStream] = None
     orig_stdout = sys.stdout
     orig_stderr = sys.stderr
@@ -217,40 +241,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 "MCP_LOG_MAX_BYTES",
                 DEFAULT_LOG_MAX_BYTES,
                 minimum=1024,
+                env=effective_env,
                 on_invalid="default",
             )
             log_fh = _RotatingLogStream(os.path.expanduser(log_file), max_bytes=log_max_bytes)
             sys.stdout = log_fh  # type: ignore[assignment]
             sys.stderr = log_fh  # type: ignore[assignment]
-
-        effective_host = (
-            args.host.strip()
-            if args.host is not None and str(args.host).strip()
-            else os.environ.get("MCP_ADMIN_HOST", "").strip() or DEFAULT_ADMIN_HOST
-        )
-        try:
-            effective_port = (
-                args.port
-                if args.port is not None
-                else _env_int("MCP_ADMIN_PORT", DEFAULT_ADMIN_PORT)
-            )
-            if effective_port < 0 or effective_port > 65535:
-                raise ValueError(f"--port must be between 0 and 65535, got {effective_port}")
-            validate_bind_host(effective_host)
-            httpd = AdminServer(
-                (effective_host, effective_port),
-                conf_dir=args.conf_dir,
-            )
-        except ValueError as exc:
-            _emit_startup_error(str(exc), as_json=bool(args.json), prog=parser.prog)
-            return 2
-        except OSError as exc:
-            _emit_startup_error(
-                f"Error binding admin server: {exc}",
-                as_json=bool(args.json),
-                prog=parser.prog,
-            )
-            return 1
 
         formatted_bind = _format_host_for_header(httpd.bind_host)
         print(
