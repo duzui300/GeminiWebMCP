@@ -1,5 +1,6 @@
 import { state, $, setState } from "./state.js";
-import { apiFetch, showToast } from "./api.js";
+import { apiFetch } from "./api.js";
+import { showToast } from "./ui_helpers.js";
 import { copyWithDownloadFallback } from "./dom_utils.js";
 
 function copyOrDownload(text, label, fallbackFilename, mimeType = "text/plain;charset=utf-8") {

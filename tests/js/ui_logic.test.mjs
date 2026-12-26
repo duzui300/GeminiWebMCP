@@ -10,10 +10,14 @@ import { normalizeLogLevel } from "../../src/admin_static/js/logs.js";
 import { isValidDnsLabel, buildReverseProxySnippet } from "../../src/admin_static/js/connect.js";
 import { buildCurlCommandForSelectedStep } from "../../src/admin_static/js/tester.js";
 import { setState, resetSessionState } from "../../src/admin_static/js/state.js";
-import { formatApiError, dismissToast } from "../../src/admin_static/js/api.js";
+import * as apiModule from "../../src/admin_static/js/api.js";
+import * as uiHelpersModule from "../../src/admin_static/js/ui_helpers.js";
+import { formatApiError } from "../../src/admin_static/js/api.js";
+import { dismissToast, initRovingTablist } from "../../src/admin_static/js/ui_helpers.js";
 import { collectServerFormPayload } from "../../src/admin_static/js/servers_form.js";
 import { updateSetupReadinessBanner, renderTopBar, setTabActivator } from "../../src/admin_static/js/overview.js";
-import { updateOuterOAuthArc } from "../../src/admin_static/js/astrolabe.js";
+import { updateOuterOAuthArc, setAstrolabeHandlers, renderAstrolabe } from "../../src/admin_static/js/astrolabe.js";
+import { setImportCallbacks, runImport } from "../../src/admin_static/js/servers_import.js";
 import { loadOAuthState, revokeClient, revokeSingleToken, revokeAllTokens } from "../../src/admin_static/js/oauth.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -450,3 +454,271 @@ test("oauth: loadOAuthState shows/clears #oauth-error-banner and action error to
     globalThis.fetch = prevFetch;
   }
 });
+
+test("static ESM import graph across src/admin_static/ has zero circular dependencies", () => {
+  const jsFiles = fs.readdirSync(JS_DIR).filter((f) => f.endsWith(".js")).sort();
+  const allTargets = [
+    path.join(STATIC_DIR, "app.js"),
+    ...jsFiles.map((f) => path.join(JS_DIR, f)),
+  ];
+
+  const graph = new Map();
+  const importRe = /^\s*(?:import|export)\s+(?:[^'"]*?\s+from\s+)?["']([^"']+)["']/gm;
+
+  for (const fullPath of allTargets) {
+    const rel = path.relative(STATIC_DIR, fullPath).replace(/\\/g, "/");
+    const content = fs.readFileSync(fullPath, "utf8");
+    const deps = [];
+    for (const match of content.matchAll(importRe)) {
+      const spec = match[1];
+      if (!spec.startsWith(".")) continue;
+      const resolved = path.relative(STATIC_DIR, path.resolve(path.dirname(fullPath), spec)).replace(/\\/g, "/");
+      deps.push(resolved);
+    }
+    graph.set(rel, deps);
+  }
+
+  const visited = new Set();
+  const stack = [];
+  const inStack = new Set();
+  const cycles = [];
+
+  function dfs(node) {
+    visited.add(node);
+    stack.push(node);
+    inStack.add(node);
+    for (const dep of graph.get(node) || []) {
+      if (inStack.has(dep)) {
+        const idx = stack.indexOf(dep);
+        cycles.push([...stack.slice(idx), dep].join(" -> "));
+      } else if (!visited.has(dep) && graph.has(dep)) {
+        dfs(dep);
+      }
+    }
+    stack.pop();
+    inStack.delete(node);
+  }
+
+  for (const node of graph.keys()) {
+    if (!visited.has(node)) {
+      dfs(node);
+    }
+  }
+
+  assert.deepEqual(cycles, [], `Circular ESM imports detected:\n${cycles.join("\n")}`);
+});
+
+test("api.js exports only HTTP/CSRF transport and ui_helpers.js exports all 12 UI utilities", () => {
+  assert.deepEqual(
+    Object.keys(apiModule).sort(),
+    ["apiFetch", "formatApiError", "setUnauthorizedHandler"]
+  );
+  assert.deepEqual(
+    Object.keys(uiHelpersModule).sort(),
+    [
+      "announceStatus",
+      "armOrConfirmAction",
+      "createFocusTrap",
+      "disarmButton",
+      "dismissToast",
+      "initRovingTablist",
+      "initToastControls",
+      "reconcileKeyedRows",
+      "registerEscapeHandler",
+      "setBannerState",
+      "showToast",
+      "updateTabBarOverflow",
+    ]
+  );
+});
+
+test("ui_helpers: initRovingTablist handles ArrowRight, ArrowLeft, Home, and End navigation", () => {
+  const listeners = new Map();
+  const focused = [];
+  const activated = [];
+
+  const makeTab = (name, disabled = false) => {
+    const tab = makeFakeElement("button", ["tab-btn"]);
+    tab.dataset.tab = name;
+    tab.disabled = disabled;
+    tab.setAttribute("role", "tab");
+    tab.closest = (sel) => (sel === ".tab-btn" ? tab : null);
+    tab.focus = () => focused.push(name);
+    return tab;
+  };
+
+  const tabA = makeTab("workers");
+  const tabB = makeTab("servers");
+  const tabC = makeTab("oauth");
+  const tabDisabled = makeTab("disabled", true);
+  const allTabs = [tabA, tabB, tabC, tabDisabled];
+
+  const container = {
+    dataset: {},
+    contains: (el) => allTabs.includes(el),
+    querySelectorAll: () => allTabs,
+    addEventListener(type, fn) { listeners.set(type, fn); },
+  };
+
+  initRovingTablist(container, {
+    tabSelector: ".tab-btn",
+    onActivate: (t) => activated.push(t.dataset.tab),
+  });
+  // Idempotent second init does not overwrite
+  initRovingTablist(container, { tabSelector: ".tab-btn", onActivate: () => { throw new Error("duplicate init"); } });
+
+  const fireKey = (target, key) => {
+    let prevented = false;
+    listeners.get("keydown")({ target, key, preventDefault() { prevented = true; } });
+    return prevented;
+  };
+
+  assert.equal(fireKey(tabA, "ArrowRight"), true);
+  assert.equal(tabB.getAttribute("aria-selected"), "true");
+  assert.equal(tabB.getAttribute("tabindex"), "0");
+  assert.equal(tabA.getAttribute("tabindex"), "-1");
+
+  assert.equal(fireKey(tabB, "End"), true);
+  assert.equal(tabC.getAttribute("aria-selected"), "true");
+
+  assert.equal(fireKey(tabC, "ArrowRight"), true);
+  assert.equal(tabA.getAttribute("aria-selected"), "true");
+
+  assert.equal(fireKey(tabA, "ArrowLeft"), true);
+  assert.equal(tabC.getAttribute("aria-selected"), "true");
+
+  assert.equal(fireKey(tabC, "Home"), true);
+  assert.equal(tabA.getAttribute("aria-selected"), "true");
+
+  assert.deepEqual(focused, ["servers", "oauth", "workers", "oauth", "workers"]);
+  assert.deepEqual(activated, ["servers", "oauth", "workers", "oauth", "workers"]);
+});
+
+test("servers_import: setImportCallbacks invokes injected loadServers and showReloadBanner on apply", async () => {
+  resetSessionState();
+  const prevFetch = globalThis.fetch;
+  const bannerCalls = [];
+  let reloaded = 0;
+
+  const els = new Map([
+    ["import-result", makeFakeElement("div", ["hidden"])],
+    ["import-error-list", makeFakeElement("div", ["hidden"])],
+    ["import-json-input", Object.assign(makeFakeElement("textarea"), { value: '{"mcpServers":{"a":{"command":"python3"}}}' })],
+    ["import-json-status", makeFakeElement("span")],
+    ["import-server-count", makeFakeElement("span")],
+    ["btn-import-apply", makeFakeElement("button")],
+    ["btn-import-preview", makeFakeElement("button")],
+    ["import-mode", Object.assign(makeFakeElement("select"), { value: "merge" })],
+    ["import-confirm-replace", makeFakeElement("input")],
+    ["btn-import-confirm-apply", makeFakeElement("button")],
+    ["import-diff-summary", makeFakeElement("span")],
+    ["import-dryrun-badge", makeFakeElement("span")],
+    ["import-renamed-section", makeFakeElement("div", ["hidden"])],
+    ["import-renamed-list", makeFakeElement("div")],
+    ["import-diff-rows", makeFakeElement("div")],
+    ["import-warnings-section", makeFakeElement("div", ["hidden"])],
+    ["import-warnings-list", makeFakeElement("ul")],
+    ["import-replace-guard", makeFakeElement("div", ["hidden"])],
+    ["global-toast", makeFakeElement("div", ["hidden"])],
+    ["global-toast-msg", makeFakeElement("span")],
+  ]);
+
+  try {
+    setImportCallbacks({
+      loadServers: async () => { reloaded += 1; },
+      showReloadBanner: (info, prefix) => bannerCalls.push({ info, prefix }),
+    });
+    globalThis.fetch = async (url) => {
+      if (url === "/api/overview") {
+        return { ok: false, status: 204, async json() { return null; } };
+      }
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            dry_run: false,
+            imported_ids: ["a"],
+            default_server: "a",
+            added: ["a"],
+            overwritten: [],
+            removed: [],
+            unchanged: [],
+            reload: { reloaded: true, servers: ["a"] },
+          };
+        },
+      };
+    };
+
+    await withFakeDom(els, async () => {
+      await runImport(false);
+      assert.equal(reloaded, 1);
+      assert.equal(bannerCalls.length, 1);
+      assert.equal(bannerCalls[0].prefix, "Imported 1 server(s)");
+      dismissToast();
+    });
+  } finally {
+    setImportCallbacks({ loadServers: null, showReloadBanner: null });
+    globalThis.fetch = prevFetch;
+  }
+});
+
+test("astrolabe: setAstrolabeHandlers injects fault log jump and worker selection cleanly", () => {
+  resetSessionState();
+  const selected = [];
+  const jumped = [];
+  const workersGroup = makeFakeElement("g");
+
+  const makeSvgFake = (tag) => {
+    const el = makeFakeElement(tag);
+    el.removeAttribute = () => {};
+    el.querySelector = (sel) => {
+      const cls = sel.startsWith(".") ? sel.slice(1) : sel;
+      return el.children.find((c) => c.getAttribute("class") === cls) || null;
+    };
+    return el;
+  };
+
+  const els = new Map([
+    ["svg-degree-ticks", makeSvgFake("g")],
+    ["telemetry-epoch", makeFakeElement("span")],
+    ["svg-outer-label", makeFakeElement("text")],
+    ["ring-outer-arc", makeFakeElement("circle")],
+    ["svg-outer-sublabel", makeFakeElement("text")],
+    ["ring-outer-filigree", makeFakeElement("g")],
+    ["svg-handshake-nodes", makeFakeElement("g")],
+    ["ring-inner-base", makeFakeElement("circle")],
+    ["svg-core-addr", makeFakeElement("text")],
+    ["svg-core-state", makeFakeElement("text")],
+    ["svg-worker-runes", workersGroup],
+    ["kpi-sessions", makeFakeElement("div")],
+    ["kpi-capacity", makeFakeElement("div")],
+    ["kpi-polling", makeFakeElement("div")],
+  ]);
+
+  setAstrolabeHandlers({
+    getSelectedServerHealth: () => ({
+      pool_size: 1,
+      workers: [{ slot: 2, pid: 4242, alive: false, initialized: true, in_flight: 0 }],
+    }),
+    selectWorkerSlot: (key) => selected.push(key),
+    setWorkerRowHover: () => {},
+    jumpToFaultLogs: (slot, pid) => jumped.push({ slot, pid }),
+  });
+
+  withFakeDom(els, () => {
+    globalThis.document.createElementNS = (_ns, tag) => makeSvgFake(tag);
+    setState("selectedServerId", "alpha");
+    renderAstrolabe({
+      epoch: "1",
+      isolation: { bridge_reachable: true, proxy_reachable: true },
+      oauth: { clients_count: 1, tokens_count: 1, pending_count: 0 },
+      servers: [{ id: "alpha", enabled: true, pool_size: 1 }],
+    });
+    assert.equal(workersGroup.children.length, 1);
+    workersGroup.children[0].click();
+    assert.deepEqual(selected, ["alpha:2"]);
+    assert.deepEqual(jumped, [{ slot: 2, pid: 4242 }]);
+  });
+});
+

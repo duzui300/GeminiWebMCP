@@ -93,7 +93,13 @@ class TestWave13BContrastAndA11y(unittest.TestCase):
             self.assertNotIn("var(--eclipse-red)", m.group(1), f"{selector} should not use var(--eclipse-red)")
 
     def test_svg_alert_text_fills_meet_wcag_aa(self) -> None:
-        svg_js = self.js_files["overview.js"] + "\n" + self.js_files["astrolabe.js"]
+        svg_js = (
+            self.js_files["overview.js"]
+            + "\n"
+            + self.js_files["astrolabe.js"]
+            + "\n"
+            + self.js_files["astrolabe_runes.js"]
+        )
         self.assertIn("#F87171", svg_js)
         self.assertNotRegex(
             svg_js,
@@ -148,8 +154,8 @@ class TestWave13BContrastAndA11y(unittest.TestCase):
         self.assertIn('id="astrolabe-rune-popover"', self.html)
         self.assertIn(".astrolabe-rune-popover {", self.css)
 
-        # Shared a11y/reconciliation helpers in api.js
-        api_js = self.js_files["api.js"]
+        # Shared a11y/reconciliation helpers in ui_helpers.js
+        ui_helpers_js = self.js_files["ui_helpers.js"]
         for fn in (
             "export function registerEscapeHandler",
             "export function updateTabBarOverflow",
@@ -157,7 +163,7 @@ class TestWave13BContrastAndA11y(unittest.TestCase):
             "export function initRovingTablist",
             "export function reconcileKeyedRows",
         ):
-            self.assertIn(fn, api_js)
+            self.assertIn(fn, ui_helpers_js)
 
         # Reduced-motion covers all transition selectors
         rm_match = re.search(r"@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{(.*)\}\s*$", self.css, re.DOTALL)

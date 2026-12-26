@@ -549,6 +549,8 @@ class TestAdminServer(unittest.TestCase):
             css = f.read()
         with open(os.path.join(static_dir, "js", "astrolabe.js"), "r", encoding="utf-8") as f:
             astrolabe_js = f.read()
+        with open(os.path.join(static_dir, "js", "astrolabe_runes.js"), "r", encoding="utf-8") as f:
+            astrolabe_js += "\n" + f.read()
 
         # 1. Decoupled left Astrolabe pane height & sticky positioning
         self.assertRegex(css, r"\.workspace\s*\{[^}]*align-items:\s*start;")

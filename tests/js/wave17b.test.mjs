@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import { state, setState, resetSessionState } from "../../src/admin_static/js/state.js";
-import { dismissToast } from "../../src/admin_static/js/api.js";
+import { dismissToast } from "../../src/admin_static/js/ui_helpers.js";
 import {
   saveBundleForm,
   deleteBundle,

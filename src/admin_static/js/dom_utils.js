@@ -1,4 +1,4 @@
-import { showToast } from "./api.js";
+import { showToast } from "./ui_helpers.js";
 
 /**
  * Trigger a browser download for a generated text/JSON blob.

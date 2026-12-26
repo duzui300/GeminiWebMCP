@@ -1,14 +1,17 @@
 import { state, $, MASKED_PLACEHOLDER, setState } from "./state.js";
-import { apiFetch, showToast, armOrConfirmAction } from "./api.js";
+import { apiFetch } from "./api.js";
+import { showToast, armOrConfirmAction } from "./ui_helpers.js";
 import { copyTextWithToast, getPrimaryEndpointUrl, isSharedHostUrl } from "./dom_utils.js";
 import { loadOverview, updateSetupReadinessBanner } from "./overview.js";
 import {
-  renderGeminiConnectPanel,
   renderBundlesList,
-  openConnectDrawer,
-  showGeminiConflictWarning,
   setServersReloadCallback,
   setReloadBannerCallback,
+} from "./bundles.js";
+import {
+  renderGeminiConnectPanel,
+  openConnectDrawer,
+  showGeminiConflictWarning,
   setServerEditCallback,
 } from "./connect.js";
 import {
@@ -28,12 +31,14 @@ import {
   scheduleImportPreview,
   runImport,
   initImportListeners,
+  setImportCallbacks,
 } from "./servers_import.js";
 
 export { scheduleImportPreview, runImport };
 
 setServersReloadCallback(loadServers);
 setReloadBannerCallback(showReloadBanner);
+setImportCallbacks({ loadServers, showReloadBanner });
 setServerEditCallback((srv) => {
   populateServerForm(srv);
   const aliasInput = $("srv-host-alias");

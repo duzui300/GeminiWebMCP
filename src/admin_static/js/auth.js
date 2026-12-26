@@ -1,6 +1,7 @@
 import { state, $, POLL_INTERVAL_MS, setState, incrementSessionGen } from "./state.js";
 import { copyTextWithToast } from "./dom_utils.js";
-import { apiFetch, setUnauthorizedHandler, showToast, updateTabBarOverflow } from "./api.js";
+import { apiFetch, setUnauthorizedHandler } from "./api.js";
+import { showToast, updateTabBarOverflow } from "./ui_helpers.js";
 import { closeConnectDrawer } from "./connect.js";
 import { loadOverview, startDialTimer, stopDialTimer } from "./overview.js";
 import { loadLogs } from "./logs.js";
