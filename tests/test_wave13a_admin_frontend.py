@@ -208,7 +208,13 @@ class TestWave13AFormsAndBundles(unittest.TestCase):
 
     def test_frontend_form_and_banner_markers(self):
         index_html = _read_static("index.html")
-        servers_js = _read_static("js/servers.js")
+        servers_js = (
+            _read_static("js/servers.js")
+            + "\n"
+            + _read_static("js/servers_form.js")
+            + "\n"
+            + _read_static("js/servers_import.js")
+        )
         for dom_id in ("srv-scopes", "bundle-scopes", "bundle-host-alias", "bundle-tools-editor"):
             self.assertIn(f'id="{dom_id}"', index_html)
         self.assertIn("original_key", servers_js)
@@ -502,7 +508,7 @@ class TestWave13ASnippetsEndpoints(unittest.TestCase):
             public_base_domain="mcp.example.com",
         )
         self.port = self.server.server_address[1]
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
         self.thread.start()
         self.cookie, self.csrf = self._login()
 

@@ -293,7 +293,7 @@ def _start_mock_server(handler_cls, **attrs):
     srv.fail_tools_list = False
     for k, v in attrs.items():
         setattr(srv, k, v)
-    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
     t.start()
     return srv, srv.server_address[1]
 
@@ -400,7 +400,7 @@ class TestAdminServer(unittest.TestCase):
             public_host="mcp.example.test",
         )
         self.admin_port = self.admin_srv.bound_port
-        self.admin_thread = threading.Thread(target=self.admin_srv.serve_forever, daemon=True)
+        self.admin_thread = threading.Thread(target=self.admin_srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
         self.admin_thread.start()
 
     def tearDown(self):
@@ -459,18 +459,7 @@ class TestAdminServer(unittest.TestCase):
     # ---- 2. Security headers & static asset CSP hygiene ----
 
     def test_security_headers_and_zero_external_static_assets(self):
-        js_modules = (
-            "state.js",
-            "api.js",
-            "auth.js",
-            "overview.js",
-            "logs.js",
-            "servers.js",
-            "oauth.js",
-            "connect.js",
-            "tester.js",
-            "diagnostics.js",
-        )
+        js_modules = tuple(admin_mod._JS_MODULES)
         static_js_paths = ("/static/app.js",) + tuple(f"/static/js/{m}" for m in js_modules)
 
         for path in ("/", "/static/app.css", "/api/auth/session") + static_js_paths:
@@ -558,8 +547,8 @@ class TestAdminServer(unittest.TestCase):
             html = f.read()
         with open(os.path.join(static_dir, "app.css"), "r", encoding="utf-8") as f:
             css = f.read()
-        with open(os.path.join(static_dir, "js", "overview.js"), "r", encoding="utf-8") as f:
-            overview_js = f.read()
+        with open(os.path.join(static_dir, "js", "astrolabe.js"), "r", encoding="utf-8") as f:
+            astrolabe_js = f.read()
 
         # 1. Decoupled left Astrolabe pane height & sticky positioning
         self.assertRegex(css, r"\.workspace\s*\{[^}]*align-items:\s*start;")
@@ -581,14 +570,14 @@ class TestAdminServer(unittest.TestCase):
         ):
             self.assertIn(token, html)
 
-        # 3. Keyed worker rune enhancements in overview.js
+        # 3. Keyed worker rune enhancements in astrolabe.js
         for token in (
             "ensureAstrolabeTicks",
             "worker-rune-filament",
             "worker-rune-socket",
             "worker-rune-core",
         ):
-            self.assertIn(token, overview_js)
+            self.assertIn(token, astrolabe_js)
 
         # 4. Counter-rotating animations and reduced-motion guards
         self.assertIn("@keyframes astrolabe-orbit-ccw", css)
@@ -600,8 +589,8 @@ class TestAdminServer(unittest.TestCase):
         self.assertNotIn("data:", css.lower())
         self.assertNotIn("data:image", html.lower())
         self.assertIsNone(re.search(r'\bstyle\s*=', html, re.I))
-        self.assertNotIn('setAttribute("style"', overview_js)
-        self.assertNotIn("setAttribute('style'", overview_js)
+        self.assertNotIn('setAttribute("style"', astrolabe_js)
+        self.assertNotIn("setAttribute('style'", astrolabe_js)
 
     def test_celestial_backdrop_motifs_and_almanac_contracts(self):
         static_dir = os.path.join(_SRC_DIR, "admin_static")
@@ -609,8 +598,8 @@ class TestAdminServer(unittest.TestCase):
             html = f.read()
         with open(os.path.join(static_dir, "app.css"), "r", encoding="utf-8") as f:
             css = f.read()
-        with open(os.path.join(static_dir, "js", "overview.js"), "r", encoding="utf-8") as f:
-            overview_js = f.read()
+        with open(os.path.join(static_dir, "js", "almanac.js"), "r", encoding="utf-8") as f:
+            almanac_js = f.read()
 
         # 1. Full-viewport celestial backdrop & four-corner brass brackets + dial motifs
         for token in (
@@ -653,10 +642,10 @@ class TestAdminServer(unittest.TestCase):
         for anim_sel in (".celestial-star", ".horizon-transit-pip", ".horizon-star"):
             self.assertIn(anim_sel, reduced_block)
 
-        # 4. Live Almanac renderer in overview.js with zero inline style= mutations
+        # 4. Live Almanac renderer in almanac.js with zero inline style= mutations
         for token in ("computeLunarPhase", "renderCelestialAlmanac", "almanac-lunar-lit", "almanac-meter-fill"):
-            self.assertIn(token, overview_js)
-        self.assertNotIn(".style.", overview_js)
+            self.assertIn(token, almanac_js)
+        self.assertNotIn(".style.", almanac_js)
         self.assertNotIn("data:", css.lower())
         self.assertIsNone(re.search(r'\bstyle\s*=', html, re.I))
 
@@ -716,12 +705,14 @@ class TestAdminServer(unittest.TestCase):
             html = f.read()
         with open(os.path.join(static_dir, "js", "servers.js"), "r", encoding="utf-8") as f:
             servers_js = f.read()
+        with open(os.path.join(static_dir, "js", "servers_form.js"), "r", encoding="utf-8") as f:
+            servers_form_js = f.read()
         with open(os.path.join(static_dir, "js", "logs.js"), "r", encoding="utf-8") as f:
             logs_js = f.read()
 
         # Pool size defaults aligned to 8
         self.assertIn('id="srv-pool-size" type="number" min="1" max="64" value="8"', html)
-        self.assertIn('rawPoolSize === "" ? 8 : Number(rawPoolSize)', servers_js)
+        self.assertIn('rawPoolSize === "" ? 8 : Number(rawPoolSize)', servers_form_js)
         self.assertIn('$("srv-pool-size").value = "8";', servers_js)
 
         # Broken tester-target label fixed & stale counts/comments updated

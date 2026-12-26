@@ -1,5 +1,6 @@
-import { state, $ } from "./state.js";
+import { state, $, setState } from "./state.js";
 import { apiFetch, showToast, updateTabBarOverflow } from "./api.js";
+import { copyTextWithToast } from "./dom_utils.js";
 
 const DEFAULT_CATEGORIES = [
   { id: "runtime_registry", label: "Runtime & Registry" },
@@ -19,11 +20,7 @@ function copyCommandText(text, btn) {
     }
     showToast("Copied remediation command");
   };
-  if (navigator.clipboard && navigator.clipboard.writeText) {
-    navigator.clipboard.writeText(text).then(onCopied, () => showToast(text));
-  } else {
-    showToast(text);
-  }
+  return copyTextWithToast(text, "", { onSuccess: onCopied });
 }
 
 function extractCopyableCommand(remediation) {
@@ -34,7 +31,7 @@ function extractCopyableCommand(remediation) {
 
 export async function loadDiagnostics({ refresh = false } = {}) {
   if (state.diagnosticsLoading) return state.diagnosticsData;
-  state.diagnosticsLoading = true;
+  setState("diagnosticsLoading", true);
   const runBtn = $("btn-run-diagnostics");
   const origLabel = runBtn ? runBtn.textContent : "Run Diagnostics";
   if (runBtn) {
@@ -54,7 +51,7 @@ export async function loadDiagnostics({ refresh = false } = {}) {
       );
       return null;
     }
-    state.diagnosticsData = res.data;
+    setState("diagnosticsData", res.data);
     renderDiagnostics(res.data);
     if (refresh) {
       showToast(
@@ -66,7 +63,7 @@ export async function loadDiagnostics({ refresh = false } = {}) {
     }
     return res.data;
   } finally {
-    state.diagnosticsLoading = false;
+    setState("diagnosticsLoading", false);
     if (runBtn) {
       runBtn.disabled = false;
       runBtn.textContent = origLabel;
@@ -76,7 +73,7 @@ export async function loadDiagnostics({ refresh = false } = {}) {
 
 export function renderDiagnostics(report) {
   if (!report) return;
-  state.diagnosticsRendered = true;
+  setState("diagnosticsRendered", true);
   const summary = report.summary || {};
   const passCount = Number(summary.pass || 0);
   const warnCount = Number(summary.warn || 0);
@@ -274,7 +271,7 @@ export function initDiagnosticsListeners() {
   if (localToggle) {
     localToggle.checked = Boolean(state.diagnosticsLocalOnly);
     localToggle.addEventListener("change", () => {
-      state.diagnosticsLocalOnly = Boolean(localToggle.checked);
+      setState("diagnosticsLocalOnly", Boolean(localToggle.checked));
       loadDiagnostics({ refresh: false });
     });
   }

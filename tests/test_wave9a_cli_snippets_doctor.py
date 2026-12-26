@@ -372,7 +372,7 @@ class TestApproveHelpersCli(unittest.TestCase):
 
             srv = ThreadingHTTPServer(("127.0.0.1", 0), MockProxyHandler)
             port = srv.server_address[1]
-            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
             t.start()
             self.addCleanup(srv.server_close)
             self.addCleanup(srv.shutdown)

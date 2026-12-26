@@ -1,31 +1,9 @@
-import { state, $ } from "./state.js";
+import { state, $, setState } from "./state.js";
 import { apiFetch, showToast } from "./api.js";
-
-function downloadTextFallback(filename, text, mimeType = "text/plain;charset=utf-8") {
-  const blob = new Blob([text], { type: mimeType });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
+import { copyWithDownloadFallback } from "./dom_utils.js";
 
 function copyOrDownload(text, label, fallbackFilename, mimeType = "text/plain;charset=utf-8") {
-  if (navigator.clipboard && navigator.clipboard.writeText) {
-    navigator.clipboard.writeText(text).then(
-      () => showToast(`Copied ${label}`),
-      () => {
-        downloadTextFallback(fallbackFilename, text, mimeType);
-        showToast(`Clipboard unavailable — downloaded ${fallbackFilename}`);
-      }
-    );
-  } else {
-    downloadTextFallback(fallbackFilename, text, mimeType);
-    showToast(`Clipboard unavailable — downloaded ${fallbackFilename}`);
-  }
+  return copyWithDownloadFallback(text, `Copied ${label}`, fallbackFilename, mimeType);
 }
 
 export function updateTesterEndpointPreview() {
@@ -41,8 +19,8 @@ export function updateTesterEndpointPreview() {
 }
 
 export function resetTesterServerState() {
-  state.discoveredTools = [];
-  state.testerArgsDirty = false;
+  setState("discoveredTools", []);
+  setState("testerArgsDirty", false);
   const countEl = $("tester-tools-count");
   if (countEl) countEl.textContent = "0 tools discovered";
   const sel = $("tester-tool-select");
@@ -123,7 +101,7 @@ export function renderSelectedToolSchema({ forceTemplate = false } = {}) {
     if (resetBtn) resetBtn.classList.add("hidden");
     if (argsEl && forceTemplate) {
       argsEl.value = "{}";
-      state.testerArgsDirty = false;
+      setState("testerArgsDirty", false);
     }
     return;
   }
@@ -190,7 +168,7 @@ export function renderSelectedToolSchema({ forceTemplate = false } = {}) {
   if (argsEl && (forceTemplate || !state.testerArgsDirty)) {
     const template = buildStarterArgsFromSchema(schema);
     argsEl.value = JSON.stringify(template, null, 2);
-    state.testerArgsDirty = false;
+    setState("testerArgsDirty", false);
   }
 }
 
@@ -294,16 +272,16 @@ export async function runEndpointTest(withToolCall) {
       showToast(errMsg, true);
       return;
     }
-    state.testResult = res.data;
+    setState("testResult", res.data);
     const steps = res.data.steps || [];
     const firstFailIdx = steps.findIndex((s) => !s.ok);
     if (firstFailIdx >= 0) {
-      state.selectedStepIdx = firstFailIdx;
+      setState("selectedStepIdx", firstFailIdx);
     } else if (withToolCall) {
       const callIdx = steps.findIndex((s) => String(s.step || "").startsWith("tools/call"));
-      state.selectedStepIdx = callIdx >= 0 ? callIdx : 0;
+      setState("selectedStepIdx", callIdx >= 0 ? callIdx : 0);
     } else {
-      state.selectedStepIdx = 0;
+      setState("selectedStepIdx", 0);
     }
     renderTestResult(res.data);
     if (res.data.ok) {
@@ -334,7 +312,7 @@ function updateActiveStepSelection() {
 
 export function renderTestResult(result) {
   const tools = Array.isArray(result.tools) ? result.tools : [];
-  state.discoveredTools = tools;
+  setState("discoveredTools", tools);
   $("tester-tools-count").textContent = `${tools.length} tools discovered`;
   const sel = $("tester-tool-select");
   const prevTool = sel.value;
@@ -385,7 +363,7 @@ export function renderTestResult(result) {
     btn.appendChild(left);
     btn.appendChild(latency);
     btn.addEventListener("click", () => {
-      state.selectedStepIdx = idx;
+      setState("selectedStepIdx", idx);
       updateActiveStepSelection();
       renderInspector();
     });
@@ -427,20 +405,20 @@ export function initTesterListeners() {
   const toolSelect = $("tester-tool-select");
   if (toolSelect) {
     toolSelect.addEventListener("change", () => {
-      state.testerArgsDirty = false;
+      setState("testerArgsDirty", false);
       renderSelectedToolSchema({ forceTemplate: true });
     });
   }
   const argsEl = $("tester-tool-args");
   if (argsEl) {
     argsEl.addEventListener("input", () => {
-      state.testerArgsDirty = true;
+      setState("testerArgsDirty", true);
     });
   }
   const resetBtn = $("btn-reset-tool-args");
   if (resetBtn) {
     resetBtn.addEventListener("click", () => {
-      state.testerArgsDirty = false;
+      setState("testerArgsDirty", false);
       renderSelectedToolSchema({ forceTemplate: true });
       showToast("Reset tool arguments to schema template");
     });

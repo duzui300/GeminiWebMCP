@@ -125,7 +125,7 @@ def _start_bridge_server(
         max_connections=max_connections,
         config=cfg,
     )
-    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
     t.start()
     return srv, t, srv.server_address[1], log_buf
 

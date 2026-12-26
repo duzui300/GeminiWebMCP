@@ -235,7 +235,7 @@ class CommonHttpServerTests(unittest.TestCase):
 
         srv = http_server.BoundedThreadingHTTPServer(("127.0.0.1", 0), BlockingHandler, max_connections=1)
         port = srv.server_address[1]
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
         t.start()
         try:
             c1 = http.client.HTTPConnection("127.0.0.1", port, timeout=5)

@@ -1,4 +1,4 @@
-import { state, $ } from "./js/state.js";
+import { state, $, setState, toggleStateFlag, clearLogEntries } from "./js/state.js";
 import { initToastControls, updateTabBarOverflow } from "./js/api.js";
 import { checkSession, submitLogin, logout } from "./js/auth.js";
 import { renderAstrolabe, renderWorkersAndSessions, setTabActivator } from "./js/overview.js";
@@ -24,7 +24,7 @@ import {
 } from "./js/tester.js";
 
 function activateTab(target, { focusTab = false } = {}) {
-  state.activeTab = target;
+  setState("activeTab", target);
   const tabs = Array.from(document.querySelectorAll(".tab-btn"));
   tabs.forEach((b) => {
     const isAct = b.dataset.tab === target;
@@ -61,8 +61,8 @@ function initEventListeners() {
   $("logout-btn").addEventListener("click", logout);
 
   $("mcp-switcher").addEventListener("change", (evt) => {
-    state.selectedServerId = evt.target.value;
-    state.selectedWorkerSlot = null;
+    setState("selectedServerId", evt.target.value);
+    setState("selectedWorkerSlot", null);
     if (state.overview) {
       renderAstrolabe(state.overview);
       renderWorkersAndSessions(state.overview);
@@ -83,7 +83,7 @@ function initEventListeners() {
 
   // Widget View toggle (updates both #app-shell and #workspace + aria-pressed)
   $("widget-view-btn").addEventListener("click", () => {
-    state.widgetMode = !state.widgetMode;
+    toggleStateFlag("widgetMode");
     $("app-shell").classList.toggle("widget-mode", state.widgetMode);
     $("workspace").classList.toggle("widget-mode", state.widgetMode);
     const btn = $("widget-view-btn");
@@ -146,7 +146,7 @@ function initEventListeners() {
   // Log filters & polling controls
   document.querySelectorAll("[data-log-service]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      state.logService = btn.dataset.logService;
+      setState("logService", btn.dataset.logService);
       document.querySelectorAll("[data-log-service]").forEach((b) => {
         const isAct = b.dataset.logService === state.logService;
         b.classList.toggle("active", isAct);
@@ -157,17 +157,17 @@ function initEventListeners() {
   });
 
   $("log-level-filter").addEventListener("change", (evt) => {
-    state.logLevel = evt.target.value;
+    setState("logLevel", evt.target.value);
     renderLogs();
   });
 
   $("log-search-input").addEventListener("input", (evt) => {
-    state.logQuery = evt.target.value;
+    setState("logQuery", evt.target.value);
     renderLogs();
   });
 
   $("pause-polling-btn").addEventListener("click", () => {
-    state.pollingPaused = !state.pollingPaused;
+    toggleStateFlag("pollingPaused");
     const pauseBtn = $("pause-polling-btn");
     pauseBtn.textContent = state.pollingPaused ? "Resume Polling" : "Pause Polling";
     pauseBtn.setAttribute("aria-pressed", state.pollingPaused ? "true" : "false");
@@ -175,7 +175,7 @@ function initEventListeners() {
   });
 
   $("clear-logs-btn").addEventListener("click", () => {
-    state.logEntries = [];
+    clearLogEntries();
     renderLogs();
   });
 
@@ -204,7 +204,7 @@ function initEventListeners() {
   // Endpoint Tester controls
   document.querySelectorAll("[data-test-target]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      state.testTarget = btn.dataset.testTarget;
+      setState("testTarget", btn.dataset.testTarget);
       document.querySelectorAll("[data-test-target]").forEach((b) => {
         const isAct = b.dataset.testTarget === state.testTarget;
         b.classList.toggle("active", isAct);
@@ -219,7 +219,7 @@ function initEventListeners() {
 
   document.querySelectorAll("[data-inspector-tab]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      state.inspectorTab = btn.dataset.inspectorTab;
+      setState("inspectorTab", btn.dataset.inspectorTab);
       document.querySelectorAll("[data-inspector-tab]").forEach((b) => {
         const isAct = b.dataset.inspectorTab === state.inspectorTab;
         b.classList.toggle("active", isAct);

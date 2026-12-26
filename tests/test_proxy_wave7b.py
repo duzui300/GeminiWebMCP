@@ -102,7 +102,7 @@ class Wave7BProxyTests(unittest.TestCase):
         _StubUpstreamHandler.requests_seen = []
         self.upstream = HTTPServer(("127.0.0.1", 0), _StubUpstreamHandler)
         self.upstream_port = self.upstream.server_address[1]
-        threading.Thread(target=self.upstream.serve_forever, daemon=True).start()
+        threading.Thread(target=self.upstream.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
         self.addCleanup(lambda: (self.upstream.shutdown(), self.upstream.server_close()))
 
         self.master_bearer = "master_wave7b_secret_0123456789"
@@ -153,7 +153,7 @@ class Wave7BProxyTests(unittest.TestCase):
 
         self.proxy = self.server_mod.ProxyServer(("127.0.0.1", 0), self.server_mod.Handler)
         self.port = self.proxy.server_address[1]
-        threading.Thread(target=self.proxy.serve_forever, daemon=True).start()
+        threading.Thread(target=self.proxy.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
         self.addCleanup(lambda: (self.proxy.shutdown(), self.proxy.server_close()))
 
     def _restore_env(self):

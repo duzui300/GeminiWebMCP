@@ -1,4 +1,4 @@
-import { state, $ } from "./state.js";
+import { state, $, setState } from "./state.js";
 
 let unauthorizedHandler = null;
 let csrfRefreshPromise = null;
@@ -208,7 +208,7 @@ async function refreshCsrfToken() {
       }
       return { ok: false, status: resp.status, networkError: false, authenticated: false, csrfToken: "" };
     }
-    state.csrfToken = data.csrf_token || "";
+    setState("csrfToken", data.csrf_token || "");
     return { ok: true, status: resp.status, networkError: false, authenticated: true, csrfToken: state.csrfToken };
   })();
   try {

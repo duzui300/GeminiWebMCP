@@ -90,11 +90,18 @@ redact_headers = rpc_client.redact_headers
 
 _JS_MODULES: Tuple[str, ...] = (
     "state.js",
+    "dom_utils.js",
     "api.js",
     "auth.js",
+    "almanac.js",
+    "astrolabe.js",
     "overview.js",
     "logs.js",
+    "servers_form.js",
+    "servers_import.js",
     "servers.js",
+    "bundles.js",
+    "connect_drawer.js",
     "connect.js",
     "oauth.js",
     "tester.js",

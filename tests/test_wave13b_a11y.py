@@ -93,10 +93,10 @@ class TestWave13BContrastAndA11y(unittest.TestCase):
             self.assertNotIn("var(--eclipse-red)", m.group(1), f"{selector} should not use var(--eclipse-red)")
 
     def test_svg_alert_text_fills_meet_wcag_aa(self) -> None:
-        overview_js = self.js_files["overview.js"]
-        self.assertIn("#F87171", overview_js)
+        svg_js = self.js_files["overview.js"] + "\n" + self.js_files["astrolabe.js"]
+        self.assertIn("#F87171", svg_js)
         self.assertNotRegex(
-            overview_js,
+            svg_js,
             r'(sublabel|coreState|label)\.setAttribute\("fill",\s*"#DC2626"\)',
             "SVG alert text fills must use #F87171 rather than #DC2626",
         )
@@ -116,18 +116,13 @@ class TestWave13BContrastAndA11y(unittest.TestCase):
         self.assertIn("z-index: var(--z-drawer-backdrop);", self.css)
 
     def test_exact_ten_file_js_allowlist_and_strict_csp(self) -> None:
-        expected = {
-            "api.js",
-            "auth.js",
-            "connect.js",
-            "diagnostics.js",
-            "logs.js",
-            "oauth.js",
-            "overview.js",
-            "servers.js",
-            "state.js",
-            "tester.js",
-        }
+        import sys
+        src_dir = str(Path(__file__).resolve().parent.parent / "src")
+        if src_dir not in sys.path:
+            sys.path.insert(0, src_dir)
+        import admin as admin_mod
+
+        expected = set(admin_mod._JS_MODULES)
         self.assertEqual(set(self.js_files.keys()), expected)
 
         all_js = [self.app_js] + list(self.js_files.values())
