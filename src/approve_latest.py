@@ -29,11 +29,27 @@ import urllib.parse
 import urllib.request
 from typing import Any, Collection, Dict, Optional, Sequence
 
+_SRC_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SRC_DIR not in sys.path:
+    sys.path.insert(0, _SRC_DIR)
+
+try:
+    from common.cli import JsonArgumentParser
+    from common.env import resolve_conf_dir as _common_resolve_conf_dir
+    from common.envfile import load_merged_env as _load_merged_env
+    from common.net import is_loopback_host as _is_loopback_host
+except ImportError:
+    from .common.cli import JsonArgumentParser  # type: ignore[no-redef]
+    from .common.env import resolve_conf_dir as _common_resolve_conf_dir  # type: ignore[no-redef]
+    from .common.envfile import load_merged_env as _load_merged_env  # type: ignore[no-redef]
+    from .common.net import is_loopback_host as _is_loopback_host  # type: ignore[no-redef]
+
 CONF = os.path.expanduser(os.environ.get("MCP_PROXY_CONF",
                                          "~/.config/mcp-auth-proxy"))
 UNIT = os.environ.get("MCP_PROXY_UNIT", "gemini-web-mcp-proxy")
 LOG_FILE = os.environ.get("MCP_PROXY_LOG", "")
-BASE = f"http://127.0.0.1:{os.environ.get('MCP_PROXY_PORT', '8020')}"
+_INITIAL_BASE = f"http://127.0.0.1:{os.environ.get('MCP_PROXY_PORT', '8020')}"
+BASE = _INITIAL_BASE
 
 # Exact match only: never wildcard *.googleusercontent.com.
 # Aligned with src/server.py defaults; override via MCP_TRUSTED_REDIRECT_HOSTS.
@@ -216,8 +232,17 @@ def _load_log_text(
     return out
 
 
+def _format_http_host(host: str) -> str:
+    h = host.strip()
+    if h.startswith("[") and h.endswith("]"):
+        h = h[1:-1]
+    if ":" in h:
+        return f"[{h}]"
+    return h
+
+
 def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = JsonArgumentParser(
         prog="approve_latest.py",
         description="Approve the latest pending OAuth authorize request server-side.",
     )
@@ -229,12 +254,17 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--conf-dir",
         default=None,
-        help="Config directory containing owner_code and proxy.log (default: MCP_PROXY_CONF or ~/.config/mcp-auth-proxy).",
+        help="Config directory containing owner_code, env, and proxy.log (default: MCP_PROXY_CONF or ~/.config/mcp-auth-proxy).",
     )
     parser.add_argument(
         "--log-file",
         default=None,
         help="Path to proxy log file (default: MCP_PROXY_LOG, journalctl, or <conf-dir>/proxy.log).",
+    )
+    parser.add_argument(
+        "--host",
+        default=None,
+        help="Local auth proxy loopback host (default: MCP_PROXY_HOST or 127.0.0.1).",
     )
     parser.add_argument(
         "--port",
@@ -298,21 +328,57 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
 
-    conf_dir = os.path.expanduser(args.conf_dir) if args.conf_dir is not None else CONF
-    log_file = args.log_file if args.log_file is not None else LOG_FILE
-    unit = args.unit if args.unit is not None else UNIT
+    if args.conf_dir is not None:
+        conf_dir = os.path.expanduser(args.conf_dir)
+    elif os.environ.get("MCP_PROXY_CONF", "").strip():
+        conf_dir = _common_resolve_conf_dir(None)
+    else:
+        conf_dir = CONF
+
+    effective_env, _parsed_env = _load_merged_env(conf_dir)
+
+    if args.log_file is not None:
+        log_file = args.log_file
+    elif LOG_FILE:
+        log_file = LOG_FILE
+    else:
+        log_file = effective_env.get("MCP_PROXY_LOG", "").strip()
+
+    if args.unit is not None:
+        unit = args.unit
+    else:
+        unit = effective_env.get("MCP_PROXY_UNIT", "").strip() or UNIT
+
+    raw_trusted = effective_env.get("MCP_TRUSTED_REDIRECT_HOSTS", "").strip()
+    trusted_hosts = (
+        {h.strip().lower() for h in raw_trusted.split(",") if h.strip()}
+        if raw_trusted
+        else _TRUSTED_HOSTS
+    )
 
     try:
-        if args.port is not None:
-            port = _parse_port_value(args.port, "--port")
-            base_url = f"http://127.0.0.1:{port}"
+        raw_host = (
+            args.host.strip()
+            if args.host is not None and str(args.host).strip()
+            else effective_env.get("MCP_PROXY_HOST", "").strip()
+        )
+        raw_port = (
+            args.port
+            if args.port is not None
+            else effective_env.get("MCP_PROXY_PORT", "").strip()
+        )
+        if not raw_host and not raw_port and BASE != _INITIAL_BASE:
+            base_url = BASE
         else:
-            env_port = os.environ.get("MCP_PROXY_PORT", "").strip()
-            if env_port:
-                port = _parse_port_value(env_port, "MCP_PROXY_PORT")
-                base_url = f"http://127.0.0.1:{port}"
-            else:
-                base_url = BASE
+            host = raw_host or "127.0.0.1"
+            if not _is_loopback_host(host):
+                label = "--host" if args.host is not None else "MCP_PROXY_HOST"
+                raise ValueError(
+                    f"Refusing non-loopback {label} {host!r}; auth proxy must be loopback (127.0.0.1 / ::1 / localhost)."
+                )
+            port_label = "--port" if args.port is not None else "MCP_PROXY_PORT"
+            port = _parse_port_value(raw_port, port_label) if raw_port else 8020
+            base_url = f"http://{_format_http_host(host)}:{port}"
     except ValueError as exc:
         return _emit_result(args.json, ok=False, error=str(exc))
 
@@ -324,7 +390,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except (FileNotFoundError, OSError) as exc:
         return _emit_result(args.json, ok=False, error=f"failed to read proxy log: {exc}")
 
-    params = extract_latest_authorize_params(out)
+    params = extract_latest_authorize_params(out, trusted_hosts=trusted_hosts)
     if not params:
         return _emit_result(
             args.json,

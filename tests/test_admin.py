@@ -1372,7 +1372,7 @@ class TestAdminServer(unittest.TestCase):
         for sec in (self.owner_code, self.cookie_secret, self.bridge_token, self.master_bearer):
             self.assertNotIn(sec, diag_text)
         diag = json.loads(diag_text)
-        self.assertEqual(len(diag["checks"]), 15)
+        self.assertEqual(len(diag["checks"]), 18)
         self.assertTrue(diag["local_only"])
         self.assertFalse(diag["cached"])
         by_id = {c["id"]: c for c in diag["checks"]}

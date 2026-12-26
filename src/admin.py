@@ -31,6 +31,14 @@ if _SRC_DIR not in sys.path:
     sys.path.insert(0, _SRC_DIR)
 
 try:
+    import registry as mcp_registry
+except ImportError:
+    try:
+        from . import registry as mcp_registry  # type: ignore[no-redef]
+    except ImportError:
+        mcp_registry = None  # type: ignore[assignment]
+
+try:
     from admin_pkg import auth as admin_auth
     from admin_pkg import (
         diagnostics_service,
@@ -40,11 +48,14 @@ try:
         rpc_client,
         servers_service,
     )
+    from common.cli import JsonArgumentParser
     from common.env import (
         env_int as _common_env_int,
         resolve_conf_dir as _common_resolve_conf_dir,
     )
+    from common.envfile import load_merged_env as _load_merged_env
     from common.http_server import BoundedThreadingHTTPServer
+    from common.logging import DEFAULT_LOG_MAX_BYTES, _RotatingLogStream
     from common.net import (
         is_loopback_host,
         validate_bind_host as _common_validate_bind_host,
@@ -59,11 +70,14 @@ except ImportError:
         rpc_client,
         servers_service,
     )
+    from .common.cli import JsonArgumentParser  # type: ignore[no-redef]
     from .common.env import (  # type: ignore[no-redef]
         env_int as _common_env_int,
         resolve_conf_dir as _common_resolve_conf_dir,
     )
+    from .common.envfile import load_merged_env as _load_merged_env  # type: ignore[no-redef]
     from .common.http_server import BoundedThreadingHTTPServer  # type: ignore[no-redef]
+    from .common.logging import DEFAULT_LOG_MAX_BYTES, _RotatingLogStream  # type: ignore[no-redef]
     from .common.net import (  # type: ignore[no-redef]
         is_loopback_host,
         validate_bind_host as _common_validate_bind_host,
@@ -138,19 +152,32 @@ _STATIC_FILES: Dict[str, Tuple[str, str]] = {
 # Helpers: config & loopback validation
 # ---------------------------------------------------------------------------
 
-def _env_int(name: str, default: int, minimum: int = 1, maximum: int = 65535) -> int:
+def _env_int(
+    name: str,
+    default: int,
+    minimum: int = 1,
+    maximum: int = 65535,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+) -> int:
     return _common_env_int(
         name,
         default,
         minimum=minimum,
         maximum=maximum,
+        env=env,
         strict_bounds=True,
     )
 
 
-def resolve_conf_dir(conf_dir: Optional[str] = None) -> str:
+def resolve_conf_dir(
+    conf_dir: Optional[str] = None,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+) -> str:
     return _common_resolve_conf_dir(
         conf_dir,
+        env=env,
         env_keys=("MCP_CONF_DIR", "MCP_PROXY_CONF"),
         default=DEFAULT_CONF_DIR,
     )
@@ -921,13 +948,13 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
 # ---------------------------------------------------------------------------
 
 def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = JsonArgumentParser(
         prog="admin.py",
         description="Astrolabe standalone localhost-only Admin GUI for GeminiWebMCP.",
     )
     parser.add_argument(
         "--host",
-        default=os.environ.get("MCP_ADMIN_HOST", DEFAULT_ADMIN_HOST),
+        default=None,
         help="Bind host (strictly loopback only; default MCP_ADMIN_HOST or 127.0.0.1).",
     )
     parser.add_argument(
@@ -955,13 +982,24 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def _check_admin_config(
-    host: str,
+    host: Optional[str],
     port_arg: Optional[int],
     conf_dir_arg: Optional[str],
+    *,
+    env: Optional[Mapping[str, str]] = None,
 ) -> Tuple[bool, Dict[str, Any]]:
     """Validate admin server configuration read-only with zero side effects."""
     errors: List[str] = []
-    effective_host = (host or "").strip() or DEFAULT_ADMIN_HOST
+    base_env: Mapping[str, str] = os.environ if env is None else env
+    resolved_conf = resolve_conf_dir(conf_dir_arg, env=base_env)
+    effective_env, parsed_env = _load_merged_env(resolved_conf, base_env=base_env)
+
+    raw_host = (
+        host.strip()
+        if host is not None and str(host).strip()
+        else effective_env.get("MCP_ADMIN_HOST", "").strip()
+    )
+    effective_host = raw_host or DEFAULT_ADMIN_HOST
     try:
         effective_host = validate_bind_host(effective_host)
     except ValueError as exc:
@@ -975,35 +1013,52 @@ def _check_admin_config(
             effective_port = int(port_arg)
     else:
         try:
-            effective_port = _env_int("MCP_ADMIN_PORT", DEFAULT_ADMIN_PORT)
+            effective_port = _env_int("MCP_ADMIN_PORT", DEFAULT_ADMIN_PORT, env=effective_env)
         except ValueError as exc:
             errors.append(str(exc))
 
     bridge_port: Optional[int] = None
     try:
-        default_bp = _env_int("MCP_UPSTREAM_PORT", DEFAULT_BRIDGE_PORT)
-        bridge_port = _env_int("MCP_BRIDGE_PORT", default_bp)
+        default_bp = _env_int("MCP_UPSTREAM_PORT", DEFAULT_BRIDGE_PORT, env=effective_env)
+        bridge_port = _env_int("MCP_BRIDGE_PORT", default_bp, env=effective_env)
     except ValueError as exc:
         errors.append(str(exc))
 
     proxy_port: Optional[int] = None
     try:
-        proxy_port = _env_int("MCP_PROXY_PORT", DEFAULT_PROXY_PORT)
+        proxy_port = _env_int("MCP_PROXY_PORT", DEFAULT_PROXY_PORT, env=effective_env)
     except ValueError as exc:
         errors.append(str(exc))
 
-    resolved_conf = resolve_conf_dir(conf_dir_arg)
     conf_exists = os.path.exists(resolved_conf)
     if conf_exists and not os.path.isdir(resolved_conf):
         errors.append(f"config path exists but is not a directory: {resolved_conf}")
 
-    reg_env = os.environ.get("MCP_REGISTRY_FILE", "").strip()
+    reg_env = effective_env.get("MCP_REGISTRY_FILE", "").strip()
     registry_path = (
         os.path.expanduser(reg_env)
         if reg_env
         else os.path.join(resolved_conf, "mcp_servers.json")
     )
-    tok_env = os.environ.get("MCP_BRIDGE_TOKEN_FILE", "").strip()
+    registry_exists = os.path.exists(registry_path)
+    if registry_exists and mcp_registry is not None:
+        try:
+            mcp_registry.ServerRegistry(path=registry_path, env=effective_env).load()
+        except mcp_registry.RegistryError as exc:
+            errors.append(f"registry invalid ({registry_path}): {exc}")
+
+    store_file = os.path.join(resolved_conf, "store.json")
+    store_exists = os.path.exists(store_file)
+    if store_exists:
+        try:
+            with open(store_file, "r", encoding="utf-8") as fh:
+                store_obj = json.load(fh)
+            if not isinstance(store_obj, dict):
+                errors.append(f"store.json root must be a JSON object ({store_file})")
+        except (ValueError, OSError) as exc:
+            errors.append(f"store.json unreadable or invalid JSON ({store_file}): {exc}")
+
+    tok_env = effective_env.get("MCP_BRIDGE_TOKEN_FILE", "").strip()
     bridge_token_file = (
         os.path.expanduser(tok_env)
         if tok_env
@@ -1021,12 +1076,35 @@ def _check_admin_config(
             "proxy_port": proxy_port,
             "conf_dir": resolved_conf,
             "conf_dir_exists": conf_exists,
+            "env_file": parsed_env.path,
+            "env_file_exists": parsed_env.exists,
             "registry_path": registry_path,
+            "registry_exists": registry_exists,
+            "store_file": store_file,
+            "store_exists": store_exists,
             "bridge_token_file": bridge_token_file,
         },
         "errors": errors,
     }
     return ok, payload
+
+
+def _emit_startup_error(message: str, *, as_json: bool, prog: str) -> None:
+    if as_json:
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "service": "admin",
+                    "error": message,
+                    "errors": [message],
+                    "prog": prog,
+                },
+                indent=2,
+            )
+        )
+    else:
+        print(f"Error: {message}", file=sys.stderr)
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -1048,39 +1126,70 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 print(f"Error: {err}", file=sys.stderr)
         return 0 if ok else 1
 
-    try:
-        effective_port = (
-            args.port
-            if args.port is not None
-            else _env_int("MCP_ADMIN_PORT", DEFAULT_ADMIN_PORT)
-        )
-        if effective_port < 0 or effective_port > 65535:
-            raise ValueError(f"--port must be between 0 and 65535, got {effective_port}")
-        validate_bind_host(args.host)
-        httpd = AdminServer(
-            (args.host, effective_port),
-            conf_dir=args.conf_dir,
-        )
-    except ValueError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        return 2
-    except OSError as exc:
-        print(f"Error binding admin server: {exc}", file=sys.stderr)
-        return 1
+    log_file = os.environ.get("MCP_LOG_FILE", "").strip()
+    log_fh: Optional[_RotatingLogStream] = None
+    orig_stdout = sys.stdout
+    orig_stderr = sys.stderr
 
-    formatted_bind = _format_host_for_header(httpd.bind_host)
-    print(
-        f"Astrolabe Local Admin GUI listening on http://{formatted_bind}:{httpd.bound_port} "
-        f"(bridge=127.0.0.1:{httpd.bridge_port}, proxy=127.0.0.1:{httpd.proxy_port})",
-        flush=True,
-    )
     try:
-        httpd.serve_forever()
-    except KeyboardInterrupt:
-        pass
+        if log_file:
+            log_max_bytes = _common_env_int(
+                "MCP_LOG_MAX_BYTES",
+                DEFAULT_LOG_MAX_BYTES,
+                minimum=1024,
+                on_invalid="default",
+            )
+            log_fh = _RotatingLogStream(os.path.expanduser(log_file), max_bytes=log_max_bytes)
+            sys.stdout = log_fh  # type: ignore[assignment]
+            sys.stderr = log_fh  # type: ignore[assignment]
+
+        effective_host = (
+            args.host.strip()
+            if args.host is not None and str(args.host).strip()
+            else os.environ.get("MCP_ADMIN_HOST", "").strip() or DEFAULT_ADMIN_HOST
+        )
+        try:
+            effective_port = (
+                args.port
+                if args.port is not None
+                else _env_int("MCP_ADMIN_PORT", DEFAULT_ADMIN_PORT)
+            )
+            if effective_port < 0 or effective_port > 65535:
+                raise ValueError(f"--port must be between 0 and 65535, got {effective_port}")
+            validate_bind_host(effective_host)
+            httpd = AdminServer(
+                (effective_host, effective_port),
+                conf_dir=args.conf_dir,
+            )
+        except ValueError as exc:
+            _emit_startup_error(str(exc), as_json=bool(args.json), prog=parser.prog)
+            return 2
+        except OSError as exc:
+            _emit_startup_error(
+                f"Error binding admin server: {exc}",
+                as_json=bool(args.json),
+                prog=parser.prog,
+            )
+            return 1
+
+        formatted_bind = _format_host_for_header(httpd.bind_host)
+        print(
+            f"Astrolabe Local Admin GUI listening on http://{formatted_bind}:{httpd.bound_port} "
+            f"(bridge=127.0.0.1:{httpd.bridge_port}, proxy=127.0.0.1:{httpd.proxy_port})",
+            flush=True,
+        )
+        try:
+            httpd.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            httpd.server_close()
+        return 0
     finally:
-        httpd.server_close()
-    return 0
+        if log_fh is not None:
+            sys.stdout = orig_stdout
+            sys.stderr = orig_stderr
+            log_fh.close()
 
 
 if __name__ == "__main__":

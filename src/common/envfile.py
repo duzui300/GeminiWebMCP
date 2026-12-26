@@ -1,0 +1,193 @@
+"""Shared read-only dotenv file parser and secret-safe env merger.
+
+Python 3.9+ standard library only.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from types import MappingProxyType
+from typing import Collection, Dict, FrozenSet, Mapping, Optional, Set, Tuple
+import os
+import re
+
+# Non-secret GeminiWebMCP configuration keys that may be merged from <conf_dir>/env.
+SAFE_ENV_FILE_KEYS: FrozenSet[str] = frozenset({
+    "MCP_PUBLIC_HOST",
+    "MCP_PUBLIC_BASE_DOMAIN",
+    "MCP_AGGREGATE_MODE",
+    "MCP_TRUST_FORWARDED_HOST",
+    "MCP_BRIDGE_HOST",
+    "MCP_BRIDGE_PORT",
+    "MCP_BRIDGE_PATH",
+    "MCP_BRIDGE_ALLOWED_HOSTS",
+    "MCP_PROXY_HOST",
+    "MCP_PROXY_PORT",
+    "MCP_UPSTREAM_HOST",
+    "MCP_UPSTREAM_PORT",
+    "MCP_UPSTREAM_PATH",
+    "MCP_UPSTREAM_TIMEOUT",
+    "MCP_RPC_TIMEOUT",
+    "MCP_ADMIN_HOST",
+    "MCP_ADMIN_PORT",
+    "MCP_CHILD_CMD",
+    "MCP_DC_VERSION",
+    "MCP_REGISTRY_FILE",
+    "MCP_BRIDGE_TOKEN_FILE",
+    "MCP_ALLOW_REMOTE",
+    "MCP_CLIENT_IP_HEADER",
+    "MCP_LOG_FILE",
+    "MCP_LOG_MAX_BYTES",
+    "MCP_CHILD_POOL_SIZE",
+    "MCP_CHILD_IDLE_TTL",
+    "MCP_WORKER_ACTIVE_WINDOW",
+    "MCP_INIT_TIMEOUT",
+    "MCP_SESSION_TIMEOUT",
+    "MCP_MAX_SESSIONS",
+    "MCP_MAX_CONNECTIONS",
+    "MCP_MAX_SSE_STREAMS",
+    "MCP_SSE_KEEPALIVE",
+    "MCP_CLIENT_TIMEOUT",
+    "MCP_BRIDGE_CLIENT_TIMEOUT",
+    "MCP_MAX_BODY_BYTES",
+    "MCP_MAX_STDIO_LINE_BYTES",
+    "MCP_MAX_BATCH_SIZE",
+    "MCP_PROTOCOL_VERSION",
+    "MCP_TOOL_SEPARATOR",
+    "MCP_DISCOVERY_TIMEOUT",
+    "MCP_PROXY_LOG",
+    "MCP_PROXY_UNIT",
+    "MCP_TRUSTED_REDIRECT_HOSTS",
+    "MCP_ACCESS_TTL",
+    "MCP_REFRESH_TTL",
+    "MCP_CODE_TTL",
+    "MCP_DCR_RATE_LIMIT",
+    "MCP_DCR_RATE_WINDOW",
+    "MCP_AUTH_FAIL_LIMIT",
+    "MCP_AUTH_FAIL_WINDOW",
+    "MCP_ALLOW_UNTRUSTED_REDIRECTS",
+})
+
+_EXPORT_PREFIX_RE = re.compile(r"\Aexport[ \t]+")
+_DOUBLE_QUOTE_UNESCAPE_RE = re.compile(r'\\(["\\])')
+
+
+@dataclass(frozen=True)
+class ParsedEnvFile:
+    """Result of parsing a dotenv-style file without exposing secret values in ``values``."""
+
+    path: str
+    exists: bool
+    values: Mapping[str, str]
+    secret_keys_present: FrozenSet[str]
+    secret_values: FrozenSet[str]
+
+
+def _unquote_env_value(raw_val: str) -> str:
+    """Unquote a dotenv value: literal single quotes, single-pass unescape for double quotes."""
+    if len(raw_val) >= 2 and raw_val[0] == "'" and raw_val[-1] == "'":
+        return raw_val[1:-1]
+    if len(raw_val) >= 2 and raw_val[0] == '"' and raw_val[-1] == '"':
+        inner = raw_val[1:-1]
+        return _DOUBLE_QUOTE_UNESCAPE_RE.sub(r"\1", inner)
+    return raw_val
+
+
+def parse_env_file(
+    path: str,
+    *,
+    safe_keys: Optional[Collection[str]] = None,
+) -> ParsedEnvFile:
+    """Read-only parse of a dotenv-style file.
+
+    Supports comments, blank lines, optional ``export `` prefixes, literal
+    single-quoted values, and double-quoted values with single-pass unescaping
+    of ``\\"`` and ``\\\\``.
+
+    Only keys in *safe_keys* (defaulting to :data:`SAFE_ENV_FILE_KEYS`) are
+    placed into ``ParsedEnvFile.values``. Any other key with a non-empty value
+    is recorded by name in ``secret_keys_present`` and by value in
+    ``secret_values`` (for defensive redaction only).
+    """
+    allowed = SAFE_ENV_FILE_KEYS if safe_keys is None else frozenset(safe_keys)
+    safe: Dict[str, str] = {}
+    secret_keys: Set[str] = set()
+    secret_vals: Set[str] = set()
+
+    exists = os.path.isfile(path)
+    if not exists:
+        return ParsedEnvFile(
+            path=path,
+            exists=False,
+            values=MappingProxyType(safe),
+            secret_keys_present=frozenset(),
+            secret_values=frozenset(),
+        )
+
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            lines = fh.readlines()
+    except OSError:
+        return ParsedEnvFile(
+            path=path,
+            exists=True,
+            values=MappingProxyType(safe),
+            secret_keys_present=frozenset(),
+            secret_values=frozenset(),
+        )
+
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if _EXPORT_PREFIX_RE.match(line):
+            line = _EXPORT_PREFIX_RE.sub("", line, count=1).strip()
+        if "=" not in line:
+            continue
+        key, raw_val = line.split("=", 1)
+        key = key.strip()
+        if not key:
+            continue
+        val = _unquote_env_value(raw_val.strip())
+        if key in allowed:
+            safe[key] = val
+        elif val:
+            secret_keys.add(key)
+            secret_vals.add(val)
+
+    return ParsedEnvFile(
+        path=path,
+        exists=True,
+        values=MappingProxyType(safe),
+        secret_keys_present=frozenset(secret_keys),
+        secret_values=frozenset(secret_vals),
+    )
+
+
+def load_merged_env(
+    conf_dir: str,
+    *,
+    base_env: Optional[Mapping[str, str]] = None,
+    safe_keys: Optional[Collection[str]] = None,
+    env_filename: str = "env",
+) -> Tuple[Dict[str, str], ParsedEnvFile]:
+    """Merge non-secret ``<conf_dir>/env`` values beneath explicit process env.
+
+    Never mutates ``os.environ`` and never copies secret keys from the env file
+    into the returned ``effective_env`` dict.
+    """
+    env_path = os.path.join(conf_dir, env_filename)
+    parsed = parse_env_file(env_path, safe_keys=safe_keys)
+    effective: Dict[str, str] = dict(parsed.values)
+    src = os.environ if base_env is None else base_env
+    for k, v in src.items():
+        if isinstance(k, str) and isinstance(v, str):
+            effective[k] = v
+    return effective, parsed
+
+
+__all__ = [
+    "SAFE_ENV_FILE_KEYS",
+    "ParsedEnvFile",
+    "parse_env_file",
+    "load_merged_env",
+]

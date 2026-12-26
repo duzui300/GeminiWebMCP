@@ -204,7 +204,7 @@ class ProxyServer(BoundedThreadingHTTPServer):
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = _cli.build_parser().parse_args(argv)
     if args.check_config:
-        return _cli.emit_check_config(as_json=bool(args.json))
+        return _cli.emit_check_config(as_json=bool(args.json), conf_dir=args.conf_dir)
     if _CONFIG_LOAD_ERROR is not None:
         print(f"Error: {_CONFIG_LOAD_ERROR}", file=sys.stderr)
         return 1
