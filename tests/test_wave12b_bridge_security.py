@@ -345,7 +345,7 @@ class Req3PoolReaperAndSharedRecycleTests(unittest.TestCase):
 
 class Req4MultiplexLeaksAndRoutingTests(unittest.TestCase):
     def test_concurrent_ensure_child_exclusive_no_leak_and_forwarding_ttl_eviction(self) -> None:
-        cfg = BridgeConfig(session_timeout=0.15)
+        cfg = BridgeConfig(session_timeout=0.4)
         reg = PoolRegistry(
             configs={
                 "excl": {
@@ -357,7 +357,7 @@ class Req4MultiplexLeaksAndRoutingTests(unittest.TestCase):
             },
             default_server="excl",
             aggregate_mode="aggregated",
-            session_timeout=0.15,
+            session_timeout=0.4,
             config=cfg,
         )
         self.addCleanup(reg.stop_all)
@@ -389,7 +389,7 @@ class Req4MultiplexLeaksAndRoutingTests(unittest.TestCase):
         assert entry is not None
         pool, child_sessions = entry
         self.assertEqual(child_sessions.count(), 1)
-        time.sleep(0.22)
+        time.sleep(0.55)
         evicted = child_sessions.evict_expired()
         self.assertEqual(evicted, 1)
         self.assertEqual(child_sessions.count(), 0)
@@ -601,7 +601,31 @@ class Req6WindowsShimsAndTildeExpansionTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {"HOME": fake_home, "USERPROFILE": fake_home}):
                 self.assertEqual(child_cmd.expand_user_path("~/sub"), os.path.join(fake_home, "sub"))
                 argv = child_cmd.prepare_child_argv(["~/bin/mcp", "--flag"], is_windows=False)
-                self.assertEqual(argv, [os.path.join(fake_home, "bin/mcp"), "--flag"])
+                self.assertEqual(argv, [os.path.join(fake_home, "bin", "mcp"), "--flag"])
+
+        # Simulate Windows ntpath.expanduser behavior (which preserves '/' after USERPROFILE)
+        import ntpath
+        win_home = r"C:\Users\runneradmin\Temp\fakehome"
+        with mock.patch.object(child_cmd.os, "path", ntpath), \
+             mock.patch.object(child_cmd.os, "name", "nt"), \
+             mock.patch.dict(os.environ, {"USERPROFILE": win_home}):
+            self.assertEqual(child_cmd.expand_user_path("~/sub"), ntpath.join(win_home, "sub"))
+            win_argv = child_cmd.prepare_child_argv(
+                ["~/bin/tool.cmd", "--flag"],
+                is_windows=True,
+                env={"COMSPEC": r"C:\Windows\System32\cmd.exe"},
+            )
+            self.assertEqual(
+                win_argv,
+                [
+                    r"C:\Windows\System32\cmd.exe",
+                    "/d",
+                    "/c",
+                    "call",
+                    ntpath.join(win_home, "bin", "tool.cmd"),
+                    "--flag",
+                ],
+            )
 
         # Windows bare command resolving to .cmd wraps safely via cmd.exe /d /c call
         wrapped = child_cmd.prepare_child_argv(

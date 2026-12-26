@@ -157,7 +157,10 @@ def expand_user_path(path: Optional[str]) -> Optional[str]:
     """Expand a leading ``~`` in *path* when provided."""
     if path is None:
         return None
-    return os.path.expanduser(path)
+    expanded = os.path.expanduser(path)
+    if path.startswith("~") and os.name == "nt":
+        return os.path.normpath(expanded)
+    return expanded
 
 
 def _is_path_qualified(cmd: str) -> bool:
@@ -182,8 +185,10 @@ def prepare_child_argv(
     out = [str(part) for part in argv]
     cmd0 = out[0]
     if _is_path_qualified(cmd0):
-        cmd0 = os.path.expanduser(cmd0)
-        out[0] = cmd0
+        expanded = expand_user_path(cmd0)
+        if expanded is not None:
+            cmd0 = expanded
+            out[0] = cmd0
 
     win = (os.name == "nt") if is_windows is None else bool(is_windows)
     if not win:
