@@ -1011,32 +1011,42 @@ input[type="checkbox"]:focus-visible,
   right: 10px;
 }
 
-.astrolabe-popover-title {
+.rune-popover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 4px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+.astrolabe-rune-popover.is-fault .rune-popover-head {
+  border-bottom-color: rgba(220, 38, 38, 0.35);
+}
+
+.rune-popover-slot {
   font-family: var(--font-serif);
   font-size: 11px;
   letter-spacing: 0.12em;
   color: var(--brass-gold);
 }
 
-.astrolabe-rune-popover.is-fault .astrolabe-popover-title {
+.astrolabe-rune-popover.is-fault .rune-popover-slot {
   color: var(--eclipse-text);
 }
 
-.astrolabe-popover-state {
-  font-size: 10px;
-  letter-spacing: 0.08em;
+.rune-popover-grid {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 2px 10px;
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.rune-popover-grid > span:nth-child(even) {
+  text-align: right;
   color: var(--text-starlight);
-}
-
-.astrolabe-popover-meta {
-  font-size: 10px;
-  color: var(--text-slate);
-}
-
-.astrolabe-popover-hint {
-  font-size: 9.5px;
-  color: var(--brass-bright);
-  margin-top: 2px;
 }
 
 /* ---- Astrolabe Orbital Animations & Interactive Runes ---- */

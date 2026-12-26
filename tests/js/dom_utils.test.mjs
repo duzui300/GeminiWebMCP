@@ -116,3 +116,34 @@ test("dom_utils: copyWithDownloadFallback triggers blob download when clipboard 
   assert.equal(appended[0].removed, true);
   assert.equal(toastMsg.textContent, "Clipboard unavailable — downloaded wire-logs.txt");
 });
+
+test("dom_utils: getPrimaryEndpointUrl prefers subdomain_url over public/local/endpoint_path", async () => {
+  const { getPrimaryEndpointUrl, isSharedHostUrl } = await import("../../src/admin_static/js/dom_utils.js");
+
+  const withSub = {
+    subdomain_url: "https://alpha.mcp.example.com/mcp",
+    public_url: "https://mcp.example.com/mcp/alpha",
+    local_url: "http://127.0.0.1:8020/mcp/alpha",
+    endpoint_path: "/mcp/alpha",
+  };
+  assert.equal(getPrimaryEndpointUrl(withSub), "https://alpha.mcp.example.com/mcp");
+  assert.equal(isSharedHostUrl(withSub, "https://alpha.mcp.example.com/mcp"), false);
+  assert.equal(isSharedHostUrl(withSub, "https://mcp.example.com/mcp/alpha"), true);
+
+  const withoutSub = {
+    subdomain_url: "",
+    public_url: "https://mcp.example.com/mcp/beta",
+    local_url: "http://127.0.0.1:8020/mcp/beta",
+    endpoint_path: "/mcp/beta",
+  };
+  assert.equal(getPrimaryEndpointUrl(withoutSub), "https://mcp.example.com/mcp/beta");
+  assert.equal(isSharedHostUrl(withoutSub, "https://mcp.example.com/mcp/beta"), true);
+
+  const localOnly = { local_url: "http://127.0.0.1:8020/mcp/gamma", endpoint_path: "/mcp/gamma" };
+  assert.equal(getPrimaryEndpointUrl(localOnly), "http://127.0.0.1:8020/mcp/gamma");
+  assert.equal(isSharedHostUrl(localOnly, "http://127.0.0.1:8020/mcp/gamma"), true);
+
+  assert.equal(getPrimaryEndpointUrl({ endpoint_path: "/mcp/delta" }), "/mcp/delta");
+  assert.equal(getPrimaryEndpointUrl(null), "");
+});
+

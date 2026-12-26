@@ -2,6 +2,7 @@ import { state, $, SVG_NS, setState } from "./state.js";
 import { registerEscapeHandler } from "./api.js";
 import { renderCelestialAlmanac } from "./almanac.js";
 import { getSelectedServerHealth, selectWorkerSlot, setWorkerRowHover } from "./overview.js";
+import { jumpToFaultLogs } from "./logs.js";
 
 const OUTER_RING_RADIUS = 160;
 const OUTER_CIRC = 2 * Math.PI * OUTER_RING_RADIUS;
@@ -167,6 +168,8 @@ function updateRunePopoverContent(g) {
   if (infEl) infEl.textContent = g.dataset.inFlight || "0";
   if (strEl) strEl.textContent = g.dataset.activeStreams || "0";
 
+  const isFault = g.dataset.fault === "1" || g.classList.contains("is-fault");
+  pop.classList.toggle("is-fault", isFault);
   pop.classList.remove("quad-tl", "quad-tr", "quad-bl", "quad-br");
   pop.classList.add(g.dataset.quadrant || "quad-tr");
 }

@@ -53,3 +53,21 @@ export function copyWithDownloadFallback(
     onFailure: fallback,
   });
 }
+
+/**
+ * Return the preferred primary endpoint URL for a server or virtual bundle,
+ * preferring dedicated subdomain_url over shared-host public/local URLs.
+ */
+export function getPrimaryEndpointUrl(target) {
+  if (!target) return "";
+  return target.subdomain_url || target.public_url || target.local_url || target.endpoint_path || "";
+}
+
+/**
+ * Return true when `url` is a shared-host URL (i.e. does not equal a non-empty target.subdomain_url).
+ */
+export function isSharedHostUrl(target, url) {
+  const subUrl = (target && target.subdomain_url) ? String(target.subdomain_url) : "";
+  return !(subUrl && url === subUrl);
+}
+
