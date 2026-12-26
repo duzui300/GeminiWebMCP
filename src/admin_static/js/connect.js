@@ -1,6 +1,6 @@
 import { state, $, setState } from "./state.js";
 import { initRovingTablist, registerEscapeHandler } from "./api.js";
-import { copyTextWithToast } from "./dom_utils.js";
+import { copyTextWithToast, getPrimaryEndpointUrl } from "./dom_utils.js";
 import {
   renderBundleMemberCheckboxes,
   renderBundlesList,
@@ -70,14 +70,41 @@ export function getAggregatedUrl(data = state.serversData) {
   return data.aggregated_public_url || data.aggregated_local_url || "http://127.0.0.1:8020/mcp";
 }
 
-export function showGeminiConflictWarning(copiedServerId) {
+export function isAggregateModeActive(data = state.serversData, enabledCountOverride = null) {
+  if (!data) return true;
+  if (typeof data.aggregate_active === "boolean") {
+    return data.aggregate_active;
+  }
+  const effectiveMode = String(data.effective_aggregate_mode || data.aggregate_mode || "auto").toLowerCase();
+  if (effectiveMode === "default") return false;
+  if (effectiveMode === "aggregated") return true;
+  if (typeof enabledCountOverride === "number") return enabledCountOverride >= 2;
+  if (typeof data.enabled_count === "number") return data.enabled_count >= 2;
+  if (Array.isArray(data.servers)) {
+    return data.servers.filter((s) => s.enabled !== false).length >= 2;
+  }
+  return true;
+}
+
+export function showGeminiConflictWarning(copiedServerId, data = state.serversData) {
   const banner = $("gemini-conflict-warning");
   if (!banner) return;
+  const aggActive = isAggregateModeActive(data);
   const msg = $("gemini-conflict-msg");
   if (msg) {
-    msg.textContent =
-      `Copied /mcp/${copiedServerId}, but multiple MCP servers are enabled on the same host. ` +
-      "Gemini Web deduplicates connectors that share a hostname — use Aggregated /mcp, a Virtual Bundle, or Subdomains instead.";
+    if (!aggActive) {
+      msg.textContent =
+        `Copied /mcp/${copiedServerId}, but multiple MCP servers are enabled on the same host and Aggregated /mcp is inactive. ` +
+        "Gemini Web deduplicates connectors that share a hostname — use a Virtual Bundle or dedicated Subdomains instead.";
+    } else {
+      msg.textContent =
+        `Copied /mcp/${copiedServerId}, but multiple MCP servers are enabled on the same host. ` +
+        "Gemini Web deduplicates connectors that share a hostname — use Aggregated /mcp, a Virtual Bundle, or Subdomains instead.";
+    }
+  }
+  const copyAggBtn = $("btn-conflict-copy-aggregated");
+  if (copyAggBtn) {
+    copyAggBtn.classList.toggle("hidden", !aggActive);
   }
   banner.classList.remove("hidden");
 }
@@ -162,7 +189,7 @@ export function buildReverseProxySnippet(provider, baseDomain, servers, proxyPor
   ].join("\n");
 }
 
-function createCopyUrlRow(labelText, urlText, subText = "", extraAction = null) {
+function createCopyUrlRow(labelText, urlText, subText = "", extraAction = null, badgeText = "") {
   const row = document.createElement("div");
   row.className = "connect-url-row";
 
@@ -172,6 +199,13 @@ function createCopyUrlRow(labelText, urlText, subText = "", extraAction = null) 
   const lbl = document.createElement("div");
   lbl.className = "mono text-muted connect-url-label";
   lbl.textContent = labelText;
+
+  if (badgeText) {
+    const badge = document.createElement("span");
+    badge.className = "state-pill is-error";
+    badge.textContent = badgeText;
+    lbl.appendChild(badge);
+  }
 
   const code = document.createElement("code");
   code.className = "connect-url-code mono";
@@ -257,15 +291,30 @@ export function renderGeminiConnectPanel(data = state.serversData) {
   const aggUrl = getAggregatedUrl(data);
   const aggEl = $("connect-aggregated-url");
   if (aggEl) aggEl.textContent = aggUrl;
+  const enabledCount = data.enabled_count !== undefined
+    ? data.enabled_count
+    : (data.servers || []).filter((s) => s.enabled !== false).length;
+  const effectiveMode = String(data.effective_aggregate_mode || data.aggregate_mode || "auto").toLowerCase();
+  const aggActive = isAggregateModeActive(data, enabledCount);
   const aggMeta = $("connect-aggregated-meta");
   if (aggMeta) {
-    const enabledCount = data.enabled_count !== undefined
-      ? data.enabled_count
-      : (data.servers || []).filter((s) => s.enabled !== false).length;
     const hostNote = data.public_host
       ? `Public host: ${data.public_host}`
       : "MCP_PUBLIC_HOST unset (local loopback URL shown)";
-    aggMeta.textContent = `${enabledCount} enabled server(s) · aggregate_mode=${data.aggregate_mode || "auto"} · ${hostNote}`;
+    const statusNote = aggActive ? "" : " · INACTIVE (routes to default server)";
+    aggMeta.textContent = `${enabledCount} enabled server(s) · aggregate_mode=${effectiveMode}${statusNote} · ${hostNote}`;
+  }
+  const aggInactiveBanner = $("connect-aggregated-inactive-banner");
+  if (aggInactiveBanner) {
+    if (!aggActive) {
+      aggInactiveBanner.textContent =
+        `Aggregated /mcp is currently inactive (aggregate_mode=${effectiveMode}). ` +
+        "Requests to /mcp route to the default server — use Virtual Bundles or Subdomains for multi-server access.";
+      aggInactiveBanner.classList.remove("hidden");
+    } else {
+      aggInactiveBanner.textContent = "";
+      aggInactiveBanner.classList.add("hidden");
+    }
   }
 
   // 2. Virtual Bundles pane
@@ -280,8 +329,12 @@ export function renderGeminiConnectPanel(data = state.serversData) {
       bundlesWrap.appendChild(empty);
     } else {
       bundles.forEach((b) => {
-        const url = b.public_url || b.local_url || b.endpoint_path;
+        const url = getPrimaryEndpointUrl(b);
         const members = (b.servers || []).join(", ");
+        const isDisabled = b.has_enabled_member === false;
+        const subText = isDisabled
+          ? (b.description ? `${b.description} · ` : "") + "Disabled: no member servers are enabled."
+          : (b.description || "");
         const connectBtn = document.createElement("button");
         connectBtn.type = "button";
         connectBtn.className = "btn btn-brass-outline-sm mono";
@@ -289,7 +342,13 @@ export function renderGeminiConnectPanel(data = state.serversData) {
         connectBtn.dataset.connectBundle = b.id;
         connectBtn.addEventListener("click", () => openConnectDrawer(b.id, connectBtn, "bundle"));
         bundlesWrap.appendChild(
-          createCopyUrlRow(`BUNDLE: ${b.id} (${members})`, url, b.description || "", connectBtn)
+          createCopyUrlRow(
+            `BUNDLE: ${b.id} (${members})`,
+            url,
+            subText,
+            connectBtn,
+            isDisabled ? "DISABLED" : ""
+          )
         );
       });
     }

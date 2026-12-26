@@ -1,6 +1,6 @@
 import { state, $, setState } from "./state.js";
 import { apiFetch, showToast, armOrConfirmAction } from "./api.js";
-import { copyTextWithToast } from "./dom_utils.js";
+import { copyTextWithToast, getPrimaryEndpointUrl } from "./dom_utils.js";
 import { loadOverview } from "./overview.js";
 import {
   openConnectDrawer,
@@ -158,9 +158,19 @@ export function renderBundlesList(data = state.serversData) {
         title.appendChild(aliasTag);
       }
 
+      if (bundle.has_enabled_member === false) {
+        const disabledTag = document.createElement("span");
+        disabledTag.className = "state-pill is-error";
+        disabledTag.textContent = "DISABLED";
+        title.appendChild(disabledTag);
+      }
+
       const sub = document.createElement("div");
       sub.className = "server-item-sub mono";
-      sub.textContent = `members: ${(bundle.servers || []).join(", ")}` + (bundle.description ? ` · ${bundle.description}` : "");
+      sub.textContent =
+        `members: ${(bundle.servers || []).join(", ")}` +
+        (bundle.description ? ` · ${bundle.description}` : "") +
+        (bundle.has_enabled_member === false ? " · Warning: no enabled member servers" : "");
       info.appendChild(title);
       info.appendChild(sub);
 
@@ -179,7 +189,7 @@ export function renderBundlesList(data = state.serversData) {
       copyBtn.className = "btn btn-outline-sm mono";
       copyBtn.textContent = "Copy URL";
       copyBtn.addEventListener("click", () => {
-        copyTextWithToast(bundle.public_url || bundle.local_url || bundle.endpoint_path);
+        copyTextWithToast(getPrimaryEndpointUrl(bundle));
       });
 
       const editBtn = document.createElement("button");
@@ -300,7 +310,7 @@ export async function saveBundleForm(evt) {
   });
 
   if (res.ok && res.data) {
-    if (reloadBannerCallback) {
+    if (hasReloadBannerCallback()) {
       invokeReloadBannerCallback(res.data.reload, isEdit ? `Updated bundle /mcp/${id}` : `Created bundle /mcp/${id}`);
     }
     showToast(isEdit ? `Bundle ${id} updated` : `Bundle ${id} created`);
@@ -317,7 +327,7 @@ export async function deleteBundle(bundleId, buttonEl = null) {
   const execute = async () => {
     const res = await apiFetch(`/api/bundles/${encodeURIComponent(bundleId)}`, { method: "DELETE" });
     if (res.ok && res.data) {
-      if (reloadBannerCallback) {
+      if (hasReloadBannerCallback()) {
         invokeReloadBannerCallback(res.data.reload, `Deleted bundle /mcp/${bundleId}`);
       }
       showToast(`Deleted bundle /mcp/${bundleId}`);

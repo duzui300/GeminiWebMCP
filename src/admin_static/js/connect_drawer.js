@@ -32,6 +32,20 @@ export function renderConnectDrawerContent() {
   if (hostBanner) {
     hostBanner.classList.toggle("hidden", Boolean(data.public_host_configured));
   }
+  const warningBanner = $("connect-drawer-warning-banner");
+  if (warningBanner) {
+    const isDisabledBundle = data.has_enabled_member === false;
+    const warningMsg = isDisabledBundle
+      ? (data.warning || "This virtual bundle has no enabled member servers. Enable at least one member server before connecting clients.")
+      : (data.warning || "");
+    if (warningMsg) {
+      warningBanner.textContent = warningMsg;
+      warningBanner.classList.remove("hidden");
+    } else {
+      warningBanner.textContent = "";
+      warningBanner.classList.add("hidden");
+    }
+  }
 
   const tabsWrap = $("connect-drawer-tabs");
   const clients = data.clients || [];

@@ -1,6 +1,6 @@
 import { state, $, MASKED_PLACEHOLDER, setState } from "./state.js";
 import { apiFetch, showToast, armOrConfirmAction } from "./api.js";
-import { copyTextWithToast } from "./dom_utils.js";
+import { copyTextWithToast, getPrimaryEndpointUrl, isSharedHostUrl } from "./dom_utils.js";
 import { loadOverview, updateSetupReadinessBanner } from "./overview.js";
 import {
   renderGeminiConnectPanel,
@@ -133,10 +133,10 @@ export function renderServersList(data) {
     copyBtn.textContent = "Copy URL";
     copyBtn.dataset.copyServer = srv.id;
     copyBtn.addEventListener("click", () => {
-      const urlToCopy = srv.public_url || srv.local_url || srv.endpoint_path;
+      const urlToCopy = getPrimaryEndpointUrl(srv);
       copyTextWithToast(urlToCopy);
-      if (enabledCount >= 2 && state.connectMode !== "subdomains") {
-        showGeminiConflictWarning(srv.id);
+      if (enabledCount >= 2 && isSharedHostUrl(srv, urlToCopy)) {
+        showGeminiConflictWarning(srv.id, data);
       }
     });
 

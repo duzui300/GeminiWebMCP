@@ -141,7 +141,10 @@ export function renderTopBar(ov) {
   const servers = ov.servers || [];
   const bundles = ov.bundles || [];
   const enabledCount = servers.filter((s) => s.enabled !== false).length;
-  const showAggregated = enabledCount >= 2 || ov.aggregate_mode === "aggregated";
+  const effectiveMode = String(ov.effective_aggregate_mode || ov.aggregate_mode || "auto").toLowerCase();
+  const showAggregated = typeof ov.aggregate_active === "boolean"
+    ? ov.aggregate_active
+    : (effectiveMode === "default" ? false : (effectiveMode === "aggregated" || enabledCount >= 2));
 
   const validValues = new Set(servers.map((s) => s.id));
   if (showAggregated) validValues.add("__aggregate__");
