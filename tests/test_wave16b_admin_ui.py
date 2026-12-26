@@ -152,7 +152,8 @@ class TestWave16BAdminStaticInvariants(unittest.TestCase):
             res = subprocess.run(
                 [node, "--input-type=module", "--check"],
                 input=js_path.read_text(encoding="utf-8"),
-                text=True,
+                encoding="utf-8",
+                errors="replace",
                 capture_output=True,
                 check=False,
             )
@@ -163,7 +164,8 @@ class TestWave16BAdminStaticInvariants(unittest.TestCase):
             )
         test_res = subprocess.run(
             [node, "--test", os.path.join(_REPO_ROOT, "tests", "js", "ui_logic.test.mjs")],
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             capture_output=True,
             check=False,
         )
