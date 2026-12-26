@@ -13,7 +13,6 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, Type
 import urllib.parse
 
 from common.http_body import (
-    HEX_CHUNK_RE as _HEX_CHUNK_RE,
     read_chunked_body as _common_read_chunked_body,
     read_request_body as _common_read_request_body,
 )
@@ -45,9 +44,7 @@ from .http_rpc import (
     parse_jsonrpc_body,
 )
 from .http_sse import (
-    _BRIDGE_HTTP_ERROR_META,
     _BRIDGE_STATUS_ERROR_META,
-    _JSONRPC_CODE_HINTS,
     _enrich_bridge_error,
     accept_wants_sse,
     handle_mcp_sse,

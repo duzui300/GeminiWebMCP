@@ -4,13 +4,11 @@ Python 3.9+ standard library only.
 """
 from __future__ import annotations
 
-import queue
 import re
-import secrets
 import threading
 import time
 import uuid
-from typing import Mapping, Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Mapping, Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from .config import BridgeConfig, resolve_cfg_value
 from .sessions import SessionManager, _SSEStream

@@ -160,7 +160,7 @@ MCP_CHILD_POOL_SIZE=12
 
 - **Linux:** Loaded via `EnvironmentFile=-%h/.config/mcp-auth-proxy/env` in each systemd unit.
 - **macOS:** Merged into the LaunchAgent plist `EnvironmentVariables` on each `./deploy/launchd/install.sh` run.
-- **Windows:** Loaded automatically by `run-service.pyw`, `start-bridge.ps1`, and `start-proxy.ps1` (explicit `--env` or process environment variables still take precedence).
+- **Windows:** Loaded automatically by `run-service.pyw`, `start-bridge.ps1`, `start-proxy.ps1`, and `start-admin.ps1` (explicit `--env` or process environment variables still take precedence).
 - Re-running any OS installer merges `MCP_PUBLIC_HOST` and `MCP_PROXY_CONF` without clobbering your custom keys or comments.
 
 ### Multi-MCP Server Registry Schema (`mcp_servers.json`)
@@ -455,7 +455,7 @@ py -3 src\approve_redirect.py
 ```
 
 ### End-to-end verification
-Run the included 14-step flow test locally:
+Run the included 16-step flow test locally:
 
 **macOS / Linux (bash):**
 ```bash

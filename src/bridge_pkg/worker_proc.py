@@ -9,7 +9,6 @@ import json
 import os
 import subprocess
 import threading
-import time
 from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple
 
 from common.logging import redact_cli_argv as _redact_cli_argv

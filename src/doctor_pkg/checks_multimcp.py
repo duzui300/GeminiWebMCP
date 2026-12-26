@@ -5,31 +5,18 @@ Python 3.9+ standard library only.
 from __future__ import annotations
 
 import json
-import os
-import urllib.parse
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
 
 from .metadata import (
-    DEFAULT_LOCAL_TIMEOUT,
-    DEFAULT_PROXY_HOST,
-    DEFAULT_PROXY_PORT,
     DEFAULT_REMOTE_TIMEOUT,
-    PLACEHOLDER_PUBLIC_HOST,
     _AGGREGATE_OFF_VALUES,
     _AGGREGATE_VALID_MODES,
     _DNS_LABEL_RE,
     CheckResult,
 )
 from .probes import (
-    _call_local_http_get,
-    _format_http_host,
-    _parse_port,
-    _resolve_probe_host,
     _resolve_public_base_domain,
-    _resolve_public_host,
-    http_get_local,
     http_get_remote,
-    redact_text,
 )
 
 def _snapshot_servers_and_bundles(

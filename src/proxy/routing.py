@@ -6,10 +6,9 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import re
 import time
 import urllib.parse
-from typing import Any, List, Optional, Sequence, Set, Tuple, Type
+from typing import Any, List, Optional, Sequence, Set, Tuple
 
 from common.net import ct_eq as _ct_eq
 

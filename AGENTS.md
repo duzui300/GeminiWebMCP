@@ -66,23 +66,23 @@ python3 src/doctor.py --local-only --json
 # 4. Validate multi-MCP registry (if mcp_servers.json is present)
 python3 src/registry.py validate --json
 
-# 5. End-to-end 14-step OAuth + MCP + pool verification against a running local pair
+# 5. End-to-end 16-step OAuth + MCP + pool verification against a running local pair
 python3 tests/flow_test.py http://127.0.0.1:8020
 ```
 
 CLI behavior across all 7 entrypoints (`--help` is read-only and exits 0 on every script):
 - **Read-only config/diagnostics (zero side effects, no files created or sockets bound)**:
-  - `src/bridge.py --check-config [--json]`
-  - `src/server.py --check-config [--json]`
-  - `src/admin.py --check-config [--json]`
-  - `src/doctor.py [--local-only] [--json]`
-  - `src/registry.py list|validate|snippets [--json]` and `src/registry.py import <file> --dry-run [--json]`
+  - `src/bridge.py --check-config [--conf-dir <path>] [--json]`
+  - `src/server.py --check-config [--conf-dir <path>] [--json]`
+  - `src/admin.py --check-config [--conf-dir <path>] [--json]`
+  - `src/doctor.py [--local-only] [--conf-dir <path>] [--json]`
+  - `src/registry.py list|validate|snippets [--conf-dir <path>] [--json]` and `src/registry.py import <file> --dry-run [--conf-dir <path>] [--json]`
 - **Daemon startup (binds sockets, creates runtime files/secrets, and blocks; do NOT invoke without `--check-config` expecting a read-only check even when passing `--json`)**:
-  - `src/bridge.py`, `src/server.py`, `src/admin.py`
-- **Mutating / blocking helpers** (support `--help` and `--json` output formatting, but perform side effects or block during normal execution):
-  - `src/registry.py import <file> [--json]` (without `--dry-run`): mutates `mcp_servers.json`.
-  - `src/approve_latest.py [--json]`: **mutating** — submits `POST /oauth/authorize` to approve the latest pending OAuth request on the local proxy.
-  - `src/approve_redirect.py [--json]`: **blocking** — binds a loopback HTTP server and blocks until the one-shot URL is fetched or the TTL expires.
+  - `src/bridge.py`, `src/server.py`, `src/admin.py` (all accept `[--conf-dir <path>]`)
+- **Mutating / blocking helpers** (support `--help`, `[--conf-dir <path>]`, and `--json` output formatting, but perform side effects or block during normal execution):
+  - `src/registry.py import <file> [--conf-dir <path>] [--json]` (without `--dry-run`): mutates `mcp_servers.json`.
+  - `src/approve_latest.py [--conf-dir <path>] [--json]`: **mutating** — submits `POST /oauth/authorize` to approve the latest pending OAuth request on the local proxy.
+  - `src/approve_redirect.py [--conf-dir <path>] [--json]`: **blocking** — binds a loopback HTTP server and blocks until the one-shot URL is fetched or the TTL expires.
 
 ---
 

@@ -12,15 +12,14 @@ from typing import Any, Dict, List, Optional, Sequence
 
 from common.cli import JsonArgumentParser
 
-from .importers import import_mcp_servers, preflight_server_spec
+from .importers import import_mcp_servers
 from .models import (
     DEFAULT_AGGREGATE_MODE,
-    RegistryCorruptError,
     RegistryError,
     RegistryValidationError,
     ServerSpec,
 )
-from .persistence import ServerRegistry, get_registry_path, load_registry
+from .persistence import get_registry_path, load_registry
 from .snippets import (
     _format_snippet_target_text,
     build_aggregated_snippets,

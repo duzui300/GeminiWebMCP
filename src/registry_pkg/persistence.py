@@ -12,10 +12,8 @@ from types import MappingProxyType
 from typing import Any, Dict, Mapping, Optional, Tuple
 
 from common.child_cmd import (
-    dc_package_version as _dc_package_version,
     find_cached_dc_entrypoint as _find_cached_dc_entrypoint,
     resolve_child_argv as _common_resolve_child_argv,
-    split_child_cmd as _split_child_cmd,
     which_executable as _which_executable,
 )
 from common.env import (

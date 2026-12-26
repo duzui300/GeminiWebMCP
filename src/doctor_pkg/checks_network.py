@@ -5,10 +5,8 @@ Python 3.9+ standard library only.
 from __future__ import annotations
 
 import json
-import os
-import shutil
 import subprocess
-from typing import Any, List, Mapping, Optional, Set
+from typing import Any, List, Mapping, Optional
 
 from common.child_cmd import which_executable as _which_executable
 
@@ -33,7 +31,6 @@ from .probes import (
     _resolve_public_host,
     http_get_local,
     http_get_remote,
-    redact_text,
 )
 
 def check_client_ip_header(

@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -90,6 +91,10 @@ test("structural modularity, CSP, and state encapsulation invariants for all adm
     const content = fs.readFileSync(fullPath, "utf8");
     const lineCount = content.split("\n").length;
 
+    assert.doesNotThrow(
+      () => execFileSync(process.execPath, ["--input-type=module", "--check"], { input: content, stdio: "pipe" }),
+      `${rel} must be valid ES module syntax`
+    );
     assert.ok(lineCount < 600, `${rel} has ${lineCount} lines (must be strictly < 600)`);
     assert.ok(!content.includes("innerHTML"), `${rel} must not use innerHTML`);
     assert.ok(!content.includes(".style."), `${rel} must not mutate .style.`);

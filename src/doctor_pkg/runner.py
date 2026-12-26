@@ -5,7 +5,6 @@ Python 3.9+ standard library only.
 from __future__ import annotations
 
 import os
-import sys
 from typing import Tuple, Any, Dict, List, Mapping, Optional, Set
 
 from common.envfile import load_merged_env as _common_load_merged_env
@@ -46,11 +45,7 @@ from .metadata import (
     CheckResult,
 )
 from .probes import (
-    _collect_store_secrets,
-    _read_first_line,
     _resolve_conf_dir,
-    http_get_local,
-    http_get_remote,
     redact_text,
 )
 

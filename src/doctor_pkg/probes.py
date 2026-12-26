@@ -5,9 +5,7 @@ Python 3.9+ standard library only.
 from __future__ import annotations
 
 import inspect
-import json
 import math
-import os
 import urllib.error
 import urllib.request
 from typing import Any, Dict, Iterable, Mapping, Optional, Set, Tuple

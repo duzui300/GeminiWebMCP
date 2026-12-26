@@ -15,7 +15,7 @@ from .multiplex import (
     filter_tools_list_response,
     rewrite_and_check_tool_call,
 )
-from .pool import MCPChildPool, PoolCapacityError
+from .pool import PoolCapacityError
 from .worker import MCPChildWorker, RequestContext, extract_progress_token
 
 def first_rpc_error_code(responses: Sequence[Dict[str, Any]]) -> Optional[Any]:

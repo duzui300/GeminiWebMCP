@@ -7,7 +7,7 @@ from __future__ import annotations
 import os
 from typing import Iterable, Tuple, Any, List, Mapping, Optional, Set
 
-from common.net import ct_eq as _ct_eq, is_loopback_host
+from common.net import ct_eq as _ct_eq
 
 from .metadata import (
     DEFAULT_ADMIN_HOST,
@@ -32,7 +32,6 @@ from .probes import (
     _format_http_host,
     _hosts_compatible_for_upstream,
     _is_truthy,
-    _normalize_bind_host,
     _normalize_path,
     _parse_float,
     _parse_port,
@@ -41,7 +40,6 @@ from .probes import (
     _resolve_probe_host,
     _resolve_public_host,
     http_get_local,
-    redact_text,
 )
 
 def check_public_host_config(

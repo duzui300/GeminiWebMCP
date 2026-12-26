@@ -4,7 +4,6 @@ Python 3.9+ standard library only.
 """
 from __future__ import annotations
 
-import json
 import secrets
 import subprocess
 import threading
@@ -14,8 +13,6 @@ from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple
 from .config import BridgeConfig, _log, resolve_cfg_value
 from .sessions import SessionManager
 from .stdio_transport import (
-    _close_proc_pipes,
-    _iter_bounded_lines,
     _kill_proc_tree,
     resolve_child_cmd,
 )

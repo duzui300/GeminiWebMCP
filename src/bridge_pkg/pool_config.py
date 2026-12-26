@@ -14,7 +14,6 @@ from .multiplex import (
     normalize_bundle_config,
     normalize_tool_filter,
 )
-from .stdio_transport import resolve_child_cmd
 
 class PoolCapacityError(RuntimeError):
     """Raised when an exclusive worker pool has no available slots to lease."""
