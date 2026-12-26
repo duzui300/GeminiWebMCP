@@ -1,26 +1,36 @@
-import { state, $, MASKED_PLACEHOLDER } from "./state.js";
+import { state, $, MASKED_PLACEHOLDER, setState } from "./state.js";
 import { apiFetch, showToast, armOrConfirmAction } from "./api.js";
+import { copyTextWithToast } from "./dom_utils.js";
 import { loadOverview, updateSetupReadinessBanner } from "./overview.js";
 import {
   renderGeminiConnectPanel,
   renderBundlesList,
   openConnectDrawer,
   showGeminiConflictWarning,
-  copyTextWithToast,
   setServersReloadCallback,
   setReloadBannerCallback,
   setServerEditCallback,
 } from "./connect.js";
+import {
+  SLUG_RE,
+  HOST_ALIAS_RE,
+  RESERVED_IDS,
+  clearFieldErrors,
+  clearPreflightWarnings,
+  setFieldError,
+  renderFormErrors,
+  renderPreflightWarnings,
+  collectServerFormPayload,
+  validateServerFormClientSide,
+  scheduleServerPreflight,
+} from "./servers_form.js";
+import {
+  scheduleImportPreview,
+  runImport,
+  initImportListeners,
+} from "./servers_import.js";
 
-const SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
-const HOST_ALIAS_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
-const RESERVED_IDS = new Set([
-  ".", "..", ".well-known", "well-known", "healthz", "oauth", "mcp",
-  "approve", "register", "authorize", "token", "admin", "metrics", "status",
-]);
-
-let importDebounceTimer = null;
-let preflightDebounceTimer = null;
+export { scheduleImportPreview, runImport };
 
 setServersReloadCallback(loadServers);
 setReloadBannerCallback(showReloadBanner);
@@ -36,7 +46,7 @@ setServerEditCallback((srv) => {
 export async function loadServers() {
   const res = await apiFetch("/api/servers");
   if (!res.ok || !res.data) return;
-  state.serversData = res.data;
+  setState("serversData", res.data);
   renderServersList(res.data);
   renderGeminiConnectPanel(res.data);
   renderBundlesList(res.data);
@@ -180,213 +190,6 @@ const FIELD_MAP = {
   "auth.scopes": { input: "srv-scopes", err: "err-srv-scopes" },
 };
 
-function clearFieldErrors() {
-  Object.values(FIELD_MAP).forEach(({ input, err }) => {
-    const inp = $(input);
-    const errEl = $(err);
-    if (inp) {
-      inp.classList.remove("is-invalid");
-      inp.removeAttribute("aria-invalid");
-    }
-    if (errEl) {
-      errEl.textContent = "";
-      errEl.classList.add("hidden");
-    }
-  });
-  const summary = $("server-form-error-summary");
-  if (summary) {
-    summary.textContent = "";
-    summary.classList.add("hidden");
-  }
-}
-
-function clearPreflightWarnings() {
-  ["warn-srv-command", "warn-srv-cwd", "warn-srv-env"].forEach((id) => {
-    const el = $(id);
-    if (el) {
-      el.textContent = "";
-      el.classList.add("hidden");
-    }
-  });
-}
-
-function setFieldError(field, message) {
-  const entry = FIELD_MAP[field];
-  if (!entry) return false;
-  const inp = $(entry.input);
-  const errEl = $(entry.err);
-  if (inp) {
-    inp.classList.add("is-invalid");
-    inp.setAttribute("aria-invalid", "true");
-  }
-  if (errEl) {
-    errEl.textContent = message;
-    errEl.classList.remove("hidden");
-  }
-  return true;
-}
-
-function renderFormErrors(errors, fallbackDetail = "") {
-  clearFieldErrors();
-  const list = Array.isArray(errors) ? errors : [];
-  const summaryLines = [];
-  list.forEach((e) => {
-    const msg = (e && e.message) ? String(e.message) : String(e);
-    const field = e && e.field ? String(e.field) : "";
-    setFieldError(field, msg);
-    summaryLines.push(msg);
-  });
-  if (summaryLines.length === 0 && fallbackDetail) {
-    summaryLines.push(fallbackDetail);
-  }
-  const summary = $("server-form-error-summary");
-  if (summary && summaryLines.length > 0) {
-    summary.textContent = "";
-    summaryLines.forEach((line) => {
-      const div = document.createElement("div");
-      div.textContent = line;
-      summary.appendChild(div);
-    });
-    summary.classList.remove("hidden");
-  }
-}
-
-function renderPreflightWarnings(warnings) {
-  clearPreflightWarnings();
-  if (!Array.isArray(warnings) || warnings.length === 0) return;
-  const envMsgs = [];
-  warnings.forEach((w) => {
-    if (!w || !w.field) return;
-    if (w.field === "command") {
-      const el = $("warn-srv-command");
-      if (el) {
-        el.textContent = w.message;
-        el.classList.remove("hidden");
-      }
-    } else if (w.field === "cwd") {
-      const el = $("warn-srv-cwd");
-      if (el) {
-        el.textContent = w.message;
-        el.classList.remove("hidden");
-      }
-    } else if (w.field.startsWith("env.")) {
-      envMsgs.push(w.message);
-    }
-  });
-  if (envMsgs.length > 0) {
-    const el = $("warn-srv-env");
-    if (el) {
-      el.textContent = envMsgs.join(" · ");
-      el.classList.remove("hidden");
-    }
-  }
-}
-
-function collectServerFormPayload() {
-  const id = $("srv-id").value.trim();
-  const command = $("srv-command").value.trim();
-  const args = $("srv-args").value.split("\n").map((s) => s.trim()).filter(Boolean);
-  const cwd = $("srv-cwd").value.trim() || null;
-  const description = $("srv-description").value.trim();
-  const rawPoolSize = $("srv-pool-size").value.trim();
-  const rawIdleTtl = $("srv-idle-ttl").value.trim();
-  const pool_size = rawPoolSize === "" ? 8 : Number(rawPoolSize);
-  const idle_ttl = rawIdleTtl === "" ? 0 : Number(rawIdleTtl);
-  const host_alias = $("srv-host-alias").value.trim() || null;
-  const session_isolation = $("srv-session-isolation").value || "shared";
-  const recycle_on_close = $("srv-recycle-on-close").checked;
-  const tool_prefix = $("srv-tool-prefix").value.trim() || null;
-  const include_tools = $("srv-include-tools").value.split("\n").map((s) => s.trim()).filter(Boolean);
-  const exclude_tools = $("srv-exclude-tools").value.split("\n").map((s) => s.trim()).filter(Boolean);
-  const rawScopes = $("srv-scopes") ? $("srv-scopes").value.trim() : "";
-  const scopes = rawScopes ? rawScopes.split(/[\s,]+/).map((s) => s.trim()).filter(Boolean) : [];
-  const enabled = $("srv-enabled").checked;
-  const is_default = $("srv-default").checked;
-
-  const env_entries = [];
-  $("env-rows").querySelectorAll(".env-row").forEach((row) => {
-    const k = row.querySelector(".env-key-input").value.trim();
-    const v = row.querySelector(".env-val-input").value;
-    if (!k) return;
-    const origKey = (row.dataset.originalKey || "").trim();
-    const keep = row.dataset.maskedExisting === "1" && v === MASKED_PLACEHOLDER;
-    const entry = { key: k, value: v, keep };
-    if (keep && origKey && origKey !== k) {
-      entry.original_key = origKey;
-    }
-    env_entries.push(entry);
-  });
-
-  const payload = {
-    id,
-    command,
-    args,
-    cwd,
-    description,
-    pool_size,
-    idle_ttl,
-    host_alias,
-    session_isolation,
-    recycle_on_close,
-    tool_prefix,
-    include_tools,
-    exclude_tools,
-    enabled,
-    is_default,
-    env_entries,
-    is_edit: Boolean(state.editingServerId),
-  };
-  if (scopes.length > 0) {
-    payload.scopes = scopes;
-  }
-  return payload;
-}
-
-function validateServerFormClientSide(payload) {
-  const errs = [];
-  if (!state.editingServerId) {
-    if (!payload.id) {
-      errs.push({ field: "id", message: "Server ID is required" });
-    } else if (RESERVED_IDS.has(payload.id.toLowerCase())) {
-      errs.push({ field: "id", message: `'${payload.id}' is a reserved path segment` });
-    } else if (!SLUG_RE.test(payload.id)) {
-      errs.push({ field: "id", message: "Invalid slug: use lowercase letters, digits, hyphens, or underscores" });
-    }
-  }
-  if (!payload.command) {
-    errs.push({ field: "command", message: "Command is required" });
-  }
-  if (!Number.isInteger(payload.pool_size) || payload.pool_size < 1) {
-    errs.push({ field: "pool_size", message: "Pool size must be an integer >= 1" });
-  }
-  if (!Number.isFinite(payload.idle_ttl) || payload.idle_ttl < 0) {
-    errs.push({ field: "idle_ttl", message: "Idle TTL must be a number >= 0" });
-  }
-  if (payload.host_alias) {
-    const low = payload.host_alias.toLowerCase();
-    if (!HOST_ALIAS_RE.test(low)) {
-      errs.push({ field: "host_alias", message: "Host alias must be a lowercase RFC 1123 DNS label" });
-    } else if (RESERVED_IDS.has(low)) {
-      errs.push({ field: "host_alias", message: `'${low}' is a reserved identifier` });
-    }
-  }
-  return errs;
-}
-
-function scheduleServerPreflight() {
-  if (preflightDebounceTimer) clearTimeout(preflightDebounceTimer);
-  preflightDebounceTimer = setTimeout(async () => {
-    const payload = collectServerFormPayload();
-    if (!payload.command && !payload.cwd) {
-      clearPreflightWarnings();
-      return;
-    }
-    const res = await apiFetch("/api/servers/validate", { method: "POST", body: payload });
-    if (res.ok && res.data) {
-      renderPreflightWarnings(res.data.warnings || []);
-    }
-  }, 350);
-}
 
 export function addEnvRow(key = "", value = "", isMaskedExisting = false) {
   const container = $("env-rows");
@@ -432,7 +235,7 @@ export function addEnvRow(key = "", value = "", isMaskedExisting = false) {
 export function populateServerForm(srv) {
   clearFieldErrors();
   clearPreflightWarnings();
-  state.editingServerId = srv.id;
+  setState("editingServerId", srv.id);
   $("server-form-title").textContent = `EDIT SERVER: /mcp/${srv.id}`;
   $("server-form-mode-badge").textContent = "EDIT";
   $("srv-id").value = srv.id;
@@ -463,7 +266,7 @@ export function populateServerForm(srv) {
 export function resetServerForm() {
   clearFieldErrors();
   clearPreflightWarnings();
-  state.editingServerId = null;
+  setState("editingServerId", null);
   $("server-form-title").textContent = "ADD NEW MCP SERVER";
   $("server-form-mode-badge").textContent = "CREATE";
   $("srv-id").disabled = false;
@@ -556,275 +359,6 @@ export async function deleteServer(id, buttonEl = null) {
   }
 }
 
-// ---------------------------------------------------------------------------
-// Split-Pane Import: Live JSON Validation, Preflight Diff & Replace Guard
-// ---------------------------------------------------------------------------
-
-function resetImportDiffPanel(message = "Enter valid mcpServers JSON or click Preview (Dry-Run) to inspect changes.") {
-  state.importLastPreview = null;
-  $("import-diff-summary").textContent = "+0 / ~0 / -0";
-  $("import-error-list").classList.add("hidden");
-  $("import-error-list").textContent = "";
-  $("import-renamed-section").classList.add("hidden");
-  $("import-renamed-list").textContent = "";
-  $("import-warnings-section").classList.add("hidden");
-  $("import-warnings-list").textContent = "";
-  $("import-replace-guard").classList.add("hidden");
-  $("import-confirm-replace").checked = false;
-  $("btn-import-confirm-apply").disabled = true;
-  const rows = $("import-diff-rows");
-  rows.textContent = "";
-  const empty = document.createElement("div");
-  empty.className = "empty-cell";
-  empty.textContent = message;
-  rows.appendChild(empty);
-}
-
-function renderImportDiffPreview(d) {
-  state.importLastPreview = d;
-  $("import-error-list").classList.add("hidden");
-  $("import-error-list").textContent = "";
-
-  const added = d.added || [];
-  const overwritten = d.overwritten || [];
-  const removed = d.removed || [];
-  const unchanged = d.unchanged || [];
-  const droppedBundles = d.dropped_bundles || [];
-  const renamed = d.renamed_ids || {};
-  const warnings = d.warnings || [];
-
-  $("import-diff-summary").textContent = `+${added.length} / ~${overwritten.length} / -${removed.length}`;
-  const badge = $("import-dryrun-badge");
-  if (badge) badge.textContent = d.dry_run ? "DRY-RUN ACTIVE" : "IMPORTED";
-
-  // 1. Renamed IDs
-  const renamedEntries = Object.entries(renamed);
-  const renamedSec = $("import-renamed-section");
-  const renamedList = $("import-renamed-list");
-  renamedList.textContent = "";
-  if (renamedEntries.length > 0) {
-    renamedEntries.forEach(([rawKey, slug]) => {
-      const div = document.createElement("div");
-      div.className = "import-renamed-item";
-      div.textContent = `${rawKey} -> ${slug}`;
-      renamedList.appendChild(div);
-    });
-    renamedSec.classList.remove("hidden");
-  } else {
-    renamedSec.classList.add("hidden");
-  }
-
-  // 2. Grouped Diff Rows
-  const rowsWrap = $("import-diff-rows");
-  rowsWrap.textContent = "";
-  const appendRow = (cls, label, badgeText) => {
-    const row = document.createElement("div");
-    row.className = `import-diff-row ${cls}`;
-    const span = document.createElement("span");
-    span.textContent = label;
-    const b = document.createElement("span");
-    b.className = "import-diff-badge";
-    b.textContent = badgeText;
-    row.appendChild(span);
-    row.appendChild(b);
-    rowsWrap.appendChild(row);
-  };
-
-  if (added.length > 0) {
-    appendRow("is-added", `ADDED (${added.length}): ${added.join(", ")}`, `+${added.length}`);
-  }
-  if (overwritten.length > 0) {
-    const owDesc = overwritten.map((item) => {
-      if (typeof item === "string") return item;
-      const fields = (item.changed_fields || []).join(", ");
-      return fields ? `${item.id} (${fields})` : item.id;
-    }).join(", ");
-    appendRow("is-overwritten", `OVERWRITTEN (${overwritten.length}): ${owDesc}`, `~${overwritten.length}`);
-  }
-  if (unchanged.length > 0) {
-    appendRow("is-overwritten", `UNCHANGED (${unchanged.length}): ${unchanged.join(", ")}`, `=${unchanged.length}`);
-  }
-  if (removed.length > 0) {
-    appendRow("is-removed", `REMOVED (${removed.length}): ${removed.join(", ")}`, `-${removed.length}`);
-  }
-  if (droppedBundles.length > 0) {
-    const dbDesc = droppedBundles
-      .map((b) => (typeof b === "string" ? b : `${b.id}${b.reason ? ` (${b.reason})` : ""}`))
-      .join(", ");
-    appendRow("is-removed", `DROPPED BUNDLES (${droppedBundles.length}): ${dbDesc}`, `-${droppedBundles.length} BUNDLE${droppedBundles.length === 1 ? "" : "S"}`);
-  }
-  if (rowsWrap.children.length === 0) {
-    const empty = document.createElement("div");
-    empty.className = "empty-cell";
-    empty.textContent = "No changes detected.";
-    rowsWrap.appendChild(empty);
-  }
-
-  // 3. Preflight Warnings
-  const warnSec = $("import-warnings-section");
-  const warnList = $("import-warnings-list");
-  warnList.textContent = "";
-  if (warnings.length > 0) {
-    warnings.forEach((w) => {
-      const li = document.createElement("li");
-      li.className = "import-warning-item";
-      li.textContent = typeof w === "string" ? w : (w.message || "");
-      warnList.appendChild(li);
-    });
-    warnSec.classList.remove("hidden");
-  } else {
-    warnSec.classList.add("hidden");
-  }
-
-  // 4. Inline Eclipse-Red Confirmation Guard (replace removals or dropped virtual bundles)
-  const guard = $("import-replace-guard");
-  const mode = $("import-mode").value;
-  const needsReplaceConfirm = mode === "replace" && removed.length > 0;
-  const needsBundleConfirm = droppedBundles.length > 0;
-  if (needsReplaceConfirm || needsBundleConfirm) {
-    const parts = [];
-    if (needsReplaceConfirm) {
-      parts.push(`removing ${removed.length} existing server${removed.length === 1 ? "" : "s"} (${removed.join(", ")})`);
-    }
-    if (needsBundleConfirm) {
-      const bIds = droppedBundles.map((b) => (typeof b === "string" ? b : b.id)).join(", ");
-      parts.push(`dropping ${droppedBundles.length} virtual bundle${droppedBundles.length === 1 ? "" : "s"} (${bIds})`);
-    }
-    $("import-replace-guard-text").textContent = `Confirm ${parts.join(" and ")}`;
-    guard.classList.remove("hidden");
-    $("btn-import-confirm-apply").disabled = !$("import-confirm-replace").checked;
-  } else {
-    guard.classList.add("hidden");
-    $("import-confirm-replace").checked = false;
-    $("btn-import-confirm-apply").disabled = true;
-  }
-}
-
-function validateImportJsonLive() {
-  const raw = $("import-json-input").value.trim();
-  const statusEl = $("import-json-status");
-  const countEl = $("import-server-count");
-  const applyBtn = $("btn-import-apply");
-  const previewBtn = $("btn-import-preview");
-
-  if (!raw) {
-    statusEl.textContent = "Paste JSON to validate";
-    statusEl.className = "import-json-status text-muted";
-    countEl.textContent = "0 servers detected";
-    applyBtn.disabled = true;
-    previewBtn.disabled = true;
-    resetImportDiffPanel();
-    return null;
-  }
-
-  let parsed;
-  try {
-    parsed = JSON.parse(raw);
-  } catch (e) {
-    statusEl.textContent = `● Invalid JSON: ${e.message}`;
-    statusEl.className = "import-json-status is-invalid";
-    countEl.textContent = "0 servers detected";
-    applyBtn.disabled = true;
-    previewBtn.disabled = true;
-    resetImportDiffPanel("Fix JSON syntax errors to preview diff.");
-    return null;
-  }
-
-  const srvObj = parsed && typeof parsed === "object" && parsed.mcpServers && typeof parsed.mcpServers === "object"
-    ? parsed.mcpServers
-    : null;
-  const count = srvObj ? Object.keys(srvObj).length : 0;
-
-  if (!srvObj || count === 0) {
-    statusEl.textContent = '● Missing non-empty "mcpServers" object';
-    statusEl.className = "import-json-status is-invalid";
-    countEl.textContent = "0 servers detected";
-    applyBtn.disabled = true;
-    previewBtn.disabled = true;
-    resetImportDiffPanel('JSON must contain a non-empty "mcpServers" object.');
-    return null;
-  }
-
-  statusEl.textContent = "● Valid JSON";
-  statusEl.className = "import-json-status is-valid";
-  countEl.textContent = `${count} server${count === 1 ? "" : "s"} detected`;
-  applyBtn.disabled = false;
-  previewBtn.disabled = false;
-  return parsed;
-}
-
-export function scheduleImportPreview() {
-  const parsed = validateImportJsonLive();
-  if (importDebounceTimer) clearTimeout(importDebounceTimer);
-  if (!parsed) return;
-  importDebounceTimer = setTimeout(() => {
-    runImport(true);
-  }, 350);
-}
-
-export async function runImport(dryRun, { forceConfirmReplace = false } = {}) {
-  const out = $("import-result");
-  const errBox = $("import-error-list");
-  errBox.classList.add("hidden");
-  errBox.textContent = "";
-
-  const parsed = validateImportJsonLive();
-  if (!parsed) return;
-
-  const mode = $("import-mode").value;
-  const confirmChecked = forceConfirmReplace || $("import-confirm-replace").checked;
-  const lastRemoved = (state.importLastPreview && state.importLastPreview.removed) || [];
-  const lastDroppedBundles = (state.importLastPreview && state.importLastPreview.dropped_bundles) || [];
-  const needsConfirm = (mode === "replace" && lastRemoved.length > 0) || lastDroppedBundles.length > 0;
-
-  // If applying with known removals or dropped bundles and operator hasn't confirmed yet, reveal guard first
-  if (!dryRun && !confirmChecked && needsConfirm) {
-    $("import-replace-guard").classList.remove("hidden");
-    $("import-confirm-replace").focus();
-    return;
-  }
-
-  const body = {
-    config: parsed,
-    mode,
-    dry_run: dryRun,
-  };
-  if (!dryRun && confirmChecked) {
-    body.confirm_replace = true;
-  }
-
-  const res = await apiFetch("/api/servers/import", { method: "POST", body });
-  if (res.ok && res.data) {
-    const d = res.data;
-    renderImportDiffPreview(d);
-    out.classList.remove("hidden");
-    out.textContent = `${dryRun ? "[DRY-RUN]" : "[IMPORTED]"} ${d.imported_ids.length} server(s). Default: ${d.default_server}.`;
-    if (!dryRun) {
-      $("import-confirm-replace").checked = false;
-      $("btn-import-confirm-apply").disabled = true;
-      showReloadBanner(d.reload, `Imported ${d.imported_ids.length} server(s)`);
-      showToast(`Imported ${d.imported_ids.length} server(s)`);
-      await Promise.all([loadServers(), loadOverview()]);
-    }
-  } else if (res.status === 409 && res.data && res.data.error === "confirmation_required") {
-    renderImportDiffPreview(Object.assign({ dry_run: true }, res.data));
-    $("import-replace-guard").classList.remove("hidden");
-    $("import-confirm-replace").focus();
-  } else {
-    const errs = (res.data && Array.isArray(res.data.errors)) ? res.data.errors : [];
-    errBox.textContent = "";
-    if (errs.length > 0) {
-      errs.forEach((e) => {
-        const div = document.createElement("div");
-        div.textContent = e.message || String(e);
-        errBox.appendChild(div);
-      });
-    } else {
-      errBox.textContent = (res.data && (res.data.detail || res.data.error)) || "Import failed";
-    }
-    errBox.classList.remove("hidden");
-  }
-}
 
 export async function reloadBridgeManual() {
   const res = await apiFetch("/api/servers/reload", { method: "POST", body: {} });
@@ -833,30 +367,10 @@ export async function reloadBridgeManual() {
 }
 
 export function initServersListeners() {
-  const importInput = $("import-json-input");
-  if (importInput) {
-    importInput.addEventListener("input", scheduleImportPreview);
-  }
-  const importMode = $("import-mode");
-  if (importMode) {
-    importMode.addEventListener("change", () => {
-      $("import-confirm-replace").checked = false;
-      $("btn-import-confirm-apply").disabled = true;
-      scheduleImportPreview();
-    });
-  }
-  const confirmCb = $("import-confirm-replace");
-  if (confirmCb) {
-    confirmCb.addEventListener("change", () => {
-      $("btn-import-confirm-apply").disabled = !confirmCb.checked;
-    });
-  }
-  const confirmApplyBtn = $("btn-import-confirm-apply");
-  if (confirmApplyBtn) {
-    confirmApplyBtn.addEventListener("click", () => runImport(false, { forceConfirmReplace: true }));
-  }
 
-  // Live form validation listeners
+export function initServersListeners() {
+  initImportListeners();
+
   const idInput = $("srv-id");
   if (idInput) {
     idInput.addEventListener("input", () => {

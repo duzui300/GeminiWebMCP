@@ -70,7 +70,19 @@ python3 src/registry.py validate --json
 python3 tests/flow_test.py http://127.0.0.1:8020
 ```
 
-All daemon and helper entrypoints (`src/bridge.py`, `src/server.py`, `src/admin.py`, `src/registry.py`, `src/doctor.py`, `src/approve_latest.py`, `src/approve_redirect.py`) support `--help` and `--json` without mutating config files.
+CLI behavior across all 7 entrypoints (`--help` is read-only and exits 0 on every script):
+- **Read-only config/diagnostics (zero side effects, no files created or sockets bound)**:
+  - `src/bridge.py --check-config [--json]`
+  - `src/server.py --check-config [--json]`
+  - `src/admin.py --check-config [--json]`
+  - `src/doctor.py [--local-only] [--json]`
+  - `src/registry.py list|validate|snippets [--json]` and `src/registry.py import <file> --dry-run [--json]`
+- **Daemon startup (binds sockets, creates runtime files/secrets, and blocks; do NOT invoke without `--check-config` expecting a read-only check even when passing `--json`)**:
+  - `src/bridge.py`, `src/server.py`, `src/admin.py`
+- **Mutating / blocking helpers** (support `--help` and `--json` output formatting, but perform side effects or block during normal execution):
+  - `src/registry.py import <file> [--json]` (without `--dry-run`): mutates `mcp_servers.json`.
+  - `src/approve_latest.py [--json]`: **mutating** — submits `POST /oauth/authorize` to approve the latest pending OAuth request on the local proxy.
+  - `src/approve_redirect.py [--json]`: **blocking** — binds a loopback HTTP server and blocks until the one-shot URL is fetched or the TTL expires.
 
 ---
 

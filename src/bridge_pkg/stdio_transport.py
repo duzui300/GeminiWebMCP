@@ -8,6 +8,7 @@ import os
 import re
 import signal
 import subprocess
+import sys
 from typing import Any, Callable, Dict, FrozenSet, Iterator, List, Mapping, Optional, Tuple
 
 from .config import BridgeConfig, get_facade_attr, resolve_cfg_value
@@ -260,7 +261,7 @@ def _kill_proc_tree(proc: Optional[subprocess.Popen[bytes]]) -> None:
     pid = proc.pid
     try:
         if proc.poll() is None:
-            if os.name == "nt":
+            if sys.platform == "win32":
                 subprocess.run(
                     ["taskkill", "/F", "/T", "/PID", str(pid)],
                     stdout=subprocess.DEVNULL,

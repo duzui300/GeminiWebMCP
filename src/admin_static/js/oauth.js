@@ -1,11 +1,11 @@
-import { state, $ } from "./state.js";
+import { state, $, setState, setPendingActionInFlight, deletePendingActionInFlight } from "./state.js";
 import { apiFetch, showToast, armOrConfirmAction, disarmButton, reconcileKeyedRows } from "./api.js";
 import { loadOverview } from "./overview.js";
 
 export async function loadOAuthState() {
   const res = await apiFetch("/api/oauth/state");
   if (!res.ok || !res.data) return;
-  state.oauthState = res.data;
+  setState("oauthState", res.data);
   renderOAuthState(res.data);
 }
 
@@ -23,7 +23,7 @@ export function formatRemaining(expiresAt) {
 export function stopPendingCountdownTimer() {
   if (state.oauthCountdownTimer) {
     clearInterval(state.oauthCountdownTimer);
-    state.oauthCountdownTimer = null;
+    setState("oauthCountdownTimer", null);
   }
 }
 
@@ -51,7 +51,7 @@ function syncPendingCountdownTimer(hasPending) {
     return;
   }
   if (!state.oauthCountdownTimer) {
-    state.oauthCountdownTimer = setInterval(tickPendingCardCountdowns, 1000);
+    setState("oauthCountdownTimer", setInterval(tickPendingCardCountdowns, 1000));
   }
 }
 
@@ -473,7 +473,7 @@ export function renderOAuthState(data) {
 
 export async function handlePendingAction(requestId, action) {
   if (state.pendingActionsInFlight.has(requestId)) return;
-  state.pendingActionsInFlight.set(requestId, action);
+  setPendingActionInFlight(requestId, action);
 
   const grid = $("oauth-pending-grid");
   const card = grid ? grid.querySelector(`.covenant-card[data-request-id="${CSS.escape(requestId)}"]`) : null;
@@ -486,7 +486,7 @@ export async function handlePendingAction(requestId, action) {
       method: "POST",
       body: {},
     });
-    state.pendingActionsInFlight.delete(requestId);
+    deletePendingActionInFlight(requestId);
     if (res.ok && res.data) {
       if (card && card.isConnected) {
         card.dataset.exiting = "1";
@@ -508,7 +508,7 @@ export async function handlePendingAction(requestId, action) {
       showToast((res.data && (res.data.detail || res.data.error)) || `Failed to ${action}`, true);
     }
   } catch (err) {
-    state.pendingActionsInFlight.delete(requestId);
+    deletePendingActionInFlight(requestId);
     if (card && card.isConnected) {
       applyCardInFlightState(card, requestId);
     }

@@ -179,7 +179,7 @@ class HelperSecurityTests(unittest.TestCase):
 
         srv = ThreadingHTTPServer(("127.0.0.1", 0), RedirectHandler)
         port = srv.server_address[1]
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
         t.start()
         self.addCleanup(srv.server_close)
         self.addCleanup(srv.shutdown)
@@ -237,7 +237,7 @@ class HelperSecurityTests(unittest.TestCase):
 
         srv = approve_redirect.BoundedRedirectServer(("127.0.0.1", 0), BlockingHandler, max_connections=2)
         port = srv.server_address[1]
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
         t.start()
         self.addCleanup(srv.server_close)
         self.addCleanup(srv.shutdown)
@@ -462,7 +462,7 @@ class HelperSecurityTests(unittest.TestCase):
 
         srv = ThreadingHTTPServer(("127.0.0.1", 0), MockProxy)
         port = srv.server_address[1]
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
         self.addCleanup(lambda: (srv.shutdown(), srv.server_close()))
 
         with tempfile.TemporaryDirectory() as tmpdir:

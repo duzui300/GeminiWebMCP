@@ -1,22 +1,11 @@
-import { state, $ } from "./state.js";
+import { state, $, setState, appendLogEntries } from "./state.js";
 import { apiFetch, showToast } from "./api.js";
+import { downloadBlobFile, copyWithDownloadFallback } from "./dom_utils.js";
 
 let logsTabActivator = null;
 
 export function setLogsTabActivator(fn) {
   logsTabActivator = typeof fn === "function" ? fn : null;
-}
-
-function downloadBlobFile(filename, content, mimeType) {
-  const blob = new Blob([content], { type: mimeType });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 export function normalizeLogLevel(level) {
@@ -43,16 +32,16 @@ export async function loadLogs() {
   if (res.networkError) return res;
   if (!res.ok || !res.data) return res;
   if (typeof res.data.bridge_next_seq === "number") {
-    state.bridgeAfter = res.data.bridge_next_seq;
+    setState("bridgeAfter", res.data.bridge_next_seq);
   }
   if (typeof res.data.proxy_next_seq === "number") {
-    state.proxyAfter = res.data.proxy_next_seq;
+    setState("proxyAfter", res.data.proxy_next_seq);
   }
   if (typeof res.data.bridge_epoch === "string") {
-    state.bridgeEpoch = res.data.bridge_epoch;
+    setState("bridgeEpoch", res.data.bridge_epoch);
   }
   if (typeof res.data.proxy_epoch === "string") {
-    state.proxyEpoch = res.data.proxy_epoch;
+    setState("proxyEpoch", res.data.proxy_epoch);
   }
   if (Array.isArray(res.data.entries) && res.data.entries.length > 0) {
     const seen = new Set(state.logEntries.map(logEntryDedupKey));
@@ -65,10 +54,7 @@ export async function loadLogs() {
       }
     });
     if (fresh.length > 0) {
-      state.logEntries = state.logEntries.concat(fresh);
-      if (state.logEntries.length > 400) {
-        state.logEntries = state.logEntries.slice(-400);
-      }
+      appendLogEntries(fresh, 400);
       renderLogs();
     }
   } else if (state.logEntries.length === 0) {
@@ -140,8 +126,8 @@ export function jumpToFaultLogs(slotNum, pid) {
   if (state.activeTab !== "workers" && logsTabActivator) {
     logsTabActivator("workers");
   }
-  state.logService = "bridge";
-  state.logLevel = "ERROR";
+  setState("logService", "bridge");
+  setState("logLevel", "ERROR");
 
   // Pre-fill query with PID or slot only when matching bridge ERROR entries exist;
   // otherwise show all bridge ERROR entries so the operator never lands on an empty pane.
@@ -161,7 +147,7 @@ export function jumpToFaultLogs(slotNum, pid) {
       nextQuery = matched;
     }
   }
-  state.logQuery = nextQuery;
+  setState("logQuery", nextQuery);
 
   document.querySelectorAll("[data-log-service]").forEach((b) => {
     const isAct = b.dataset.logService === "bridge";
@@ -196,18 +182,12 @@ export function copyVisibleLogs() {
     .map((e) => `${e.ts || ""} [${(e.service || "sys").toUpperCase()}:${e.level || "INFO"}] ${e.message || ""}`)
     .join("\n");
 
-  if (navigator.clipboard && navigator.clipboard.writeText) {
-    navigator.clipboard.writeText(text).then(
-      () => showToast(`Copied ${filtered.length} redacted log line${filtered.length === 1 ? "" : "s"}`),
-      () => {
-        downloadBlobFile("astrolabe-wire-logs.txt", text, "text/plain;charset=utf-8");
-        showToast("Clipboard unavailable — downloaded astrolabe-wire-logs.txt");
-      }
-    );
-  } else {
-    downloadBlobFile("astrolabe-wire-logs.txt", text, "text/plain;charset=utf-8");
-    showToast("Clipboard unavailable — downloaded astrolabe-wire-logs.txt");
-  }
+  copyWithDownloadFallback(
+    text,
+    `Copied ${filtered.length} redacted log line${filtered.length === 1 ? "" : "s"}`,
+    "astrolabe-wire-logs.txt",
+    "text/plain;charset=utf-8"
+  );
 }
 
 export async function exportDiagnosticsBundle() {
@@ -219,7 +199,7 @@ export async function exportDiagnosticsBundle() {
       const res = await apiFetch("/api/diagnostics?local_only=1");
       if (res.ok && res.data) {
         diag = res.data;
-        state.diagnosticsExportLocalData = diag;
+        setState("diagnosticsExportLocalData", diag);
       }
     }
     const bundle = {

@@ -176,7 +176,7 @@ class BridgeUnitTests(unittest.TestCase):
             max_connections=max_connections,
             max_sse_streams=max_sse_streams,
         )
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
         t.start()
         self.addCleanup(lambda: (srv.shutdown(), srv.server_close(), sessions.close_all(), pool.stop()))
         return srv, sessions, pool
@@ -926,7 +926,7 @@ class PoolRegistryMultiServerTests(unittest.TestCase):
             bridge_token=tok,
             registry=pool_reg,
         )
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
         t.start()
         self.addCleanup(lambda: (srv.shutdown(), srv.server_close(), pool_reg.stop_all()))
         return srv, pool_reg
@@ -1776,7 +1776,7 @@ class PoolRegistryMultiServerTests(unittest.TestCase):
             registry=pool_reg,
             log_buffer=small_buf,
         )
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
         t.start()
         self.addCleanup(lambda: (srv.shutdown(), srv.server_close(), pool_reg.stop_all()))
         port = srv.server_address[1]
@@ -1844,7 +1844,7 @@ class PoolRegistryMultiServerTests(unittest.TestCase):
                 bridge_token=self.BRIDGE_TOKEN,
                 registry=pool_reg,
             )
-            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
             t.start()
             self.addCleanup(lambda: (srv.shutdown(), srv.server_close(), pool_reg.stop_all()))
             port = srv.server_address[1]

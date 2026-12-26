@@ -94,7 +94,7 @@ class ServerUnitTests(unittest.TestCase):
 
         self.upstream = ThreadingHTTPServer(("127.0.0.1", 0), MockUpstream)
         self.upstream.daemon_threads = True
-        threading.Thread(target=self.upstream.serve_forever, daemon=True).start()
+        threading.Thread(target=self.upstream.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
         self.addCleanup(lambda: (self.upstream.shutdown(), self.upstream.server_close()))
 
         self._old_env = {}
@@ -125,7 +125,7 @@ class ServerUnitTests(unittest.TestCase):
 
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), self.server_mod.Handler)
         self.httpd.daemon_threads = True
-        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        threading.Thread(target=self.httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
         self.addCleanup(lambda: (self.httpd.shutdown(), self.httpd.server_close()))
         self.port = self.httpd.server_address[1]
 
@@ -2203,7 +2203,7 @@ class ServerUnitTests(unittest.TestCase):
 
         srv = self.server_mod.ProxyServer(("127.0.0.1", 0), BlockingHandler, max_connections=2)
         port = srv.server_address[1]
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
         self.addCleanup(lambda: (release.set(), srv.shutdown(), srv.server_close()))
 
         results = []

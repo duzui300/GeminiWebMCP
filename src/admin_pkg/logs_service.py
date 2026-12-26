@@ -246,13 +246,19 @@ def _normalize_log_level(level: Any) -> str:
 def _parse_logs_query(query: str) -> Tuple[Optional[Dict[str, Any]], Optional[Tuple[int, str]]]:
     qs = urllib.parse.parse_qs(query)
     try:
-        bridge_after = max(0, int((qs.get("bridge_after") or ["0"])[0]))
-        proxy_after = max(0, int((qs.get("proxy_after") or ["0"])[0]))
+        raw_after = (qs.get("after") or [""])[0].strip()
+        default_after = max(0, int(raw_after)) if raw_after else 0
+        raw_bridge_after = (qs.get("bridge_after") or [""])[0].strip()
+        raw_proxy_after = (qs.get("proxy_after") or [""])[0].strip()
+        bridge_after = max(0, int(raw_bridge_after)) if raw_bridge_after else default_after
+        proxy_after = max(0, int(raw_proxy_after)) if raw_proxy_after else default_after
         limit = max(1, min(500, int((qs.get("limit") or ["100"])[0])))
     except ValueError:
         return None, (400, "invalid_query")
 
-    service_filter = (qs.get("service") or ["all"])[0].strip().lower()
+    raw_service = (qs.get("service") or [""])[0].strip().lower()
+    raw_source = (qs.get("source") or [""])[0].strip().lower()
+    service_filter = raw_service or raw_source or "all"
     if service_filter not in ("all", "bridge", "proxy"):
         service_filter = "all"
     return {

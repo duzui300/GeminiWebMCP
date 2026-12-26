@@ -1,4 +1,5 @@
-import { state, $, POLL_INTERVAL_MS } from "./state.js";
+import { state, $, POLL_INTERVAL_MS, setState, incrementSessionGen } from "./state.js";
+import { copyTextWithToast } from "./dom_utils.js";
 import { apiFetch, setUnauthorizedHandler, showToast, updateTabBarOverflow } from "./api.js";
 import { closeConnectDrawer } from "./connect.js";
 import { loadOverview, startDialTimer, stopDialTimer } from "./overview.js";
@@ -7,10 +8,10 @@ import { loadServers } from "./servers.js";
 import { loadOAuthState, stopPendingCountdownTimer } from "./oauth.js";
 
 export function handleSessionExpired() {
-  state.authenticated = false;
-  state.csrfToken = "";
-  state.sessionGen = (state.sessionGen || 0) + 1;
-  state.adminOffline = false;
+  setState("authenticated", false);
+  setState("csrfToken", "");
+  incrementSessionGen();
+  setState("adminOffline", false);
   stopPolling();
   stopDialTimer();
   stopPendingCountdownTimer();
@@ -20,9 +21,9 @@ export function handleSessionExpired() {
   const backdrop = $("connect-drawer-backdrop");
   if (drawer) drawer.classList.add("hidden");
   if (backdrop) backdrop.classList.add("hidden");
-  state.connectDrawerServerId = null;
-  state.connectDrawerData = null;
-  state.connectDrawerTriggerEl = null;
+  setState("connectDrawerServerId", null);
+  setState("connectDrawerData", null);
+  setState("connectDrawerTriggerEl", null);
 
   $("app-shell").classList.add("hidden");
   $("login-gate").classList.remove("hidden");
@@ -45,8 +46,8 @@ export async function checkSession() {
   }
   if (res.ok && res.data && res.data.authenticated) {
     if (errEl) errEl.classList.add("hidden");
-    state.authenticated = true;
-    state.csrfToken = res.data.csrf_token || "";
+    setState("authenticated", true);
+    setState("csrfToken", res.data.csrf_token || "");
     enterApp();
   } else {
     handleSessionExpired();
@@ -105,14 +106,15 @@ function renderLoginGuidance(status, errorCode) {
     btn.className = "btn btn-outline-sm mono";
     btn.textContent = "Copy";
     btn.addEventListener("click", () => {
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(step.cmd).then(() => {
+      copyTextWithToast(step.cmd, "", {
+        onSuccess: () => {
           btn.textContent = "Copied";
           setTimeout(() => {
             if (btn.isConnected) btn.textContent = "Copy";
           }, 1400);
-        });
-      }
+        },
+        onFailure: () => {},
+      });
     });
     row.appendChild(code);
     row.appendChild(btn);
@@ -141,8 +143,8 @@ export async function submitLogin(evt) {
   }
   if (res.ok && res.data && res.data.ok) {
     $("owner-code-input").value = "";
-    state.authenticated = true;
-    state.csrfToken = res.data.csrf_token || "";
+    setState("authenticated", true);
+    setState("csrfToken", res.data.csrf_token || "");
     enterApp();
   } else {
     const errCode = (res.data && res.data.error) || "";
@@ -177,8 +179,8 @@ export async function logout() {
 }
 
 export function enterApp() {
-  state.sessionGen = (state.sessionGen || 0) + 1;
-  state.adminOffline = false;
+  incrementSessionGen();
+  setState("adminOffline", false);
   $("login-gate").classList.add("hidden");
   $("app-shell").classList.remove("hidden");
   window.requestAnimationFrame(updateTabBarOverflow);
@@ -190,8 +192,8 @@ export function enterApp() {
 function scheduleNextPoll(gen) {
   stopPolling();
   if (!state.authenticated || gen !== state.sessionGen) return;
-  state.pollTimer = setTimeout(async () => {
-    state.pollTimer = null;
+  setState("pollTimer", setTimeout(async () => {
+    setState("pollTimer", null);
     if (!state.authenticated || gen !== state.sessionGen) return;
     if (!state.pollingPaused) {
       await pollTelemetryAndLogs(gen);
@@ -199,7 +201,7 @@ function scheduleNextPoll(gen) {
     if (state.authenticated && gen === state.sessionGen) {
       scheduleNextPoll(gen);
     }
-  }, POLL_INTERVAL_MS);
+  }, POLL_INTERVAL_MS));
 }
 
 export function startPolling() {
@@ -209,7 +211,7 @@ export function startPolling() {
 export function stopPolling() {
   if (state.pollTimer) {
     clearTimeout(state.pollTimer);
-    state.pollTimer = null;
+    setState("pollTimer", null);
   }
 }
 
@@ -225,7 +227,7 @@ export async function refreshAll() {
 export async function pollTelemetryAndLogs(expectedGen = state.sessionGen) {
   if (state.pollInFlight) return;
   if (!state.authenticated || expectedGen !== state.sessionGen) return;
-  state.pollInFlight = true;
+  setState("pollInFlight", true);
   try {
     const [ovRes, logRes] = await Promise.all([loadOverview(), loadLogs()]);
     if (!state.authenticated || expectedGen !== state.sessionGen) return;
@@ -234,13 +236,13 @@ export async function pollTelemetryAndLogs(expectedGen = state.sessionGen) {
     );
     if (isOffline) {
       if (!state.adminOffline) {
-        state.adminOffline = true;
+        setState("adminOffline", true);
         showToast("Local Admin server unreachable — retrying automatically...", true);
       }
       return;
     }
     if (state.adminOffline) {
-      state.adminOffline = false;
+      setState("adminOffline", false);
       showToast("Reconnected to Local Admin server");
     }
     if (state.activeTab === "oauth") {
@@ -248,10 +250,10 @@ export async function pollTelemetryAndLogs(expectedGen = state.sessionGen) {
     }
   } catch (_) {
     if (!state.adminOffline && state.authenticated && expectedGen === state.sessionGen) {
-      state.adminOffline = true;
+      setState("adminOffline", true);
       showToast("Local Admin server unreachable — retrying automatically...", true);
     }
   } finally {
-    state.pollInFlight = false;
+    setState("pollInFlight", false);
   }
 }

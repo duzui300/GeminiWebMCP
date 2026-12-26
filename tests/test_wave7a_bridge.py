@@ -197,7 +197,7 @@ class _BridgeTestBase(unittest.TestCase):
             registry=reg,
             config=config,
         )
-        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
         t.start()
 
         def _cleanup() -> None:
@@ -716,7 +716,7 @@ class ToolFilterBundleAndAggregateTests(_BridgeTestBase):
             )
             pool_reg = PoolRegistry.from_registry(path=reg_path)
             srv = BridgeServer(("127.0.0.1", 0), BridgeHandler, bridge_token=self.BRIDGE_TOKEN, registry=pool_reg)
-            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
             t.start()
             self.addCleanup(lambda: (srv.shutdown(), srv.server_close(), pool_reg.stop_all(), t.join(timeout=3)))
             port = srv.server_address[1]

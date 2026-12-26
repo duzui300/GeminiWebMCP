@@ -61,7 +61,7 @@ def _start_admin_server(
         client_socket_timeout=client_socket_timeout,
         login_rate_limiter=login_rate_limiter,
     )
-    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
     t.start()
     return srv, t
 
