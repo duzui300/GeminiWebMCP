@@ -45,6 +45,7 @@ def _create_pending_request(
     method: str,
     state: str,
     csrf_hash: str = "",
+    origin_host: str = "",
 ) -> str:
     new_id = config.resolve_attr("_new_id", store._new_id)
     request_id = new_id("mcp_req", 18)
@@ -62,6 +63,9 @@ def _create_pending_request(
             while len(pending_map) >= max_pending and evictable:
                 _, _, old_req_id = evictable.pop(0)
                 pending_map.pop(old_req_id, None)
+        resolved_host = (origin_host or "").strip().lower().rstrip(".")
+        if not resolved_host:
+            resolved_host = (urllib.parse.urlsplit(route.resource).hostname or "").lower().rstrip(".")
         pend_rec: Dict[str, Any] = {
             "request_id": request_id,
             "client_id": client_id,
@@ -70,6 +74,7 @@ def _create_pending_request(
             "redirect_host_trusted": trusted,
             "scope": norm_scope,
             "resource": route.resource,
+            "origin_host": resolved_host,
             "code_challenge": challenge or None,
             "code_challenge_method": method,
             "state": state,
@@ -236,6 +241,7 @@ def handle_authorize_form(
         trusted=trusted, norm_scope=norm_scope, route=route,
         challenge=challenge, method=method, state=state,
         csrf_hash=consent_guard.csrf_token_hash(csrf),
+        origin_host=resolved.host if resolved is not None else "",
     )
     page = _render_consent_page(
         cli_name=cli_name, client_id=client_id, redirect_uri=redirect_uri,
@@ -404,6 +410,8 @@ def handle_authorize_submit(
         g("code_challenge"), g("code_challenge_method") or "S256", g("resource")
     )
     route = routing._resolve_target_resource(resource, origin=resolved)
+    if route is None and resolved is not None and resolved.is_loopback and resource:
+        route = routing._resolve_target_resource(resource, origin=None)
     if route is None:
         return security._send_json(handler, 400, {"error": "invalid_target"})
     scope_input = g("scope") if "scope" in form else " ".join(route.scopes)

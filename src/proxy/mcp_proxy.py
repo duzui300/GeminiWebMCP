@@ -105,7 +105,10 @@ def handle_head(handler: Any) -> None:
     if missing_scope:
         return _send_empty_head(
             handler, 403, cors=True,
-            www_authenticate=f'Bearer error="insufficient_scope", scope="{missing_scope}"',
+            www_authenticate=(
+                f'Bearer error="insufficient_scope", scope="{missing_scope}", '
+                f'resource_metadata="{route.metadata_url}"'
+            ),
         )
     return _send_empty_head(handler, 200, close=False, cors=True)
 
@@ -334,7 +337,10 @@ def _authorize_mcp_request(
     )
     if missing_scope:
         security._send_json(handler, 403, errors.mcp_scope_error_payload(missing_scope), {
-            "WWW-Authenticate": f'Bearer error="insufficient_scope", scope="{missing_scope}"',
+            "WWW-Authenticate": (
+                f'Bearer error="insufficient_scope", scope="{missing_scope}", '
+                f'resource_metadata="{route.metadata_url}"'
+            ),
             **_MCP_CORS_HEADERS,
         })
         return None, who or "?", 403, errors.JSONRPC_AUTH_ERROR

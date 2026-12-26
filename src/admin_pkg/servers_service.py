@@ -6,6 +6,7 @@ import threading
 from typing import Any, Dict, List, Optional, Tuple
 
 import registry as mcp_registry
+from common.aggregate import resolve_aggregate_mode as _resolve_aggregate_mode
 
 from .bundles_service import (
     _extract_bundle_payload,
@@ -83,6 +84,7 @@ def list_servers(
     clean_host = str(public_host or "").strip().lower().rstrip(".")
     clean_base = str(public_base_domain or "").strip().lower().rstrip(".")
     enabled_count = len(snap.list_enabled_servers())
+    agg = _resolve_aggregate_mode(snap.aggregate_mode, enabled_count=enabled_count)
     return 200, {
         "default_server": snap.default_server,
         "synthetic": snap.synthetic,
@@ -90,6 +92,9 @@ def list_servers(
         "public_host": clean_host,
         "public_base_domain": clean_base,
         "aggregate_mode": snap.aggregate_mode or mcp_registry.DEFAULT_AGGREGATE_MODE,
+        "effective_aggregate_mode": agg.effective_mode,
+        "aggregate_mode_source": agg.source,
+        "aggregate_active": agg.active,
         "aggregated_endpoint_path": "/mcp",
         "aggregated_local_url": f"http://127.0.0.1:{proxy_port}/mcp",
         "aggregated_public_url": f"https://{clean_host}/mcp" if clean_host else "",

@@ -63,6 +63,21 @@ class MultiplexSessionManager:
             else int(max_sessions)
         )
 
+    @staticmethod
+    def _end_worker_stream_safe(worker: Any) -> None:
+        if worker is not None:
+            try:
+                worker.end_stream()
+            except Exception:
+                pass
+
+    @classmethod
+    def _end_session_streams_locked(cls, s: Dict[str, Any]) -> None:
+        stream_workers: Dict[str, Any] = s.get("stream_workers") or {}
+        for worker in list(stream_workers.values()):
+            cls._end_worker_stream_safe(worker)
+        stream_workers.clear()
+
     def _evict_locked(self, now: float) -> Tuple[List[QueueLike], List[Dict[str, Any]]]:
         queues_to_close: List[QueueLike] = []
         evicted: List[Dict[str, Any]] = []
@@ -73,6 +88,7 @@ class MultiplexSessionManager:
         for sid in expired:
             s = self._sessions.pop(sid, None)
             if s is not None:
+                self._end_session_streams_locked(s)
                 evicted.append(s)
         while len(self._sessions) >= self._max_sessions:
             victim = min(
@@ -81,6 +97,7 @@ class MultiplexSessionManager:
             )[0]
             s = self._sessions.pop(victim, None)
             if s is not None:
+                self._end_session_streams_locked(s)
                 queues_to_close.extend(list(s["queues"]))
                 evicted.append(s)
         return queues_to_close, evicted
@@ -139,6 +156,7 @@ class MultiplexSessionManager:
                 "resource_routes": {},
                 "resource_templates": [],
                 "tool_owners": {},
+                "prompt_owners": {},
                 "queues": [],
                 "created": now,
                 "last_used": now,
@@ -172,7 +190,6 @@ class MultiplexSessionManager:
             return s["child_bindings"].get(server_id)
 
     def clear_child_binding(self, sid: str, server_id: str) -> None:
-        worker_to_end: Any = None
         with self._lock:
             s = self._sessions.get(sid)
             if s is None:
@@ -180,11 +197,7 @@ class MultiplexSessionManager:
             s["child_bindings"].pop(server_id, None)
             s["child_proxies"].pop(server_id, None)
             worker_to_end = s["stream_workers"].pop(server_id, None)
-        if worker_to_end is not None:
-            try:
-                worker_to_end.end_stream()
-            except Exception:
-                pass
+            self._end_worker_stream_safe(worker_to_end)
 
     def set_child_binding(
         self,
@@ -196,7 +209,6 @@ class MultiplexSessionManager:
         *,
         worker: Any = None,
     ) -> bool:
-        need_begin = False
         with self._lock:
             s = self._sessions.get(sid)
             if s is None or server_id in s["child_bindings"]:
@@ -205,9 +217,7 @@ class MultiplexSessionManager:
             s["child_proxies"][server_id] = proxy
             if s["queues"] and worker is not None:
                 s["stream_workers"][server_id] = worker
-                need_begin = True
-        if need_begin and worker is not None:
-            worker.begin_stream()
+                worker.begin_stream()
         return True
 
     def record_resource_routes(self, sid: str, uris: Iterable[str], server_id: str) -> None:
@@ -281,6 +291,24 @@ class MultiplexSessionManager:
                 return None
             return s["tool_owners"].get(tool_name)
 
+    def record_prompt_owners(
+        self,
+        sid: str,
+        owners: Mapping[str, Tuple[str, str]],
+    ) -> None:
+        with self._lock:
+            s = self._sessions.get(sid)
+            if s is None:
+                return
+            s["prompt_owners"] = dict(owners)
+
+    def lookup_prompt_owner(self, sid: str, prompt_name: str) -> Optional[Tuple[str, str]]:
+        with self._lock:
+            s = self._sessions.get(sid)
+            if s is None:
+                return None
+            return s["prompt_owners"].get(prompt_name)
+
     def add_sse_queue(
         self,
         sid: str,
@@ -314,7 +342,6 @@ class MultiplexSessionManager:
         bound_snapshot: List[Tuple[str, int]],
         registry: Any,
     ) -> None:
-        to_begin: List[Any] = []
         for srv_id, wid in bound_snapshot:
             entry = registry.get_existing(srv_id)
             if entry is None:
@@ -326,25 +353,16 @@ class MultiplexSessionManager:
                     break
                 if srv_id not in s["stream_workers"]:
                     s["stream_workers"][srv_id] = worker
-                    to_begin.append(worker)
-        for w in to_begin:
-            w.begin_stream()
+                    worker.begin_stream()
 
     def remove_sse_queue(self, sid: str, q: QueueLike) -> None:
-        workers_to_end: List[Any] = []
         with self._lock:
             s = self._sessions.get(sid)
             if s and q in s["queues"]:
                 s["queues"].remove(q)
                 s["last_used"] = time.monotonic()
                 if not s["queues"] and s["stream_workers"]:
-                    workers_to_end = list(s["stream_workers"].values())
-                    s["stream_workers"].clear()
-        for w in workers_to_end:
-            try:
-                w.end_stream()
-            except Exception:
-                pass
+                    self._end_session_streams_locked(s)
 
     def deliver_to_session(self, sid: str, msg_obj: Any) -> None:
         with self._lock:
@@ -360,6 +378,7 @@ class MultiplexSessionManager:
             if s is None or s["route_key"] != route_key:
                 return False
             self._sessions.pop(sid, None)
+            self._end_session_streams_locked(s)
             queues = list(s["queues"])
         for q in queues:
             SessionManager._push_sentinel(q)
@@ -383,8 +402,9 @@ class MultiplexSessionManager:
                 self._detach_session_servers_locked(s, targets, detached)
         self._finalize_detached(detached, registry, stopped_entries)
 
-    @staticmethod
+    @classmethod
     def _detach_session_servers_locked(
+        cls,
         s: Dict[str, Any],
         targets: Set[str],
         detached: List[Tuple[str, str, Optional[_ForwardingSSEQueue], Any]],
@@ -394,7 +414,8 @@ class MultiplexSessionManager:
                 child_sid, _ = s["child_bindings"].pop(srv_id)
                 proxy = s["child_proxies"].pop(srv_id, None)
                 worker = s["stream_workers"].pop(srv_id, None)
-                detached.append((srv_id, child_sid, proxy, worker))
+                cls._end_worker_stream_safe(worker)
+                detached.append((srv_id, child_sid, proxy, None))
         s["resource_routes"] = {
             u: sid for u, sid in s["resource_routes"].items() if sid not in targets
         }
@@ -403,6 +424,9 @@ class MultiplexSessionManager:
         ]
         s["tool_owners"] = {
             name: pair for name, pair in s["tool_owners"].items() if pair[0] not in targets
+        }
+        s["prompt_owners"] = {
+            name: pair for name, pair in s["prompt_owners"].items() if pair[0] not in targets
         }
 
     @staticmethod
@@ -435,9 +459,13 @@ class MultiplexSessionManager:
         enabled_servers: Set[str],
         registry: Any = None,
         stopped_entries: Optional[Mapping[str, Any]] = None,
+        invalidated_servers: Sequence[str] = (),
+        invalidated_bundles: Sequence[str] = (),
     ) -> None:
-        """Invalidate stale child bindings and removed bundle sessions after reload."""
+        """Invalidate stale child bindings, ownership caches, and removed bundle sessions after reload."""
         removed_set = set(removed_servers)
+        inv_servers = set(invalidated_servers)
+        inv_bundles = set(invalidated_bundles)
         detached: List[Tuple[str, str, Optional[_ForwardingSSEQueue], Any]] = []
         closed_sessions: List[Dict[str, Any]] = []
         closed_queues: List[QueueLike] = []
@@ -447,6 +475,7 @@ class MultiplexSessionManager:
                 rkey = s["route_key"]
                 if rkey != "__aggregate__" and rkey not in active_bundles:
                     self._sessions.pop(sid, None)
+                    self._end_session_streams_locked(s)
                     closed_sessions.append(s)
                     closed_queues.extend(list(s["queues"]))
                     continue
@@ -459,6 +488,9 @@ class MultiplexSessionManager:
                 stale |= ({srv for srv in s["resource_routes"].values()} - allowed)
                 if stale:
                     self._detach_session_servers_locked(s, stale, detached)
+                if stale or (rkey in inv_bundles) or bool(inv_servers & allowed):
+                    s["tool_owners"].clear()
+                    s["prompt_owners"].clear()
         for q in closed_queues:
             SessionManager._push_sentinel(q)
         self._teardown_bindings(closed_sessions, registry, stopped_entries=stopped_entries)
@@ -467,6 +499,8 @@ class MultiplexSessionManager:
     def close_all(self, registry: Any = None) -> None:
         with self._lock:
             all_sessions = list(self._sessions.values())
+            for s in all_sessions:
+                self._end_session_streams_locked(s)
             all_queues = [q for s in all_sessions for q in s["queues"]]
             self._sessions.clear()
         for q in all_queues:

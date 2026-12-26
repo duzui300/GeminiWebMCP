@@ -7,6 +7,8 @@ from __future__ import annotations
 import json
 from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
 
+from common.aggregate import resolve_aggregate_mode as _resolve_aggregate_mode
+
 from .metadata import (
     DEFAULT_REMOTE_TIMEOUT,
     _AGGREGATE_OFF_VALUES,
@@ -63,13 +65,16 @@ def _spec_attr(obj: Any, name: str, default: Any = None) -> Any:
 def _is_aggregate_enabled(
     snapshot_agg_mode: Optional[str],
     effective_env: Mapping[str, str],
+    *,
+    enabled_count: int = 2,
 ) -> Tuple[bool, str]:
-    """Match src/proxy/origin.py aggregate mode activation semantics."""
-    env_mode = effective_env.get("MCP_AGGREGATE_MODE", "").strip().lower()
-    if env_mode:
-        return (env_mode not in _AGGREGATE_OFF_VALUES), env_mode
-    snap_mode = (snapshot_agg_mode or "").strip().lower()
-    return (snap_mode not in _AGGREGATE_OFF_VALUES), (snap_mode or "unset")
+    """Match shared aggregate mode activation semantics."""
+    res = _resolve_aggregate_mode(
+        snapshot_agg_mode,
+        enabled_count=enabled_count,
+        env=effective_env,
+    )
+    return res.active, res.effective_mode
 
 
 def check_gemini_multi_mcp_readiness(
@@ -103,7 +108,11 @@ def check_gemini_multi_mcp_readiness(
             message=f"Single enabled MCP server ({enabled_count}); no Gemini Web hostname deduplication risk.",
         )
 
-    agg_active, agg_label = _is_aggregate_enabled(snap_agg_mode, effective_env)
+    agg_active, agg_label = _is_aggregate_enabled(
+        snap_agg_mode,
+        effective_env,
+        enabled_count=enabled_count,
+    )
     base_domain, _base_src = _resolve_public_base_domain(conf_dir, effective_env)
 
     subdomain_labels: List[str] = []
@@ -272,27 +281,41 @@ def check_subdomain_oauth_metadata(
     base_domain, base_src = _resolve_public_base_domain(conf_dir, effective_env)
     _all_srvs, enabled_srvs, bundles, _agg_mode = _snapshot_servers_and_bundles(snapshot)
 
+    enabled_server_ids: Set[str] = {str(_spec_attr(s, "id", "")) for s in enabled_srvs}
     aliased_servers = [
         (str(_spec_attr(s, "id", "")), str(_spec_attr(s, "host_alias", "")).strip().lower())
         for s in enabled_srvs
         if isinstance(_spec_attr(s, "host_alias", None), str)
         and str(_spec_attr(s, "host_alias", "")).strip()
     ]
+    aliased_bundles: List[Tuple[str, str]] = []
+    for bid in sorted(str(b) for b in bundles):
+        bundle_obj = bundles[bid]
+        if _spec_attr(bundle_obj, "enabled", True) is False:
+            continue
+        members = _spec_attr(bundle_obj, "servers", None)
+        if isinstance(members, (list, tuple)) and not any(str(m) in enabled_server_ids for m in members):
+            continue
+        alias = _spec_attr(bundle_obj, "host_alias", None)
+        if isinstance(alias, str) and alias.strip():
+            aliased_bundles.append((bid, alias.strip().lower()))
 
-    if not base_domain and not aliased_servers:
+    if not base_domain and not aliased_servers and not aliased_bundles:
         return CheckResult(
             id="subdomain_oauth_metadata",
             status="skip",
             message="Subdomain routing not configured (MCP_PUBLIC_BASE_DOMAIN and host_alias unset).",
         )
 
-    if not base_domain and aliased_servers:
-        names = ", ".join(f"{sid}->{alias}" for sid, alias in aliased_servers)
+    if not base_domain and (aliased_servers or aliased_bundles):
+        parts: List[str] = [f"{sid}->{alias}" for sid, alias in aliased_servers]
+        parts.extend(f"bundle:{bid}->{alias}" for bid, alias in aliased_bundles)
+        names = ", ".join(parts)
         return CheckResult(
             id="subdomain_oauth_metadata",
             status="warn",
             message=(
-                f"Server host_alias configured ({names}), but MCP_PUBLIC_BASE_DOMAIN is unset "
+                f"host_alias configured ({names}), but MCP_PUBLIC_BASE_DOMAIN is unset "
                 "so subdomain routing is inactive."
             ),
             remediation=(
@@ -324,7 +347,7 @@ def check_subdomain_oauth_metadata(
         else:
             invalid_label_servers.append(sid)
 
-    enabled_server_ids: Set[str] = {str(_spec_attr(s, "id", "")) for s in enabled_srvs}
+    invalid_label_bundles: List[str] = []
     for bid in sorted(str(b) for b in bundles):
         bundle_obj = bundles[bid]
         if _spec_attr(bundle_obj, "enabled", True) is False:
@@ -333,10 +356,14 @@ def check_subdomain_oauth_metadata(
         if isinstance(members, (list, tuple)):
             if not any(str(m) in enabled_server_ids for m in members):
                 continue
-        low_bid = bid.lower()
-        if _DNS_LABEL_RE.match(low_bid) and low_bid not in seen_labels:
-            seen_labels.add(low_bid)
-            target_labels.append(low_bid)
+        alias = _spec_attr(bundle_obj, "host_alias", None)
+        label = str(alias).strip().lower() if isinstance(alias, str) and alias.strip() else bid.lower()
+        if label and _DNS_LABEL_RE.match(label):
+            if label not in seen_labels:
+                seen_labels.add(label)
+                target_labels.append(label)
+        else:
+            invalid_label_bundles.append(bid)
 
     if not target_labels:
         return CheckResult(
@@ -412,15 +439,20 @@ def check_subdomain_oauth_metadata(
             ),
         )
 
-    if invalid_label_servers:
+    if invalid_label_servers or invalid_label_bundles:
+        invalid_parts: List[str] = []
+        if invalid_label_servers:
+            invalid_parts.append(f"server(s): {', '.join(invalid_label_servers)}")
+        if invalid_label_bundles:
+            invalid_parts.append(f"bundle(s): {', '.join(invalid_label_bundles)}")
         return CheckResult(
             id="subdomain_oauth_metadata",
             status="warn",
             message=(
                 f"Subdomain OAuth metadata OK for {len(target_labels)} subdomain(s) under *.{base_domain}, "
-                f"but server(s) lack valid DNS-label host_alias: {', '.join(invalid_label_servers)}."
+                f"but target(s) lack valid DNS-label host_alias ({'; '.join(invalid_parts)})."
             ),
-            remediation="Set a valid RFC 1123 host_alias on servers whose IDs contain underscores.",
+            remediation="Set a valid RFC 1123 host_alias on servers and virtual bundles whose IDs contain underscores.",
         )
 
     return CheckResult(

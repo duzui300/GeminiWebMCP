@@ -180,6 +180,17 @@ def _resolve_protected_resource_route(
     return None
 
 
+def _https_origin_matches(u: urllib.parse.SplitResult, base_url: str) -> bool:
+    base_u = urllib.parse.urlsplit(base_url)
+    req_host = (u.hostname or "").lower().rstrip(".")
+    exp_host = (base_u.hostname or "").lower().rstrip(".")
+    if not req_host or req_host != exp_host:
+        return False
+    req_port = u.port if u.port is not None else 443
+    exp_port = base_u.port if base_u.port is not None else 443
+    return req_port == exp_port
+
+
 def _resolve_target_resource(
     raw_resource: Any,
     origin: Optional[origin_mod._RequestOrigin] = None,
@@ -204,15 +215,17 @@ def _resolve_target_resource(
     if not target_path:
         return None
     if origin is not None:
-        if u.netloc.lower() != urllib.parse.urlsplit(origin.base_url).netloc.lower():
+        if not _https_origin_matches(u, origin.base_url):
             return None
         return _call_route_resolver(target_path, origin=origin)
-    if u.netloc.lower() == urllib.parse.urlsplit(str(config.get_setting("PUBLIC_BASE"))).netloc.lower():
+    if _https_origin_matches(u, str(config.get_setting("PUBLIC_BASE"))):
         return _call_route_resolver(target_path)
-    if u.port is None and u.hostname and target_path == "/mcp":
-        sub_origin = origin_mod.resolve_subdomain_origin(u.hostname)
-        if sub_origin is not None:
-            return _call_route_resolver("/mcp", origin=sub_origin)
+    if (u.port is None or u.port == 443) and u.hostname and target_path == "/mcp":
+        sub_host = u.hostname.lower().rstrip(".")
+        if sub_host:
+            sub_origin = origin_mod.resolve_subdomain_origin(sub_host)
+            if sub_origin is not None:
+                return _call_route_resolver("/mcp", origin=sub_origin)
     return None
 
 

@@ -6,6 +6,8 @@ import time
 import urllib.parse
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+from common.aggregate import resolve_aggregate_mode as _resolve_aggregate_mode
+
 from .oauth_service import build_sanitized_oauth_state_from_store
 from .rpc_client import LoopbackRequestFn, loopback_http_request, redact_text
 from .servers_service import load_registry_snapshot, serialize_bundle_spec
@@ -193,6 +195,8 @@ def get_overview(
     clean_host = str(public_host or "").strip().lower().rstrip(".")
     clean_base = str(public_base_domain or "").strip().lower().rstrip(".")
     aggregated_url = f"https://{clean_host}/mcp" if clean_host else f"http://127.0.0.1:{proxy_port}/mcp"
+    enabled_count = sum(1 for item in servers_summary if item.get("enabled", True))
+    agg = _resolve_aggregate_mode(aggregate_mode, enabled_count=enabled_count)
     formatted_bind = f"[{bind_host}]" if ":" in bind_host and not bind_host.startswith("[") else bind_host
 
     oauth_summary: Dict[str, Any] = {
@@ -223,6 +227,9 @@ def get_overview(
         "oauth": oauth_summary,
         "default_server": default_server,
         "aggregate_mode": aggregate_mode,
+        "effective_aggregate_mode": agg.effective_mode,
+        "aggregate_mode_source": agg.source,
+        "aggregate_active": agg.active,
         "aggregated_url": aggregated_url,
         "public_base_domain": clean_base,
         "servers": servers_summary,
