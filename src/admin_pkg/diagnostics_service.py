@@ -49,10 +49,14 @@ def _format_host_for_url(host: str) -> str:
 def _build_inprocess_local_getter(
     admin_host: str,
     admin_port: int,
-    base_getter: Optional[Callable[[str, float], Tuple[Optional[int], bytes, Optional[str]]]] = None,
-) -> Callable[[str, float], Tuple[Optional[int], bytes, Optional[str]]]:
-    """Short-circuit self-probes to AdminServer /api/health to prevent deadlocks."""
-    delegate = base_getter or doctor_mod.http_get_local
+    base_getter: Any = None,
+) -> Callable[..., Tuple[Optional[int], bytes, Optional[str]]]:
+    """Short-circuit self-probes to AdminServer /api/health to prevent deadlocks.
+
+    Delegated probes keep their request headers (e.g. ``X-Bridge-Token`` for the
+    bridge token-alignment check); dropping them caused false HTTP 401 failures.
+    """
+    delegate: Any = base_getter or doctor_mod.http_get_local
     formatted = _format_host_for_url(admin_host)
     self_health_urls = {
         f"http://{formatted}:{int(admin_port)}/api/health",
@@ -60,10 +64,14 @@ def _build_inprocess_local_getter(
         f"http://localhost:{int(admin_port)}/api/health",
     }
 
-    def _local_get(url: str, timeout: float) -> Tuple[Optional[int], bytes, Optional[str]]:
+    def _local_get(
+        url: str,
+        timeout: float,
+        headers: Optional[Mapping[str, str]] = None,
+    ) -> Tuple[Optional[int], bytes, Optional[str]]:
         if url in self_health_urls:
             return 200, b'{"ok":true,"status":"ok","service":"admin"}', None
-        return delegate(url, timeout)
+        return doctor_mod._call_local_http_get(delegate, url, timeout, headers=headers)
 
     return _local_get
 

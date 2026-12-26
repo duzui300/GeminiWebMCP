@@ -9,6 +9,7 @@ import subprocess
 from typing import Any, List, Mapping, Optional
 
 from common.child_cmd import which_executable as _which_executable
+from common.win_acl import _decode_process_output
 
 from .metadata import (
     DEFAULT_ADMIN_PORT,
@@ -238,7 +239,6 @@ def check_tailscale_funnel(
         proc = runner(
             [ts_bin, "funnel", "status"],
             capture_output=True,
-            text=True,
             timeout=5,
             check=False,
         )
@@ -250,7 +250,9 @@ def check_tailscale_funnel(
             remediation="Verify Tailscale daemon is running if you use Tailscale Funnel.",
         )
 
-    combined = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+    funnel_stdout = _decode_process_output(getattr(proc, "stdout", None))
+    funnel_stderr = _decode_process_output(getattr(proc, "stderr", None))
+    combined = (funnel_stdout + "\n" + funnel_stderr).strip()
     if proc.returncode != 0:
         return CheckResult(
             id="tailscale_funnel",

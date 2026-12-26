@@ -76,6 +76,32 @@ def _whoami_executable() -> str:
     return os.path.join(sys_root, "System32", "whoami.exe")
 
 
+def _decode_process_output(value: Any) -> str:
+    """Decode Windows console-tool output safely regardless of Python UTF-8 mode.
+
+    Windows launchers set ``PYTHONUTF8=1``, which makes ``subprocess.run(text=True)``
+    decode output as UTF-8. Localized tools such as ``icacls`` emit ANSI-codepage
+    bytes (e.g. GBK on Chinese Windows), raising UnicodeDecodeError in the reader
+    thread and leaving stdout empty. Capture bytes and decode with the native
+    codepage instead.
+    """
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (bytes, bytearray)):
+        data = bytes(value)
+        encodings = ("mbcs", "oem", "utf-8") if os.name == "nt" else ("utf-8", "gbk", "latin-1")
+        for enc in encodings:
+            try:
+                return data.decode(enc)
+            except (UnicodeDecodeError, LookupError):
+                continue
+        fallback = "mbcs" if os.name == "nt" else "utf-8"
+        return data.decode(fallback, errors="replace")
+    return str(value)
+
+
 def _parse_whoami_user_csv(output: str) -> Tuple[Optional[str], Optional[str]]:
     """Parse ``whoami /user /fo csv /nh`` output into ``(account, sid)``."""
     for line in (output or "").splitlines():
@@ -108,7 +134,6 @@ def get_current_user_identity(
         proc = runner(
             [_whoami_executable(), "/user", "/fo", "csv", "/nh"],
             capture_output=True,
-            text=True,
             timeout=5,
             check=False,
         )
@@ -118,7 +143,8 @@ def get_current_user_identity(
     if getattr(proc, "returncode", 1) != 0:
         return None, None
 
-    acct, sid = _parse_whoami_user_csv(getattr(proc, "stdout", "") or "")
+    whoami_stdout = _decode_process_output(getattr(proc, "stdout", None))
+    acct, sid = _parse_whoami_user_csv(whoami_stdout)
     if run_fn is None and sid:
         with _CACHE_LOCK:
             _CACHED_USER_ACCOUNT = acct
@@ -167,7 +193,6 @@ def harden_windows_acl(
         proc = runner(
             cmd,
             capture_output=True,
-            text=True,
             timeout=10,
             check=False,
         )
@@ -234,15 +259,16 @@ def inspect_windows_acl(
         proc = runner(
             [icacls_executable(), abs_path],
             capture_output=True,
-            text=True,
             timeout=5,
             check=False,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         return False, [f"failed to inspect NTFS ACL for {path} via icacls: {exc}"]
 
+    stdout_text = _decode_process_output(getattr(proc, "stdout", None))
     if getattr(proc, "returncode", 1) != 0:
-        err_text = (getattr(proc, "stderr", "") or getattr(proc, "stdout", "") or "").strip()
+        stderr_text = _decode_process_output(getattr(proc, "stderr", None))
+        err_text = (stderr_text or stdout_text).strip()
         return False, [f"icacls failed for {path} (exit {proc.returncode}): {err_text}"]
 
     acct = current_account
@@ -267,7 +293,7 @@ def inspect_windows_acl(
         if env_domain:
             allowed_principals.add(f"{env_domain}\\{env_user}")
 
-    entries = _extract_icacls_principals(getattr(proc, "stdout", "") or "", abs_path)
+    entries = _extract_icacls_principals(stdout_text, abs_path)
     if not entries:
         return False, [f"icacls returned no parseable ACL entries for {path}"]
 

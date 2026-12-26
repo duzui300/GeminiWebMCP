@@ -887,6 +887,42 @@ class TestWave8CDiagnosticsAndTesterHints(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         self.assertFalse(d3["cached"])
 
+    def test_inprocess_local_getter_forwards_headers_to_delegate(self):
+        from doctor_pkg.probes import _call_local_http_get
+
+        seen = []
+
+        def fake_local_get(url, timeout, headers=None):
+            seen.append((url, dict(headers or {})))
+            if "/internal/logs" in url:
+                tok = (headers or {}).get("X-Bridge-Token")
+                return (200 if tok == "bridge-token-123" else 401), b"", None
+            return 200, b'{"ok":true}', None
+
+        getter = diagnostics_service._build_inprocess_local_getter(
+            "127.0.0.1", 8030, base_getter=fake_local_get
+        )
+        # Admin self-probe still short-circuits without calling the delegate.
+        st_admin, body_admin, err_admin = getter("http://127.0.0.1:8030/api/health", 2.0)
+        self.assertEqual(st_admin, 200)
+        self.assertIsNone(err_admin)
+        self.assertIn(b'"admin"', body_admin)
+        self.assertEqual(seen, [])
+
+        # Bridge token probe must keep its X-Bridge-Token header through the wrapper.
+        st_bridge, _body, _err = _call_local_http_get(
+            getter,
+            "http://127.0.0.1:8010/internal/logs?limit=1",
+            2.0,
+            headers={"X-Bridge-Token": "bridge-token-123"},
+        )
+        self.assertEqual(st_bridge, 200, seen)
+        self.assertEqual(seen[-1][1], {"X-Bridge-Token": "bridge-token-123"})
+
+        # Without the header (legacy 2-arg probe), the delegate's 401 is preserved.
+        st_legacy, _body2, _err2 = getter("http://127.0.0.1:8010/internal/logs?limit=1", 2.0)
+        self.assertEqual(st_legacy, 401)
+
     def test_mcp_tester_recovery_hints_and_redaction(self):
         secret = "tok_secret_value_abc123"
 

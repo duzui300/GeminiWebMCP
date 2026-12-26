@@ -15,6 +15,7 @@ from typing import Iterable, Any, List, Mapping, Optional, Sequence, Set, Tuple
 import registry as mcp_registry
 from common.child_cmd import which_executable as _which_executable
 from common.win_acl import inspect_windows_acl as _inspect_windows_acl
+from common.win_acl import _decode_process_output
 
 from .metadata import (
     MIN_NODE_MAJOR,
@@ -331,7 +332,6 @@ def check_node_npx(
         proc = runner(
             [node_bin, "--version"],
             capture_output=True,
-            text=True,
             timeout=5,
             check=False,
         )
@@ -343,7 +343,9 @@ def check_node_npx(
             remediation="Verify your Node.js installation is executable and >= 20.",
         )
 
-    raw_ver = (proc.stdout or proc.stderr or "").strip()
+    node_stdout = _decode_process_output(getattr(proc, "stdout", None))
+    node_stderr = _decode_process_output(getattr(proc, "stderr", None))
+    raw_ver = (node_stdout or node_stderr).strip()
     m = _NODE_VERSION_RE.search(raw_ver)
     if proc.returncode != 0 or not m:
         return CheckResult(

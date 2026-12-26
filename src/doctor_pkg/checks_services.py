@@ -13,6 +13,7 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from common.child_cmd import which_executable as _which_executable
 from common.net import is_loopback_host
+from common.win_acl import _decode_process_output
 
 from .metadata import (
     DEFAULT_ADMIN_HOST,
@@ -37,6 +38,15 @@ from .probes import (
     _resolve_probe_host,
     http_get_local,
 )
+
+# schtasks /FO CSV reports the state column in the OS display language.
+_WINDOWS_TASK_READY_STATES = frozenset({
+    "running",
+    "ready",
+    "正在运行",
+    "就绪",
+})
+
 
 def check_bridge_health(
     effective_env: Mapping[str, str],
@@ -339,7 +349,6 @@ def check_service_manager_status(
                     *_LINUX_SYSTEMD_SERVICES,
                 ],
                 capture_output=True,
-                text=True,
                 timeout=5,
                 check=False,
             )
@@ -349,7 +358,8 @@ def check_service_manager_status(
                 status="skip",
                 message=f"Could not query systemd user services: {exc}.",
             )
-        if proc.returncode != 0 and not (proc.stdout or "").strip():
+        systemd_out = _decode_process_output(getattr(proc, "stdout", None))
+        if proc.returncode != 0 and not systemd_out.strip():
             return CheckResult(
                 id="service_manager_status",
                 status="skip",
@@ -358,7 +368,7 @@ def check_service_manager_status(
 
         units: List[Dict[str, str]] = []
         current: Dict[str, str] = {}
-        for line in (proc.stdout or "").splitlines():
+        for line in systemd_out.splitlines():
             s = line.strip()
             if not s:
                 if current:
@@ -412,7 +422,6 @@ def check_service_manager_status(
             proc = runner(
                 [ctl, "list"],
                 capture_output=True,
-                text=True,
                 timeout=5,
                 check=False,
             )
@@ -428,9 +437,10 @@ def check_service_manager_status(
                 status="skip",
                 message=f"`launchctl list` exited with code {proc.returncode}; skipping launchd check.",
             )
+        launchctl_out = _decode_process_output(getattr(proc, "stdout", None))
         found: Dict[str, Tuple[str, str]] = {}
         label_set = set(_MACOS_LAUNCHD_LABELS)
-        for line in (proc.stdout or "").splitlines():
+        for line in launchctl_out.splitlines():
             parts = line.strip().split()
             if len(parts) >= 3 and parts[2] in label_set:
                 found[parts[2]] = (parts[0], parts[1])
@@ -478,7 +488,6 @@ def check_service_manager_status(
             proc = runner(
                 [ctl, "/Query", "/FO", "CSV", "/NH"],
                 capture_output=True,
-                text=True,
                 timeout=5,
                 check=False,
             )
@@ -494,9 +503,10 @@ def check_service_manager_status(
                 status="skip",
                 message=f"`schtasks /Query` exited with code {proc.returncode}; skipping task check.",
             )
+        schtasks_out = _decode_process_output(getattr(proc, "stdout", None))
         task_set = set(_WINDOWS_SCHTASKS_NAMES)
         found_tasks: Dict[str, str] = {}
-        reader = csv.reader(io.StringIO(proc.stdout or ""))
+        reader = csv.reader(io.StringIO(schtasks_out))
         for row in reader:
             if len(row) < 3:
                 continue
@@ -515,7 +525,7 @@ def check_service_manager_status(
             if tname not in found_tasks:
                 continue
             tstatus = found_tasks[tname]
-            if tstatus.lower() in ("running", "ready"):
+            if tstatus.strip().lower() in _WINDOWS_TASK_READY_STATES:
                 healthy_tasks.append(f"{tname} ({tstatus})")
             else:
                 warn_tasks.append(f"{tname} ({tstatus})")

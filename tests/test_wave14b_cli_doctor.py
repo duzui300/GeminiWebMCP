@@ -302,6 +302,37 @@ class TestWave14BWindowsACL(unittest.TestCase):
         self.assertFalse(bad_ok)
         self.assertTrue(any("broad principal" in item and "Users" in item for item in bad_issues), bad_issues)
 
+    def test_inspect_windows_acl_decodes_localized_gbk_bytes_under_utf8_mode(self) -> None:
+        """Services run with PYTHONUTF8=1; localized icacls output must not crash decoding."""
+        target = os.path.join(self.tmp, "conf")
+        os.makedirs(target, exist_ok=True)
+        acct = "TESTHOST\\testuser"
+        sid = "S-1-5-21-100-200-300-1001"
+        icacls_stdout = (
+            f"{target} {acct}:(OI)(CI)(F)\r\n"
+            "\r\n"
+            "已成功处理 1 个文件; 处理 0 个文件时失败\r\n"
+        ).encode("gbk")
+        whoami_stdout = f'"{acct}","{sid}"\r\n'.encode("gbk")
+        seen_kwargs = []
+
+        def fake_run(cmd, **kwargs):
+            seen_kwargs.append(kwargs)
+            if "whoami" in str(cmd[0]).lower():
+                return SimpleNamespace(returncode=0, stdout=whoami_stdout, stderr=b"")
+            return SimpleNamespace(returncode=0, stdout=icacls_stdout, stderr=b"")
+
+        ok, issues = win_acl.inspect_windows_acl(target, run_fn=fake_run)
+        self.assertTrue(ok, issues)
+        self.assertEqual(issues, [])
+        # Output is captured as bytes, never decoded via text=True locale behavior.
+        self.assertTrue(all(not kw.get("text") for kw in seen_kwargs), seen_kwargs)
+
+        decoded = win_acl._decode_process_output(icacls_stdout)
+        self.assertIn(acct, decoded)
+        if os.name == "nt":
+            self.assertIn("已成功处理", decoded)
+
 
 class TestWave14BDoctorHardening(unittest.TestCase):
     """Requirements 4, 5, 6: doctor custom ports, allow_remote, funnel, services, preflight, tokens, parity, client IP, disabled bundles."""
@@ -484,6 +515,28 @@ class TestWave14BDoctorHardening(unittest.TestCase):
             which_fn=lambda _: None,
         )
         self.assertEqual(skip_res.status, "skip")
+
+    def test_service_manager_status_windows_decodes_localized_schtasks_states(self) -> None:
+        chinese_csv = (
+            '"\\DesktopCommanderBridge","N/A","正在运行"\r\n'
+            '"\\McpAuthProxy","N/A","就绪"\r\n'
+            '"\\McpAdminGui","N/A","正在运行"\r\n'
+        ).encode("gbk")
+        seen_kwargs = []
+
+        def fake_run(cmd, **kw):
+            seen_kwargs.append(kw)
+            return SimpleNamespace(returncode=0, stdout=chinese_csv, stderr=b"")
+
+        res = doctor.check_service_manager_status(
+            platform_name="win32",
+            which_fn=lambda _: "C:\\Windows\\System32\\schtasks.exe",
+            run_fn=fake_run,
+        )
+        self.assertEqual(res.status, "pass", res.message)
+        self.assertIn("DesktopCommanderBridge", res.message)
+        self.assertIn("正在运行", res.message)
+        self.assertTrue(all(not kw.get("text") for kw in seen_kwargs), seen_kwargs)
 
     def test_registry_preflight_reports_missing_command_and_cwd(self) -> None:
         reg_path = _write_text(
