@@ -223,12 +223,34 @@ class LaunchdHardeningAndParityTests(unittest.TestCase):
             self.assertNotIn("snippets --conf-dir", res_default.stdout)
 
 
+def _isolate_global_node_dirs(installer_path, fake_std_dir):
+    """Replace hardcoded host Homebrew/usr-local lookup dirs in a staged installer copy.
+
+    CI runners (e.g. GitHub Actions Ubuntu) and macOS hosts often preinstall Node 20+
+    in /usr/local/bin or Homebrew directories, which would otherwise satisfy
+    detect_node_dir() before the test's isolated nvm/fnm/volta fixtures are reached.
+    """
+    text = installer_path.read_text(encoding="utf-8")
+    replaced = False
+    for old_line in (
+        "  for std_dir in /opt/homebrew/bin /usr/local/bin; do",
+        "  for std_dir in /home/linuxbrew/.linuxbrew/bin /opt/homebrew/bin /usr/local/bin; do",
+    ):
+        if old_line in text:
+            text = text.replace(old_line, f'  for std_dir in "{fake_std_dir}"; do', 1)
+            replaced = True
+    if not replaced:
+        raise AssertionError(f"Expected standard Node dir loop not found in {installer_path}")
+    installer_path.write_text(text, encoding="utf-8")
+
+
 @unittest.skipIf(os.name == "nt" or shutil.which("bash") is None, "Requires POSIX bash")
 class PosixNodeDetectionAndSemverTests(unittest.TestCase):
     def _run_node_detection_test(self, installer_src, rel_deploy_path, is_systemd):
         with tempfile.TemporaryDirectory() as td:
             tmp = pathlib.Path(td)
             _, installer = _stage_fake_repo(tmp, installer_src, rel_deploy_path)
+            _isolate_global_node_dirs(installer, tmp / "empty_std_bin")
             fake_home = tmp / "home"
             conf_dir = tmp / "conf"
             fake_home.mkdir()
@@ -296,11 +318,6 @@ class PosixNodeDetectionAndSemverTests(unittest.TestCase):
         self._run_node_detection_test(SYSTEMD_INSTALLER, "deploy/systemd/install.sh", is_systemd=True)
 
     def test_posix_installers_report_exact_old_version_when_all_candidates_below_20(self):
-        # Skip if a global Homebrew/usr-local npx with Node >= 20 is installed on the host
-        for global_dir in ("/home/linuxbrew/.linuxbrew/bin", "/opt/homebrew/bin", "/usr/local/bin"):
-            if os.access(os.path.join(global_dir, "npx"), os.X_OK):
-                self.skipTest(f"Global {global_dir}/npx present on host")
-
         for installer_src, rel_path in (
             (LAUNCHD_INSTALLER, "deploy/launchd/install.sh"),
             (SYSTEMD_INSTALLER, "deploy/systemd/install.sh"),
@@ -308,6 +325,7 @@ class PosixNodeDetectionAndSemverTests(unittest.TestCase):
             with self.subTest(installer=rel_path), tempfile.TemporaryDirectory() as td:
                 tmp = pathlib.Path(td)
                 _, installer = _stage_fake_repo(tmp, installer_src, rel_path)
+                _isolate_global_node_dirs(installer, tmp / "empty_std_bin")
                 fake_home = tmp / "home"
                 conf_dir = tmp / "conf"
                 fake_home.mkdir()
