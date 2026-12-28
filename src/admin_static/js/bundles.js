@@ -1,5 +1,5 @@
 import { state, $, setState } from "./state.js";
-import { apiFetch } from "./api.js";
+import { apiFetch, formatApiError } from "./api.js";
 import { showToast, armOrConfirmAction } from "./ui_helpers.js";
 import { copyTextWithToast, getPrimaryEndpointUrl } from "./dom_utils.js";
 import { loadOverview } from "./overview.js";
@@ -237,7 +237,8 @@ export function renderBundlesList(data = state.serversData) {
     });
   }
 
-  // Refresh member checkboxes preserving current selections when editing
+  // Refresh member checkboxes preserving current selections and unsaved tool filter drafts
+  snapshotBundleToolsInputs();
   const currentlyChecked = Array.from(document.querySelectorAll(".bundle-member-checkbox:checked")).map((el) => el.value);
   renderBundleMemberCheckboxes(data.servers || [], currentlyChecked);
 }
@@ -340,7 +341,7 @@ export async function saveBundleForm(evt) {
     await invokeServersReloadCallback();
     await loadOverview();
   } else {
-    errEl.textContent = (res.data && (res.data.detail || res.data.error)) || "Failed to save bundle";
+    errEl.textContent = formatApiError(res, "Failed to save bundle");
     errEl.classList.remove("hidden");
   }
 }
@@ -357,7 +358,7 @@ export async function deleteBundle(bundleId, buttonEl = null) {
       await invokeServersReloadCallback();
       await loadOverview();
     } else {
-      showToast((res.data && (res.data.detail || res.data.error)) || "Failed to delete bundle", true);
+      showToast(formatApiError(res, "Failed to delete bundle"), true);
     }
   };
   if (buttonEl) {

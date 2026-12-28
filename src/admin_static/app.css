@@ -2045,6 +2045,7 @@ input[type="checkbox"]:focus-visible,
   display: flex;
   justify-content: space-between;
   gap: 8px;
+  min-width: 0;
 }
 
 .covenant-kv-label {
@@ -2055,7 +2056,9 @@ input[type="checkbox"]:focus-visible,
 .covenant-kv-val {
   color: var(--text-starlight);
   text-align: right;
+  min-width: 0;
   overflow-wrap: anywhere;
+  word-break: normal;
 }
 
 .covenant-kv-val.text-brass {
@@ -2245,7 +2248,7 @@ input[type="checkbox"]:focus-visible,
   }
 }
 
-@media (min-width: 641px) and (max-width: 1080px) {
+@media (min-width: 801px) and (max-width: 1080px) {
   .topbar {
     flex-wrap: nowrap;
     gap: 6px;
@@ -2279,7 +2282,7 @@ input[type="checkbox"]:focus-visible,
   }
 }
 
-@media (max-width: 640px) {
+@media (max-width: 800px) {
   .topbar {
     display: grid;
     grid-template-columns: 1fr auto auto;
@@ -2357,11 +2360,6 @@ input[type="checkbox"]:focus-visible,
     justify-content: flex-start;
   }
 
-  .workspace {
-    padding: 12px;
-    gap: 12px;
-  }
-
   .app-shell.widget-mode .topbar {
     display: flex;
     flex-wrap: nowrap;
@@ -2384,6 +2382,13 @@ input[type="checkbox"]:focus-visible,
   .app-shell.widget-mode #widget-view-btn {
     grid-column: auto;
     grid-row: auto;
+  }
+}
+
+@media (max-width: 640px) {
+  .workspace {
+    padding: 12px;
+    gap: 12px;
   }
 
   .pane-left-scroll {
@@ -3301,18 +3306,69 @@ input[type="checkbox"]:focus-visible,
   gap: 10px;
 }
 
-.workspace.simple-mode {
-  grid-template-columns: minmax(0, 1fr);
+.advanced-console {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 18px 0;
 }
 
-.workspace.simple-mode .pane-left {
+.advanced-console.hidden {
   display: none;
 }
 
-.app-shell.simple-mode .topbar-center,
-.app-shell.simple-mode .server-switcher-wrap,
-.app-shell.simple-mode #widget-view-btn {
+.tab-btn.hidden {
   display: none;
+}
+
+.simple-pending-covenant {
+  overflow: hidden;
+}
+
+.simple-pending-covenant .covenant-star {
+  position: absolute;
+  font-size: 9px;
+  color: var(--brass-gold);
+  opacity: 0.72;
+  pointer-events: none;
+}
+
+.simple-pending-covenant .star-tl { top: 6px; left: 8px; }
+.simple-pending-covenant .star-tr { top: 6px; right: 8px; }
+.simple-pending-covenant .star-bl { bottom: 6px; left: 8px; }
+.simple-pending-covenant .star-br { bottom: 6px; right: 8px; }
+
+.diag-remediation-prose {
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--text-starlight);
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.diag-remediation-prose code {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--brass-bright);
+  background: rgba(212, 175, 55, 0.08);
+  border: 1px solid rgba(212, 175, 55, 0.25);
+  padding: 1px 4px;
+}
+
+.server-disabled-warning {
+  margin-top: 4px;
+  font-size: 11px;
+  color: var(--eclipse-text);
+}
+
+.astrolabe-svg.is-status-waiting #ring-outer-arc {
+  filter: url(#brass-glow);
+}
+
+.astrolabe-svg.is-status-needs-action #ring-core-pulse {
+  stroke: var(--eclipse-red);
 }
 
 .advanced-return-bar {
@@ -3480,7 +3536,9 @@ input[type="checkbox"]:focus-visible,
 .simple-pending-meta {
   font-size: 11px;
   color: var(--text-slate);
-  word-break: break-word;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: normal;
 }
 
 .simple-pending-actions {

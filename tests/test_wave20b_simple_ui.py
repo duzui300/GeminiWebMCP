@@ -71,10 +71,12 @@ class SimpleModeStaticContracts(unittest.TestCase):
             self.assertIn(label, self.html)
         self.assertRegex(self.html, r'id="advanced-console" class="advanced-console hidden"')
         self.assertIn('id="simple-workspace" class="simple-workspace"', self.html)
-        # Existing technical tabs remain present inside the advanced console.
-        adv_start = self.html.index('id="advanced-console"')
+        # Unified tab bar includes Home / Quick Connect plus the 5 advanced tabs (hidden by default).
+        tab_bar_start = self.html.index('id="admin-tab-bar"')
+        self.assertGreater(self.html.index('id="tab-home"'), tab_bar_start)
         for tab_id in ("tab-workers", "tab-servers", "tab-oauth", "tab-tester", "tab-diagnostics"):
-            self.assertGreater(self.html.index(f'id="{tab_id}"'), adv_start)
+            self.assertGreater(self.html.index(f'id="{tab_id}"'), tab_bar_start)
+            self.assertRegex(self.html, rf'id="{tab_id}" class="tab-btn tab-btn-advanced ceremonial hidden"')
         # No inline styles/scripts or external URLs introduced.
         self.assertIsNone(re.search(r"\bstyle\s*=", self.html, re.I))
         self.assertNotIn("https://", self.html)

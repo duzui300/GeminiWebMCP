@@ -3,6 +3,7 @@ import { registerEscapeHandler } from "./ui_helpers.js";
 
 let activePopoverRune = null;
 let popoverEscapeRegistered = false;
+let popoverOutsideRegistered = false;
 let selectWorkerSlotHandler = null;
 let setWorkerRowHoverHandler = null;
 let jumpToFaultLogsHandler = null;
@@ -20,16 +21,28 @@ export function setRuneHandlers({ selectWorkerSlot, setWorkerRowHover, jumpToFau
 }
 
 function ensurePopoverEscapeHandler() {
-  if (popoverEscapeRegistered) return;
-  popoverEscapeRegistered = true;
-  registerEscapeHandler("rune-popover", 80, () => {
-    const pop = $("astrolabe-rune-popover");
-    if (pop && !pop.classList.contains("hidden")) {
+  if (!popoverEscapeRegistered) {
+    popoverEscapeRegistered = true;
+    registerEscapeHandler("rune-popover", 80, () => {
+      const pop = $("astrolabe-rune-popover");
+      if (pop && !pop.classList.contains("hidden")) {
+        hideRunePopover();
+        return true;
+      }
+      return false;
+    });
+  }
+  if (!popoverOutsideRegistered && typeof document !== "undefined" && typeof document.addEventListener === "function") {
+    popoverOutsideRegistered = true;
+    document.addEventListener("pointerdown", (evt) => {
+      const pop = $("astrolabe-rune-popover");
+      if (!pop || pop.classList.contains("hidden")) return;
+      const target = evt && evt.target;
+      if (target && typeof pop.contains === "function" && pop.contains(target)) return;
+      if (target && typeof target.closest === "function" && target.closest(".worker-rune")) return;
       hideRunePopover();
-      return true;
-    }
-    return false;
-  });
+    });
+  }
 }
 
 function updateRunePopoverContent(g) {
@@ -314,13 +327,13 @@ export function reconcileWorkerRunes(workersGroup, { iso, srvHealth, ov }) {
 
     const label = g.querySelector(".svg-rune-label");
     if (isDense) {
-      const inward = socketRadius + 5.5;
-      label.setAttribute("x", (-inward * cosA).toFixed(1));
-      label.setAttribute("y", (-inward * sinA + 2.2).toFixed(1));
+      const outward = socketRadius + 6.5;
+      label.setAttribute("x", (outward * cosA).toFixed(1));
+      label.setAttribute("y", (outward * sinA + 2.2).toFixed(1));
     } else if (isCompact) {
-      const inward = socketRadius + 7;
-      label.setAttribute("x", (-inward * cosA).toFixed(1));
-      label.setAttribute("y", (-inward * sinA + 2.5).toFixed(1));
+      const outward = socketRadius + 7.5;
+      label.setAttribute("x", (outward * cosA).toFixed(1));
+      label.setAttribute("y", (outward * sinA + 2.5).toFixed(1));
     } else {
       label.setAttribute("x", "0");
       label.setAttribute("y", sinA > 0.25 ? String(-(socketRadius + 5)) : String(socketRadius + 9));

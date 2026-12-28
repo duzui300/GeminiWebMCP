@@ -90,16 +90,44 @@ export function ensureEmptyPendingPlaceholder(grid) {
   }
 }
 
+function restoreFocusAfterCovenantRemoval(grid, hadFocus) {
+  if (!grid) return;
+  const active = typeof document !== "undefined" ? document.activeElement : null;
+  const body = typeof document !== "undefined" ? document.body : null;
+  if (!hadFocus && active && active !== body) return;
+  const remaining = Array.from(grid.querySelectorAll(".covenant-card")).filter(
+    (c) => c.dataset && c.dataset.exitScheduled !== "1"
+  );
+  if (remaining.length > 0) {
+    const nextTarget = remaining[0].querySelector(".btn-seal-approve, button") || remaining[0];
+    if (nextTarget === remaining[0] && !nextTarget.hasAttribute("tabindex")) {
+      nextTarget.setAttribute("tabindex", "-1");
+    }
+    if (typeof nextTarget.focus === "function") nextTarget.focus();
+    return;
+  }
+  const fallback = $("oauth-pending-count") || grid;
+  if (fallback) {
+    if (typeof fallback.hasAttribute === "function" && !fallback.hasAttribute("tabindex")) {
+      fallback.setAttribute("tabindex", "-1");
+    }
+    if (typeof fallback.focus === "function") fallback.focus();
+  }
+}
+
 export function removeCovenantCardWithExit(card, grid) {
   const approveBtn = card.querySelector(".btn-seal-approve");
   if (approveBtn) disarmButton(approveBtn);
   if (card.dataset.exitScheduled === "1") return;
 
+  const active = typeof document !== "undefined" ? document.activeElement : null;
+  const hadFocus = Boolean(active && typeof card.contains === "function" && card.contains(active));
   const exitAction = card.dataset.exitAction || "";
   const reduced = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   if (!exitAction || reduced) {
     card.remove();
     ensureEmptyPendingPlaceholder(grid);
+    restoreFocusAfterCovenantRemoval(grid, hadFocus);
     return;
   }
 
@@ -117,6 +145,7 @@ export function removeCovenantCardWithExit(card, grid) {
     if (pendingList.length === 0) {
       ensureEmptyPendingPlaceholder(grid);
     }
+    restoreFocusAfterCovenantRemoval(grid, hadFocus);
   };
   const onEnd = (evt) => {
     if (evt.target === card) {
@@ -261,12 +290,21 @@ export function updateCovenantCard(card, req) {
     cue.classList.toggle("hidden", isTrusted);
   }
 
+  let redirectHost = "";
+  if (req.redirect_uri) {
+    try {
+      redirectHost = new URL(String(req.redirect_uri)).host || String(req.redirect_uri);
+    } catch (_) {
+      redirectHost = String(req.redirect_uri);
+    }
+  }
+  const trustTag = isTrusted ? "TRUSTED" : "UNTRUSTED";
   const fieldValues = {
     resource: req.resource || "/mcp",
     client_id: req.client_id || "—",
     scope: req.scope || "—",
     pkce: req.code_challenge_method || "S256",
-    redirect: isTrusted ? "TRUSTED" : "UNTRUSTED",
+    redirect: redirectHost ? `${redirectHost} · ${trustTag}` : trustTag,
     expires_in: formatRemaining(req.expires_at),
   };
 

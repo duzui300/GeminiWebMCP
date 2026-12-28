@@ -22,9 +22,12 @@ import {
   renderInspector,
   initTesterListeners,
 } from "./js/tester.js";
-import { initSimpleMode } from "./js/simple.js";
+import { initSimpleMode, setSimpleMode } from "./js/simple.js";
 
 function activateTab(target, { focusTab = false } = {}) {
+  if (target !== "home" && state.simpleMode !== false) {
+    setSimpleMode(false, { activateDefaultTab: false });
+  }
   setState("activeTab", target);
   const tabs = Array.from(document.querySelectorAll(".tab-btn"));
   tabs.forEach((b) => {
@@ -57,7 +60,7 @@ function initEventListeners() {
   initDiagnosticsListeners();
   initTesterListeners();
   initLogsListeners();
-  initSimpleMode();
+  initSimpleMode({ activateTab });
 
   $("login-form").addEventListener("submit", submitLogin);
   $("logout-btn").addEventListener("click", logout);
@@ -121,7 +124,7 @@ function initEventListeners() {
   const tabBar = $("admin-tab-bar");
   if (tabBar) {
     initRovingTablist(tabBar, {
-      tabSelector: ".tab-btn",
+      tabSelector: ".tab-btn:not(.hidden)",
       onActivate: (tabBtn) => activateTab(tabBtn.dataset.tab, { focusTab: true }),
     });
     tabBar.addEventListener("scroll", updateTabBarOverflow, { passive: true });

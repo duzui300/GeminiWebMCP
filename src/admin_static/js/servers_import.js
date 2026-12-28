@@ -1,5 +1,5 @@
 import { state, $, setState } from "./state.js";
-import { apiFetch } from "./api.js";
+import { apiFetch, formatApiError } from "./api.js";
 import { showToast } from "./ui_helpers.js";
 import { loadOverview } from "./overview.js";
 
@@ -113,6 +113,20 @@ function renderImportDiffPreview(d) {
       .join(", ");
     appendRow("is-removed", `DROPPED BUNDLES (${droppedBundles.length}): ${dbDesc}`, `-${droppedBundles.length} BUNDLE${droppedBundles.length === 1 ? "" : "S"}`);
   }
+  if (d.default_server_change) {
+    const chg = d.default_server_change;
+    let desc = "";
+    if (typeof chg === "string") {
+      desc = chg;
+    } else if (chg && typeof chg === "object") {
+      const fromVal = chg.from ?? chg.previous ?? chg.old ?? "none";
+      const toVal = chg.to ?? chg.next ?? chg.new ?? "none";
+      desc = `${fromVal} -> ${toVal}`;
+    }
+    if (desc) {
+      appendRow("is-overwritten", `DEFAULT SERVER CHANGE: ${desc}`, "DEFAULT");
+    }
+  }
   if (rowsWrap.children.length === 0) {
     const empty = document.createElement("div");
     empty.className = "empty-cell";
@@ -190,9 +204,15 @@ function validateImportJsonLive() {
     return null;
   }
 
-  const srvObj = parsed && typeof parsed === "object" && parsed.mcpServers && typeof parsed.mcpServers === "object"
-    ? parsed.mcpServers
-    : null;
+  const srvObj =
+    parsed &&
+    typeof parsed === "object" &&
+    !Array.isArray(parsed) &&
+    parsed.mcpServers &&
+    typeof parsed.mcpServers === "object" &&
+    !Array.isArray(parsed.mcpServers)
+      ? parsed.mcpServers
+      : null;
   const count = srvObj ? Object.keys(srvObj).length : 0;
 
   if (!srvObj || count === 0) {
@@ -276,16 +296,23 @@ export async function runImport(dryRun, { forceConfirmReplace = false } = {}) {
     $("import-replace-guard").classList.remove("hidden");
     $("import-confirm-replace").focus();
   } else {
+    resetImportDiffPanel("Fix validation errors above to preview diff.");
+    if (out) {
+      out.textContent = "";
+      out.classList.add("hidden");
+    }
+    const applyBtn = $("btn-import-apply");
+    if (applyBtn) applyBtn.disabled = true;
     const errs = (res.data && Array.isArray(res.data.errors)) ? res.data.errors : [];
     errBox.textContent = "";
     if (errs.length > 0) {
       errs.forEach((e) => {
         const div = document.createElement("div");
-        div.textContent = e.message || String(e);
+        div.textContent = (e && e.message) ? String(e.message) : String(e);
         errBox.appendChild(div);
       });
     } else {
-      errBox.textContent = (res.data && (res.data.detail || res.data.error)) || "Import failed";
+      errBox.textContent = formatApiError(res, "Import failed");
     }
     errBox.classList.remove("hidden");
   }

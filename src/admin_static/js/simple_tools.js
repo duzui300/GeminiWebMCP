@@ -1,4 +1,5 @@
 import { apiFetch } from "./api.js";
+import { prefersReducedMotion } from "./dom_utils.js";
 import { clearNode, makeEl } from "./simple_dom.js";
 import { summarizeToolCounts } from "./simple_logic.js";
 
@@ -120,7 +121,7 @@ export function focusSimpleToolKey(serverId, envKey = "") {
   const target = envKey ? inputs.find((el) => el.dataset.envKey === envKey) : inputs[0];
   if (target) {
     if (typeof card.scrollIntoView === "function") {
-      card.scrollIntoView({ block: "center", behavior: "smooth" });
+      card.scrollIntoView({ block: "center", behavior: prefersReducedMotion() ? "auto" : "smooth" });
     }
     if (typeof target.focus === "function") target.focus();
     return true;

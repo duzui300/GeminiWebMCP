@@ -224,10 +224,11 @@ export function renderTopBar(ov) {
   window.requestAnimationFrame(updateTabBarOverflow);
 }
 
-function synthesizeCombinedHealth(bridgeServers, memberIds) {
+export function synthesizeCombinedHealth(bridgeServers, memberIds) {
   const workers = [];
   const sessions = [];
   let poolSize = 0;
+  let activeSessions = 0;
   memberIds.forEach((sid) => {
     const sh = bridgeServers[sid];
     if (!sh) return;
@@ -248,10 +249,13 @@ function synthesizeCombinedHealth(bridgeServers, memberIds) {
     srvSessions.forEach((s) => {
       sessions.push(Object.assign({}, s, { _server_id: sid }));
     });
+    const rawCount = Number(sh.active_sessions);
+    activeSessions += Number.isFinite(rawCount) ? rawCount : srvSessions.length;
   });
   return {
     combined: true,
     pool_size: poolSize,
+    active_sessions: activeSessions,
     workers,
     sessions,
   };

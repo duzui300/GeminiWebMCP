@@ -123,7 +123,7 @@
   </div>
 
   <!-- Login Gate (shown when unauthenticated) -->
-  <div id="login-gate" class="login-gate hidden" role="dialog" aria-labelledby="login-title">
+  <div id="login-gate" class="login-gate hidden" role="dialog" aria-modal="true" aria-labelledby="login-title">
     <div class="login-card">
       <div class="login-emblem">
         <svg viewBox="0 0 64 64" width="48" height="48" aria-hidden="true">
@@ -267,7 +267,7 @@
                 <!-- Crescent Moon & 4-Point Solar Star -->
                 <path d="M 21,15 A 7.5,7.5 0 1 0 21,29 A 5.6,5.6 0 1 1 21,15 Z" fill="#D4AF37" opacity="0.85"/>
                 <polygon points="27,18 28.2,20.8 31,22 28.2,23.2 27,26 25.8,23.2 23,22 25.8,20.8" fill="#F2CA50" opacity="0.9"/>
-                <text x="12" y="74" text-anchor="start" fill="#6E613B" class="svg-corner-label">N·000°</text>
+                <text x="12" y="74" text-anchor="start" fill="#B8A258" class="svg-corner-label">N·000°</text>
               </g>
 
               <!-- Top-Right: Sextant Quadrant Arc & Compass Fleur -->
@@ -280,7 +280,7 @@
                 <!-- Compass Fleur / Armillary -->
                 <circle cx="378" cy="22" r="6.5" fill="none" stroke="#4A4228" stroke-width="0.85"/>
                 <polygon points="378,13 379.5,20.5 387,22 379.5,23.5 378,31 376.5,23.5 369,22 376.5,20.5" fill="#D4AF37" opacity="0.82"/>
-                <text x="388" y="74" text-anchor="end" fill="#6E613B" class="svg-corner-label">E·090°</text>
+                <text x="388" y="74" text-anchor="end" fill="#B8A258" class="svg-corner-label">E·090°</text>
               </g>
 
               <!-- Bottom-Left: Engraved Vernier Arc & Constellation Cluster -->
@@ -295,7 +295,7 @@
                 <circle cx="14" cy="380" r="1.4" fill="#F3F4F6" opacity="0.78"/>
                 <polygon points="23,368 25,372 23,376 21,372" fill="#D4AF37" opacity="0.88"/>
                 <circle cx="32" cy="383" r="1.4" fill="#D4AF37" opacity="0.78"/>
-                <text x="12" y="331" text-anchor="start" fill="#6E613B" class="svg-corner-label">W·270°</text>
+                <text x="12" y="331" text-anchor="start" fill="#B8A258" class="svg-corner-label">W·270°</text>
               </g>
 
               <!-- Bottom-Right: Matching Vernier Arc & Planetary Orbit Marker -->
@@ -309,7 +309,7 @@
                 <ellipse cx="378" cy="378" rx="9" ry="4.2" transform="rotate(-32 378 378)" fill="none" stroke="#4A4228" stroke-width="0.85"/>
                 <circle cx="378" cy="378" r="2.6" fill="#D4AF37" opacity="0.85"/>
                 <circle cx="385" cy="373" r="1.1" fill="#F2CA50" opacity="0.85"/>
-                <text x="388" y="331" text-anchor="end" fill="#6E613B" class="svg-corner-label">S·180°</text>
+                <text x="388" y="331" text-anchor="end" fill="#B8A258" class="svg-corner-label">S·180°</text>
               </g>
             </g>
 
@@ -529,11 +529,11 @@
               <line x1="307" y1="38" x2="307" y2="41" stroke="#272A34" stroke-width="0.7"/>
 
               <!-- Meridian Labels -->
-              <text x="12" y="50" text-anchor="start" fill="#4A4228" class="svg-horizon-label">00h</text>
-              <text x="95" y="50" text-anchor="middle" fill="#4A4228" class="svg-horizon-label">06h</text>
+              <text x="12" y="50" text-anchor="start" fill="#B8A258" class="svg-horizon-label">00h</text>
+              <text x="95" y="50" text-anchor="middle" fill="#B8A258" class="svg-horizon-label">06h</text>
               <text x="180" y="50" text-anchor="middle" fill="#D4AF37" class="svg-horizon-label">12h · ZENITH</text>
-              <text x="265" y="50" text-anchor="middle" fill="#4A4228" class="svg-horizon-label">18h</text>
-              <text x="348" y="50" text-anchor="end" fill="#4A4228" class="svg-horizon-label">24h</text>
+              <text x="265" y="50" text-anchor="middle" fill="#B8A258" class="svg-horizon-label">18h</text>
+              <text x="348" y="50" text-anchor="end" fill="#B8A258" class="svg-horizon-label">24h</text>
 
               <!-- Ecliptic Sine Arc & Secondary Equator Hairline -->
               <path d="M 10,33 Q 95,5 180,22 T 350,15" fill="none" stroke="#D4AF37" stroke-width="1" opacity="0.72"/>
@@ -565,13 +565,25 @@
         </div>
       </section>
 
-      <!-- Right Pane: Simple Mode (default) + Advanced Administration Console -->
+      <!-- Right Pane: 5 Administration Tabs -->
       <section class="pane pane-right" aria-label="Administration Console">
-        <div id="simple-workspace" class="simple-workspace" aria-label="Simple mode">
+        <div class="tab-bar-wrap" id="tab-bar-wrap">
+          <nav class="tab-bar" id="admin-tab-bar" role="tablist" aria-label="Administration Tabs">
+            <button id="tab-home" class="tab-btn active ceremonial" role="tab" aria-selected="true" aria-controls="panel-home" tabindex="0" data-tab="home" type="button">Home / Quick Connect</button>
+            <button id="tab-workers" class="tab-btn tab-btn-advanced ceremonial hidden" role="tab" aria-selected="false" aria-controls="panel-workers" tabindex="-1" data-tab="workers" type="button">Workers &amp; Wire Log</button>
+            <button id="tab-servers" class="tab-btn tab-btn-advanced ceremonial hidden" role="tab" aria-selected="false" aria-controls="panel-servers" tabindex="-1" data-tab="servers" type="button">MCP Servers</button>
+            <button id="tab-oauth" class="tab-btn tab-btn-advanced ceremonial hidden" role="tab" aria-selected="false" aria-controls="panel-oauth" tabindex="-1" data-tab="oauth" type="button">OAuth &amp; Clients <span id="tab-oauth-badge" class="pill-count hidden">0</span></button>
+            <button id="tab-tester" class="tab-btn tab-btn-advanced ceremonial hidden" role="tab" aria-selected="false" aria-controls="panel-tester" tabindex="-1" data-tab="tester" type="button">Endpoint Tester</button>
+            <button id="tab-diagnostics" class="tab-btn tab-btn-advanced ceremonial hidden" role="tab" aria-selected="false" aria-controls="panel-diagnostics" tabindex="-1" data-tab="diagnostics" type="button">Readiness &amp; Doctor <span id="tab-diagnostics-badge" class="pill-count hidden">0</span></button>
+          </nav>
+        </div>
+
+        <div id="panel-home" class="tab-panel" role="tabpanel" aria-labelledby="tab-home">
+        <div id="simple-workspace" class="simple-workspace" aria-label="Home and Quick Connect">
           <div class="simple-hero card-panel">
             <div class="simple-hero-top">
               <div>
-                <div class="simple-eyebrow mono">ASTROLABE · SIMPLE MODE</div>
+                <div class="simple-eyebrow mono">ASTROLABE · QUICK CONNECT</div>
                 <h2 class="simple-title">Connect Gemini in 30 seconds</h2>
                 <p class="simple-sub">Copy the connect URL and finish setup in Gemini. Approval requests appear right here, with no CLI needed.</p>
               </div>
@@ -585,10 +597,14 @@
             </div>
           </div>
 
-          <section id="simple-pending-card" class="card-panel simple-pending hidden" aria-live="assertive" aria-label="Pending OAuth authorization">
+          <section id="simple-pending-card" class="card-panel simple-pending simple-pending-covenant hidden" aria-live="assertive" aria-label="Pending OAuth authorization">
+            <span class="covenant-star star-tl" aria-hidden="true">✦</span>
+            <span class="covenant-star star-tr" aria-hidden="true">✦</span>
+            <span class="covenant-star star-bl" aria-hidden="true">✦</span>
+            <span class="covenant-star star-br" aria-hidden="true">✦</span>
             <div class="simple-pending-head">
               <div>
-                <div class="simple-eyebrow mono">AUTHORIZATION REQUESTS</div>
+                <div class="simple-eyebrow mono">TAROT COVENANT · AUTHORIZATION REQUESTS</div>
                 <h3 class="simple-pending-title">A new connection is waiting for your approval</h3>
               </div>
               <span id="simple-pending-count" class="pill-count mono">0</span>
@@ -651,8 +667,9 @@
             <button id="simple-open-advanced-btn" type="button" class="btn btn-outline-sm mono">Advanced settings / Developer mode</button>
           </div>
         </div>
+        </div>
 
-        <!-- Right Pane: 5 Administration Tabs -->
+        <!-- Progressive Disclosure: Unified Configuration & Technical Administration Panels -->
         <div id="advanced-console" class="advanced-console hidden">
         <div class="advanced-return-bar">
           <span class="mono text-muted">Advanced settings / Developer mode</span>
@@ -690,18 +707,10 @@
             <span id="settings-status" class="help-text mono" role="status" aria-live="polite"></span>
           </div>
         </section>
-        <div class="tab-bar-wrap" id="tab-bar-wrap">
-          <nav class="tab-bar" id="admin-tab-bar" role="tablist" aria-label="Administration Tabs">
-            <button id="tab-workers" class="tab-btn active ceremonial" role="tab" aria-selected="true" aria-controls="panel-workers" tabindex="0" data-tab="workers" type="button">Workers &amp; Wire Log</button>
-            <button id="tab-servers" class="tab-btn ceremonial" role="tab" aria-selected="false" aria-controls="panel-servers" tabindex="-1" data-tab="servers" type="button">MCP Servers</button>
-            <button id="tab-oauth" class="tab-btn ceremonial" role="tab" aria-selected="false" aria-controls="panel-oauth" tabindex="-1" data-tab="oauth" type="button">OAuth &amp; Clients <span id="tab-oauth-badge" class="pill-count hidden">0</span></button>
-            <button id="tab-tester" class="tab-btn ceremonial" role="tab" aria-selected="false" aria-controls="panel-tester" tabindex="-1" data-tab="tester" type="button">Endpoint Tester</button>
-            <button id="tab-diagnostics" class="tab-btn ceremonial" role="tab" aria-selected="false" aria-controls="panel-diagnostics" tabindex="-1" data-tab="diagnostics" type="button">Readiness &amp; Doctor <span id="tab-diagnostics-badge" class="pill-count hidden">0</span></button>
-          </nav>
         </div>
 
         <!-- TAB 1: Workers & Wire Log -->
-        <div id="panel-workers" class="tab-panel" role="tabpanel" aria-labelledby="tab-workers">
+        <div id="panel-workers" class="tab-panel hidden" role="tabpanel" aria-labelledby="tab-workers">
           <div class="section-block">
             <div class="section-head">
               <h3 class="ceremonial-label">DYNAMIC WORKER SLOTS</h3>
@@ -879,7 +888,8 @@
               <!-- Left Column: JSON Editor & Controls -->
               <div class="import-col-editor">
                 <p class="help-text mono">Paste a Claude Desktop or Cursor <code>{"mcpServers": {...}}</code> JSON object.</p>
-                <textarea id="import-json-input" class="textarea-field mono" rows="10" placeholder='{"mcpServers": {"my-server": {"command": "npx", "args": ["-y", "example-mcp"]}}}'></textarea>
+                <label class="sr-only" for="import-json-input">MCP servers JSON configuration</label>
+                <textarea id="import-json-input" class="textarea-field mono" rows="10" aria-label="MCP servers JSON configuration" placeholder='{"mcpServers": {"my-server": {"command": "npx", "args": ["-y", "example-mcp"]}}}'></textarea>
                 <div class="import-status-row mono">
                   <span id="import-json-status" class="import-json-status text-muted">Paste JSON to validate</span>
                   <span id="import-server-count" class="text-muted">0 servers detected</span>
@@ -1004,7 +1014,7 @@
               </div>
               <div class="form-group form-span-2">
                 <label class="field-label mono" for="srv-args">Arguments (one per line)</label>
-                <textarea id="srv-args" class="textarea-field mono" rows="3" placeholder="-y&#10;@wonderwhy-er/desktop-commander"></textarea>
+                <textarea id="srv-args" class="textarea-field mono" rows="3" aria-describedby="err-srv-args" placeholder="-y&#10;@wonderwhy-er/desktop-commander"></textarea>
                 <div id="err-srv-args" class="field-error hidden mono" role="alert"></div>
               </div>
               <div class="form-group">
@@ -1015,7 +1025,7 @@
               </div>
               <div class="form-group">
                 <label class="field-label mono" for="srv-description">Description (optional)</label>
-                <input id="srv-description" type="text" class="input-field mono" placeholder="Short description">
+                <input id="srv-description" type="text" class="input-field mono" placeholder="Short description" aria-describedby="err-srv-description">
                 <div id="err-srv-description" class="field-error hidden mono" role="alert"></div>
               </div>
               <div class="form-group">
@@ -1035,7 +1045,7 @@
               </div>
               <div class="form-group">
                 <label class="field-label mono" for="srv-session-isolation">Session Isolation</label>
-                <select id="srv-session-isolation" class="select-field mono">
+                <select id="srv-session-isolation" class="select-field mono" aria-describedby="err-srv-session-isolation">
                   <option value="shared">shared (pooled workers)</option>
                   <option value="exclusive">exclusive (1 worker per session)</option>
                 </select>
@@ -1048,12 +1058,12 @@
               </div>
               <div class="form-group">
                 <label class="field-label mono" for="srv-include-tools">Include Tools / Allowlist (globs, one per line)</label>
-                <textarea id="srv-include-tools" class="textarea-field mono" rows="2" placeholder="read_*&#10;list_*"></textarea>
+                <textarea id="srv-include-tools" class="textarea-field mono" rows="2" aria-describedby="err-srv-include-tools" placeholder="read_*&#10;list_*"></textarea>
                 <div id="err-srv-include-tools" class="field-error hidden mono" role="alert"></div>
               </div>
               <div class="form-group form-span-2">
                 <label class="field-label mono" for="srv-exclude-tools">Exclude Tools / Blocklist (globs, one per line)</label>
-                <textarea id="srv-exclude-tools" class="textarea-field mono" rows="2" placeholder="delete_*&#10;drop_*"></textarea>
+                <textarea id="srv-exclude-tools" class="textarea-field mono" rows="2" aria-describedby="err-srv-exclude-tools" placeholder="delete_*&#10;drop_*"></textarea>
                 <div id="err-srv-exclude-tools" class="field-error hidden mono" role="alert"></div>
               </div>
               <div class="form-group form-span-2">
@@ -1287,7 +1297,6 @@
           <div id="diag-groups-container" class="diag-groups-grid">
             <div class="empty-cell mono">Click "Run Diagnostics" to run all 15 setup readiness checks.</div>
           </div>
-        </div>
         </div>
       </section>
     </main>
