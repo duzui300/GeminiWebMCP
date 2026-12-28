@@ -158,6 +158,12 @@ class OAuthStore:
     def _cfg(self) -> config.ProxyConfig:
         return config.resolve_config(self._config)
 
+    def set_config(self, cfg: Optional[config.ProxyConfig]) -> None:
+        """Rebind this store's ProxyConfig and invalidate cached store state."""
+        with self.lock:
+            self._config = cfg
+            self.reset()
+
     def _set_cache(
         self,
         data: Optional[OAuthStoreDict],

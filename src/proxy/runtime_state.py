@@ -44,6 +44,19 @@ class ProxyRuntime:
         """Build a fully isolated ProxyRuntime from ``env`` without mutating globals."""
         return cls(config.ProxyConfig.from_env(env))
 
+    def reload_config(
+        self,
+        cfg: Optional[config.ProxyConfig] = None,
+        *,
+        env: Optional[Mapping[str, str]] = None,
+    ) -> config.ProxyConfig:
+        """Hot-reload this runtime's ProxyConfig and rebind rate_limiter and store."""
+        new_cfg = cfg if cfg is not None else config.ProxyConfig.from_env(env)
+        self.config = new_cfg
+        self.rate_limiter.set_config(new_cfg)
+        self.store.set_config(new_cfg)
+        return new_cfg
+
 
 def runtime_from_handler(handler: Optional[object]) -> Optional[ProxyRuntime]:
     """Return the ProxyRuntime attached to ``handler.server``, if any."""

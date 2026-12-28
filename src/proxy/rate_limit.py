@@ -44,6 +44,11 @@ class RateLimiter:
     def _cfg(self) -> config.ProxyConfig:
         return config.resolve_config(self._config)
 
+    def set_config(self, cfg: Optional[config.ProxyConfig]) -> None:
+        """Rebind this rate limiter's ProxyConfig while preserving existing buckets."""
+        with self.lock:
+            self._config = cfg
+
     def reset(self) -> None:
         """Clear all in-memory rate-limiting buckets."""
         with self.lock:

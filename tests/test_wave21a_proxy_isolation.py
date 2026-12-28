@@ -158,6 +158,124 @@ class Wave21AProxyRuntimeIsolationTests(unittest.TestCase):
         self.assertTrue(any("alpha-only-marker" in m for m in msgs_a))
         self.assertFalse(any("alpha-only-marker" in m for m in msgs_b))
 
+    def test_isolated_runtime_internal_reload_updates_rate_limiter_and_store(self) -> None:
+        # Populate store cache before reload.
+        dcr_payload = json.dumps({
+            "client_name": "ReloadClient",
+            "redirect_uris": ["https://gemini.google.com/cb"],
+        }).encode("utf-8")
+        st_pre, _, _ = _http_req(
+            self.port_a, "POST", "/oauth/register",
+            headers={"Host": "alpha.example.com", "Content-Type": "application/json"},
+            body=dcr_payload,
+        )
+        self.assertEqual(st_pre, 201)
+        self.assertIsNotNone(self.rt_a.store.cache)
+
+        # Write updated env file raising DCR limit from 2 -> 5 and changing public host.
+        (Path(self.conf_a) / "env").write_text(
+            "MCP_PUBLIC_HOST=alpha-reloaded.example.com\n"
+            "MCP_DCR_MAX_PER_WINDOW=5\n"
+            "MCP_DCR_GLOBAL_MAX_PER_WINDOW=5\n"
+            "MCP_TRUSTED_REDIRECT_HOSTS=gemini.google.com\n",
+            encoding="utf-8",
+        )
+        st_rel, _, raw_rel = _http_req(
+            self.port_a, "POST", "/internal/reload",
+            headers={
+                "Host": f"127.0.0.1:{self.port_a}",
+                "X-Bridge-Token": "tok_alpha_secret_123456",
+            },
+        )
+        self.assertEqual(st_rel, 200)
+        rel_body = json.loads(raw_rel)
+        self.assertTrue(rel_body["ok"])
+        self.assertTrue(rel_body["reloaded"])
+        self.assertEqual(rel_body["public_host"], "alpha-reloaded.example.com")
+
+        # Verify config, rate_limiter, and store all reference the reloaded ProxyConfig
+        # and that the store cache was invalidated on reload.
+        self.assertEqual(self.rt_a.config.dcr_max_per_window, 5)
+        self.assertIs(self.rt_a.rate_limiter._cfg(), self.rt_a.config)
+        self.assertEqual(self.rt_a.rate_limiter._cfg().dcr_max_per_window, 5)
+        self.assertIs(self.rt_a.store._cfg(), self.rt_a.config)
+        self.assertIsNone(self.rt_a.store.cache)
+
+        # 1 DCR already recorded before reload; 4 more must succeed (total 5) and 6th must 429.
+        statuses = [
+            _http_req(
+                self.port_a, "POST", "/oauth/register",
+                headers={"Host": "alpha-reloaded.example.com", "Content-Type": "application/json"},
+                body=dcr_payload,
+            )[0]
+            for _ in range(5)
+        ]
+        self.assertEqual(statuses, [201, 201, 201, 201, 429])
+
+        # Server B remains completely isolated on its original config and limits.
+        self.assertEqual(self.rt_b.config.public_host, "beta.example.com")
+        self.assertEqual(self.rt_b.rate_limiter._cfg().dcr_max_per_window, 2)
+
+    def test_runtime_reload_config_switches_store_path_and_resets_cache(self) -> None:
+        # Populate store cache from conf_a.
+        dcr_payload = json.dumps({
+            "client_name": "OldDirClient",
+            "redirect_uris": ["https://gemini.google.com/cb"],
+        }).encode("utf-8")
+        st_old, _, raw_old = _http_req(
+            self.port_a, "POST", "/oauth/register",
+            headers={"Host": "alpha.example.com", "Content-Type": "application/json"},
+            body=dcr_payload,
+        )
+        self.assertEqual(st_old, 201)
+        old_cid = json.loads(raw_old)["client_id"]
+        self.assertIsNotNone(self.rt_a.store.cache)
+
+        # Switch runtime A to a new conf_dir containing a distinct store.json.
+        with tempfile.TemporaryDirectory() as new_conf:
+            (Path(new_conf) / "bridge_token").write_text("tok_alpha_secret_123456", encoding="utf-8")
+            (Path(new_conf) / "store.json").write_text(
+                json.dumps({
+                    "clients": {
+                        "cid_from_new_dir": {
+                            "client_id": "cid_from_new_dir",
+                            "client_name": "NewDirClient",
+                            "redirect_uris": ["https://gemini.google.com/cb"],
+                            "created_at": 1000.0,
+                        }
+                    },
+                    "codes": {},
+                    "access": {},
+                    "refresh": {},
+                    "pending": {},
+                }),
+                encoding="utf-8",
+            )
+            reloaded = self.rt_a.reload_config(env={
+                "MCP_PROXY_CONF": new_conf,
+                "MCP_PUBLIC_HOST": "alpha2.example.com",
+                "MCP_DCR_MAX_PER_WINDOW": "4",
+                "MCP_DCR_GLOBAL_MAX_PER_WINDOW": "4",
+                "MCP_TRUSTED_REDIRECT_HOSTS": "gemini.google.com",
+            })
+            self.assertEqual(reloaded.store_file, os.path.join(new_conf, "store.json"))
+            self.assertIs(self.rt_a.store._cfg(), reloaded)
+            self.assertIs(self.rt_a.rate_limiter._cfg(), reloaded)
+            self.assertEqual(self.rt_a.rate_limiter._cfg().dcr_max_per_window, 4)
+            self.assertIsNone(self.rt_a.store.cache)
+
+            st_state, _, raw_state = _http_req(
+                self.port_a, "GET", "/internal/oauth/state",
+                headers={
+                    "Host": f"127.0.0.1:{self.port_a}",
+                    "X-Bridge-Token": "tok_alpha_secret_123456",
+                },
+            )
+            self.assertEqual(st_state, 200)
+            client_ids = {c["client_id"] for c in json.loads(raw_state)["clients"]}
+            self.assertIn("cid_from_new_dir", client_ids)
+            self.assertNotIn(old_cid, client_ids)
+
 
 class Wave21AApprovePkgTests(unittest.TestCase):
     """Direct unit tests for approve_pkg submodules, including locked store lookup."""

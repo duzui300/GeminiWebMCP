@@ -78,10 +78,10 @@ def handle_internal_reload(handler: ProxyHandlerProtocol) -> None:
         _, effective_env, _ = bootstrap_runtime_env(conf_dir, base_env=os.environ)
         rt = runtime_state.runtime_from_handler(handler)
         if rt is not None:
-            rt.config = config.ProxyConfig.from_env(effective_env)
-            pub_host = rt.config.public_host
-            pub_base_domain = rt.config.public_base_domain
-            agg_mode = rt.config.aggregate_mode
+            reloaded = rt.reload_config(env=effective_env)
+            pub_host = reloaded.public_host
+            pub_base_domain = reloaded.public_base_domain
+            agg_mode = reloaded.aggregate_mode
         else:
             values = config.reload_config(env=effective_env)
             pub_host = str(values.get("PUBLIC_HOST", ""))
