@@ -134,12 +134,17 @@ fi
 
 DEFAULT_CONF_DIR="$HOME/.config/mcp-auth-proxy"
 CONF_DIR="${CONF_DIR_ARG:-${MCP_PROXY_CONF:-$DEFAULT_CONF_DIR}}"
-if printf '%s' "$CONF_DIR" | "$PYTHON_BIN" -c 'import sys; s = sys.stdin.read(); raise SystemExit(1 if ("\n" in s or "\r" in s) else 0)'; then
-  :
-else
-  echo "Error: --conf-dir must not contain newline characters." >&2
-  exit 1
-fi
+CONF_DIR="$("$PYTHON_BIN" - "$CONF_DIR" <<'PY'
+import os
+import sys
+
+raw = sys.argv[1]
+if "\n" in raw or "\r" in raw:
+    sys.stderr.write("Error: --conf-dir must not contain newline characters.\n")
+    raise SystemExit(1)
+print(os.path.abspath(os.path.expanduser(raw)), end="")
+PY
+)"
 SERVICE_DIR="$HOME/services/mcp-auth-proxy"
 UNIT_DIR="$HOME/.config/systemd/user"
 ENV_FILE="$CONF_DIR/env"
@@ -356,7 +361,7 @@ if [ "$NODE_REQUIREMENT" = "require" ] || [ "$NODE_REQUIREMENT" = "warn_registry
     if [ "$NODE_REQUIREMENT" = "warn_registry" ]; then
       echo "Warning: ${msg} Continuing because ${REGISTRY_FILE} exists." >&2
     else
-      echo "Error: ${msg} Install Node.js 20+, or pass --child-cmd for a non-Node MCP server." >&2
+      echo "Error: ${msg} Install Node.js 20+, or pass --child-cmd (or set MCP_CHILD_CMD) for a non-Node MCP server." >&2
       exit 1
     fi
   fi
@@ -435,11 +440,21 @@ if [ -f "$REGISTRY_FILE" ]; then
 fi
 
 # 4. Safely merge/update <CONF_DIR>/env (mode 0600) without sourcing it
-"$PYTHON_BIN" - "$ENV_FILE" "$PUBLIC_HOST" "$CONF_DIR" "$BRIDGE_PORT_ARG" "$PROXY_PORT_ARG" "$ADMIN_PORT_ARG" "$CHILD_CMD_SET" "$CHILD_CMD_ARG" <<'PY'
+"$PYTHON_BIN" - "$ENV_FILE" "$PUBLIC_HOST" "$CONF_DIR" "$BRIDGE_PORT_ARG" "$PROXY_PORT_ARG" "$ADMIN_PORT_ARG" "$CHILD_CMD_SET" "$CHILD_CMD_ARG" "${MCP_CHILD_CMD:-}" <<'PY'
 import os
 import sys
 
-env_path, public_host, conf_dir, bridge_port, proxy_port, admin_port, child_cmd_set, child_cmd = sys.argv[1:9]
+(
+    env_path,
+    public_host,
+    conf_dir,
+    bridge_port,
+    proxy_port,
+    admin_port,
+    child_cmd_set,
+    child_cmd_arg,
+    child_cmd_env,
+) = sys.argv[1:10]
 
 updates = {
     "MCP_PUBLIC_HOST": public_host,
@@ -453,7 +468,9 @@ if proxy_port:
 if admin_port:
     updates["MCP_ADMIN_PORT"] = admin_port
 if child_cmd_set == "1":
-    updates["MCP_CHILD_CMD"] = child_cmd
+    updates["MCP_CHILD_CMD"] = child_cmd_arg
+elif child_cmd_env.strip():
+    updates["MCP_CHILD_CMD"] = child_cmd_env.strip()
 
 def format_value(val):
     if val == "" or any(ch.isspace() or ch in '#"\'\\$' for ch in val):
