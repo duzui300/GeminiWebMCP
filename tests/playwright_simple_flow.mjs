@@ -343,6 +343,40 @@ async function main() {
       const status = document.getElementById("settings-status");
       return status && status.textContent.includes("hot-reloaded");
     }, null, { timeout: 10000 });
+
+    // 5b. Reload with persisted Advanced mode must keep Workers active and Home hidden.
+    assert(
+      await page.evaluate(() => window.localStorage.getItem("astrolabe_mode")) === "advanced",
+      "Expected astrolabe_mode=advanced to be persisted in localStorage"
+    );
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await page.waitForSelector("#app-shell:not(.hidden)");
+    await page.waitForSelector("#advanced-console:not(.hidden)");
+    const reloadedAdvancedState = await page.evaluate(() => {
+      const adv = document.getElementById("advanced-console");
+      const tabHome = document.getElementById("tab-home");
+      const tabWorkers = document.getElementById("tab-workers");
+      const panelHome = document.getElementById("panel-home");
+      const panelWorkers = document.getElementById("panel-workers");
+      return {
+        advancedHidden: !adv || adv.classList.contains("hidden"),
+        tabHomeActive: Boolean(tabHome && tabHome.classList.contains("active")),
+        tabHomeSelected: tabHome ? tabHome.getAttribute("aria-selected") : null,
+        tabWorkersActive: Boolean(tabWorkers && tabWorkers.classList.contains("active")),
+        tabWorkersSelected: tabWorkers ? tabWorkers.getAttribute("aria-selected") : null,
+        panelHomeHidden: Boolean(panelHome && panelHome.classList.contains("hidden")),
+        panelWorkersHidden: Boolean(panelWorkers && panelWorkers.classList.contains("hidden")),
+      };
+    });
+    assert(!reloadedAdvancedState.advancedHidden, `Advanced console hidden after reload: ${JSON.stringify(reloadedAdvancedState)}`);
+    assert(!reloadedAdvancedState.tabHomeActive && reloadedAdvancedState.tabHomeSelected === "false", `Home tab remained active after reload: ${JSON.stringify(reloadedAdvancedState)}`);
+    assert(reloadedAdvancedState.tabWorkersActive && reloadedAdvancedState.tabWorkersSelected === "true", `Workers tab not active after reload: ${JSON.stringify(reloadedAdvancedState)}`);
+    assert(reloadedAdvancedState.panelHomeHidden, `Home panel remained visible after reload: ${JSON.stringify(reloadedAdvancedState)}`);
+    assert(!reloadedAdvancedState.panelWorkersHidden, `Workers panel remained hidden after reload: ${JSON.stringify(reloadedAdvancedState)}`);
+    assert(await page.isVisible("#panel-workers"), "Workers panel must be visible after advanced reload");
+    assert(!(await page.isVisible("#panel-home")), "Home panel must not be visible after advanced reload");
+    assert(await page.isVisible(".pane-left") && await page.isVisible("#astrolabe-svg"), "Astrolabe shell must remain visible after advanced reload");
+
     await page.click("#advanced-simple-toggle-btn");
     await page.waitForSelector("#panel-home:not(.hidden)");
     await page.waitForSelector("#simple-workspace:not(.hidden)");

@@ -21,7 +21,7 @@ import { initUnifiedSettingsListeners, loadUnifiedSettings } from "./simple_sett
 let simpleInitialized = false;
 let tabActivator = null;
 
-function applySimpleMode({ activateDefaultTab = true } = {}) {
+function applySimpleMode({ activateDefaultTab = true, syncInitialTab = false } = {}) {
   const advancedEl = $("advanced-console");
   const isSimple = state.simpleMode !== false;
   if (advancedEl) advancedEl.classList.toggle("hidden", isSimple);
@@ -36,8 +36,9 @@ function applySimpleMode({ activateDefaultTab = true } = {}) {
   if (activateDefaultTab && typeof tabActivator === "function") {
     if (isSimple) {
       tabActivator("home");
-    } else if (state.activeTab === "home") {
-      tabActivator("workers");
+    } else if (syncInitialTab || state.activeTab === "home") {
+      const targetTab = state.activeTab && state.activeTab !== "home" ? state.activeTab : "workers";
+      tabActivator(targetTab);
     }
   }
   if (typeof updateTabBarOverflow === "function") {
@@ -74,7 +75,7 @@ export function initSimpleMode({ activateTab = null } = {}) {
   }
   setState("simpleMode", stored !== "advanced");
   initUnifiedSettingsListeners();
-  applySimpleMode({ activateDefaultTab: true });
+  applySimpleMode({ activateDefaultTab: true, syncInitialTab: true });
   window.addEventListener("astrolabe:settings-updated", () => refreshSimpleHome());
 
   const modeToggle = $("mode-toggle-btn");

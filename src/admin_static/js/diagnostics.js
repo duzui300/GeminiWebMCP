@@ -12,27 +12,48 @@ const DEFAULT_CATEGORIES = [
   { id: "public_exposure", label: "Public Exposure" },
 ];
 
-const COMMAND_PREFIX_RE = /^(?:python3?|py|node|npx|uvx|npm|chmod|chown|curl|tailscale|systemctl|launchctl|cloudflared|caddy|nginx|export|set|mcp-auth-proxy|\.\/|\/)/i;
+const URL_RE = /^[a-z][a-z0-9+.-]*:\/\//i;
+const KNOWN_CLI_RE = /^(?:python3?|py|node|npx|uvx|npm|chmod|chown|curl|tailscale|systemctl|launchctl|cloudflared|caddy|nginx|export|mcp-auth-proxy|icacls|powershell(?:\.exe)?|pwsh|docker|git|pip3?|bash|sh|sudo|lsof|ss|netstat)\s+\S/i;
+const POWERSHELL_CMDLET_RE = /^[A-Z][a-z]+-[A-Z][A-Za-z0-9]+\s+\S/;
+const CHMOD_CHOWN_RE = /^(?:chmod|chown)\s+/i;
+const CHMOD_CHOWN_COMPLETE_RE = /^(?:chmod|chown)\s+\S+\s+\S/i;
+const SEQUENTIAL_CONNECTOR_RE = /^\s*(?:,|;|&&|\band(?:\s+then)?\b|\bthen\b)(?:\s+(?:and|then|run|execute))*\s*$/i;
 
 function isLikelyCommand(candidate) {
   const s = String(candidate || "").trim();
-  if (!s) return false;
-  if (/\s/.test(s) || s.includes("/") || s.includes("\\")) return true;
-  if (COMMAND_PREFIX_RE.test(s)) return true;
-  if (/^[A-Z0-9_]+=\S+/.test(s)) return true;
-  return false;
+  if (!s || !/\s/.test(s)) return false;
+  if (URL_RE.test(s)) return false;
+  if (CHMOD_CHOWN_RE.test(s)) {
+    return CHMOD_CHOWN_COMPLETE_RE.test(s);
+  }
+  return KNOWN_CLI_RE.test(s) || POWERSHELL_CMDLET_RE.test(s);
 }
 
 export function extractCopyableCommand(remediation) {
   const text = String(remediation || "").trim();
   if (!text) return "";
-  const matches = Array.from(text.matchAll(/`([^`]+)`/g)).map((m) => m[1].trim()).filter(Boolean);
-  if (matches.length > 0) {
-    const cmds = matches.filter(isLikelyCommand);
-    return cmds.join(" && ");
+  const rawMatches = Array.from(text.matchAll(/`([^`]+)`/g));
+  if (rawMatches.length > 0) {
+    const cmds = [];
+    for (const m of rawMatches) {
+      const cmd = m[1].trim();
+      if (isLikelyCommand(cmd)) {
+        cmds.push({ cmd, start: m.index, end: m.index + m[0].length });
+      }
+    }
+    if (cmds.length === 0) return "";
+    const selected = [cmds[0].cmd];
+    for (let i = 1; i < cmds.length; i += 1) {
+      const between = text.slice(cmds[i - 1].end, cmds[i].start);
+      if (SEQUENTIAL_CONNECTOR_RE.test(between)) {
+        selected.push(cmds[i].cmd);
+      } else {
+        break;
+      }
+    }
+    return selected.join(" && ");
   }
-  const looksLikeSentence = /[.!?]$/.test(text) && !COMMAND_PREFIX_RE.test(text);
-  if (!looksLikeSentence && COMMAND_PREFIX_RE.test(text)) {
+  if (!/[.!?]$/.test(text) && isLikelyCommand(text)) {
     return text;
   }
   return "";

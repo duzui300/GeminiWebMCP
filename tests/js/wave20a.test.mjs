@@ -14,6 +14,7 @@ import { reconcileWorkerRunes } from "../../src/admin_static/js/astrolabe_runes.
 import { syncAstrolabeUnifiedStatus } from "../../src/admin_static/js/astrolabe.js";
 import { renderBundlesList } from "../../src/admin_static/js/bundles.js";
 import { dismissToast } from "../../src/admin_static/js/ui_helpers.js";
+import { initSimpleMode } from "../../src/admin_static/js/simple.js";
 import { setState, getState, resetSessionState } from "../../src/admin_static/js/state.js";
 
 function makeClassList(initial = []) {
@@ -217,15 +218,110 @@ test("wave20a: normalizeBaseDomain and getEffectiveBaseDomain strip schemes, pat
   assert.equal(getEffectiveBaseDomain(), "sub.example.org");
 });
 
-test("wave20a: diagnostics extractCopyableCommand handles multi-command prose and plain commands", () => {
-  const res1 = extractCopyableCommand("Start the server with `python3 src/bridge.py` or `python3 src/server.py`.");
-  assert.equal(res1, "python3 src/bridge.py && python3 src/server.py");
+test("wave20a: diagnostics extractCopyableCommand filters URLs, paths, vars, and alternatives across doctor_pkg remediations", () => {
+  // Representative doctor_pkg strings with URLs, bare paths, variable names, and incomplete commands
+  assert.equal(
+    extractCopyableCommand("Verify `tailscale funnel status` forwards to `http://127.0.0.1:8021`."),
+    "tailscale funnel status"
+  );
+  assert.equal(
+    extractCopyableCommand("Set `MCP_PUBLIC_HOST` in `~/.config/mcp-auth-proxy/env`."),
+    ""
+  );
+  assert.equal(
+    extractCopyableCommand("Verify port 8030 is serving `src/admin.py`."),
+    ""
+  );
+  assert.equal(
+    extractCopyableCommand("Install npm/npx alongside Node.js >= 20 and ensure `npx` is on PATH."),
+    ""
+  );
+  assert.equal(
+    extractCopyableCommand(
+      "Run `chmod 700 /tmp/conf` and `chmod 600` on secret/config files (owner_code, bridge_token)."
+    ),
+    "chmod 700 /tmp/conf"
+  );
+  assert.equal(
+    extractCopyableCommand(
+      "Set MCP_PUBLIC_HOST to a bare hostname without scheme, path, or whitespace (e.g. my-box.tailnet.ts.net)."
+    ),
+    ""
+  );
+  assert.equal(
+    extractCopyableCommand(
+      "Inspect with `systemctl --user status gemini-web-mcp-bridge.service gemini-web-mcp-proxy.service gemini-web-mcp-admin.service`."
+    ),
+    "systemctl --user status gemini-web-mcp-bridge.service gemini-web-mcp-proxy.service gemini-web-mcp-admin.service"
+  );
+  assert.equal(
+    extractCopyableCommand("Inspect with `launchctl list | grep com.mcp` and check service logs."),
+    "launchctl list | grep com.mcp"
+  );
+  assert.equal(
+    extractCopyableCommand(
+      "Inspect Task Scheduler or run `Get-ScheduledTask -TaskName DesktopCommanderBridge,McpAuthProxy,McpAdminGui`."
+    ),
+    "Get-ScheduledTask -TaskName DesktopCommanderBridge,McpAuthProxy,McpAdminGui"
+  );
+  assert.equal(
+    extractCopyableCommand(
+      'Harden NTFS ACLs with `icacls "/conf" /inheritance:r /grant:r "%USERNAME%:(OI)(CI)F"` and remove broad local principals.'
+    ),
+    'icacls "/conf" /inheritance:r /grant:r "%USERNAME%:(OI)(CI)F"'
+  );
 
-  const res2 = extractCopyableCommand("python3 src/admin.py --port 8021");
-  assert.equal(res2, "python3 src/admin.py --port 8021");
+  // Alternatives ("or") must NOT be joined with &&
+  assert.equal(
+    extractCopyableCommand("Start the server with `python3 src/bridge.py` or `python3 src/server.py`."),
+    "python3 src/bridge.py"
+  );
 
-  const res3 = extractCopyableCommand("Configure your firewall to allow HTTPS traffic.");
-  assert.equal(res3, "");
+  // Explicit sequential commands ("and" / "and then") ARE joined with &&
+  assert.equal(
+    extractCopyableCommand("Run `chmod 700 /tmp/conf` and `chmod 600 /tmp/conf/owner_code`."),
+    "chmod 700 /tmp/conf && chmod 600 /tmp/conf/owner_code"
+  );
+  assert.equal(
+    extractCopyableCommand("Run `python3 src/bridge.py` and then `python3 src/server.py`."),
+    "python3 src/bridge.py && python3 src/server.py"
+  );
+
+  // Plain command vs plain prose
+  assert.equal(
+    extractCopyableCommand("python3 src/admin.py --port 8021"),
+    "python3 src/admin.py --port 8021"
+  );
+  assert.equal(
+    extractCopyableCommand("Configure your firewall to allow HTTPS traffic."),
+    ""
+  );
+});
+
+test("wave20a: initSimpleMode with persisted advanced mode synchronizes initial tab activator to workers", () => {
+  resetSessionState();
+  const advConsole = makeFakeEl("div", "advanced-console");
+  advConsole.classList.add("hidden");
+  const modeToggle = makeFakeEl("button", "mode-toggle-btn");
+  const env = installFakeDom({
+    "advanced-console": advConsole,
+    "mode-toggle-btn": modeToggle,
+  });
+  globalThis.window.localStorage = {
+    getItem: (k) => (k === "astrolabe_mode" ? "advanced" : null),
+    setItem: () => {},
+  };
+  globalThis.window.addEventListener = () => {};
+  globalThis.window.requestAnimationFrame = () => {};
+  try {
+    const activated = [];
+    initSimpleMode({ activateTab: (tab) => activated.push(tab) });
+    assert.equal(getState("simpleMode"), false);
+    assert.equal(advConsole.classList.contains("hidden"), false);
+    assert.deepEqual(activated, ["workers"]);
+  } finally {
+    env.restore();
+  }
 });
 
 test("wave20a: tester buildStarterArgsFromSchema handles unions, array types, const, allOf, and implicit objects", () => {
