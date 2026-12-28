@@ -714,6 +714,14 @@ class Wave12AProxyOAuthHardeningTests(unittest.TestCase):
         self.assertTrue(security._valid_authorize_origin(
             _fake([("Host", "primary.example.com"), ("Origin", "https://primary.example.com")])
         ))
+        # Opaque-origin POSTs (some browsers/webviews) are allowed to reach owner/CSRF checks;
+        # GET with Origin: null stays rejected.
+        f_post_null = _fake([("Host", "primary.example.com"), ("Origin", "null")])
+        f_post_null.command = "POST"
+        self.assertTrue(security._valid_authorize_origin(f_post_null))
+        f_get_null = _fake([("Host", "primary.example.com"), ("Origin", "null")])
+        f_get_null.command = "GET"
+        self.assertFalse(security._valid_authorize_origin(f_get_null))
         # Loopback Host rejects cross-port loopback Origin, accepts matching-port loopback Origin
         self.assertFalse(security._valid_authorize_origin(
             _fake([("Host", "127.0.0.1:8020"), ("Origin", "http://127.0.0.1:9999")])
@@ -872,6 +880,53 @@ class Wave12AProxyOAuthHardeningTests(unittest.TestCase):
             rec_browser = store._load_store_readonly()["pending"][req2]
         self.assertEqual(rec_browser.get("decided_via"), "browser_owner_code")
         self.assertIsInstance(rec_browser.get("decided_at"), float)
+
+    def test_null_origin_authorize_post_still_requires_owner_approval(self) -> None:
+        cli = self._dcr()
+        verifier = "wave12a_null_origin_verifier_0123456789"
+        chal = _s256(verifier)
+        params = {
+            "response_type": "code",
+            "client_id": cli["client_id"],
+            "redirect_uri": "https://gemini.google.com/cb",
+            "scope": "mcp:read mcp:write",
+            "code_challenge": chal,
+            "code_challenge_method": "S256",
+            "state": "st_null_origin",
+        }
+        st, _, page = self._req(
+            "GET", "/oauth/authorize?" + urllib.parse.urlencode(params),
+            headers={"Host": "primary.example.com"},
+        )
+        self.assertEqual(st, 200)
+        html = page.decode("utf-8")
+        req_id = re.search(r'name="request_id"\s+value="([^"]+)"', html).group(1)
+        csrf = re.search(r'name="csrf_token"\s+value="([^"]+)"', html).group(1)
+        form = {
+            "request_id": req_id, "csrf_token": csrf,
+            "client_id": cli["client_id"], "redirect_uri": "https://gemini.google.com/cb",
+            "state": "st_null_origin", "scope": "mcp:read mcp:write",
+            "code_challenge": chal, "code_challenge_method": "S256",
+            "resource": "https://primary.example.com/mcp", "owner_code": "wrong",
+        }
+        st_bad, _, raw_bad = self._req(
+            "POST", "/oauth/authorize",
+            headers={"Host": "primary.example.com", "Origin": "null",
+                     "Content-Type": "application/x-www-form-urlencoded"},
+            body=urllib.parse.urlencode(form).encode("utf-8"),
+        )
+        self.assertEqual(st_bad, 403)
+        self.assertEqual(json.loads(raw_bad).get("error"), "access_denied")
+        form["owner_code"] = self.owner_code
+        st_ok, hdrs_ok, _ = self._req(
+            "POST", "/oauth/authorize",
+            headers={"Host": "primary.example.com", "Origin": "null",
+                     "Content-Type": "application/x-www-form-urlencoded"},
+            body=urllib.parse.urlencode(form).encode("utf-8"),
+        )
+        self.assertEqual(st_ok, 302)
+        self.assertIn("code=", hdrs_ok.get("location", ""))
+
 
     def test_unknown_cached_client_auto_restores_and_fallback_hints_reregistration(self) -> None:
         verifier = "wave12a_restore_verifier_0123456789abcdef"

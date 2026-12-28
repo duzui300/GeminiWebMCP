@@ -9,6 +9,7 @@ import json
 from typing import Any, Dict, Optional, Sequence, Tuple
 
 from common.http_body import validate_body_framing as _common_validate_body_framing
+from common.types import AdminHandlerProtocol
 
 from . import auth as admin_auth
 from .config import MAX_REQUEST_BODY_BYTES
@@ -150,7 +151,7 @@ _ADMIN_ERROR_META: Dict[str, Tuple[str, str, bool]] = {
     ),
     "confirmation_required": (
         "Explicit confirmation is required for this action.",
-        "Set confirm_tool_call to true and retry.",
+        "Confirm the action with the required confirmation flag and retry.",
         False,
     ),
     "invalid_mode": (
@@ -182,6 +183,26 @@ _ADMIN_ERROR_META: Dict[str, Tuple[str, str, bool]] = {
         "No enabled default server is available.",
         "Enable at least one server in the registry.",
         False,
+    ),
+    "bridge_unreachable": (
+        "Local MCP Bridge is unreachable.",
+        "Ensure src/bridge.py is running on the configured bridge port and retry.",
+        True,
+    ),
+    "bridge_auth_error": (
+        "Authentication to the local MCP Bridge failed.",
+        "Verify MCP_BRIDGE_TOKEN or bridge_token parity between Bridge and Admin (check Readiness & Doctor).",
+        False,
+    ),
+    "bridge_reload_config_error": (
+        "Local MCP Bridge rejected the registry configuration during reload.",
+        "Validate mcp_servers.json (e.g. python3 src/registry.py validate) and fix configuration errors before retrying.",
+        False,
+    ),
+    "bridge_reload_failed": (
+        "Local MCP Bridge failed to reload configuration.",
+        "Check Bridge logs in Workers & Wire Log and retry.",
+        True,
     ),
     "proxy_auth_error": (
         "Authentication to the local Auth Proxy failed.",
@@ -245,7 +266,11 @@ def _enrich_admin_error(status: int, payload: Any) -> Any:
         default_retryable = status >= 500 or status == 429
     out = dict(payload)
     if not isinstance(out.get("detail"), str) or not out["detail"].strip():
-        out["detail"] = default_detail
+        err_desc = out.get("error_description")
+        if isinstance(err_desc, str) and err_desc.strip():
+            out["detail"] = err_desc.strip()
+        else:
+            out["detail"] = default_detail
     if not isinstance(out.get("hint"), str) or not out["hint"].strip():
         out["hint"] = default_hint
     if "retryable" not in out or out["retryable"] is None:
@@ -254,7 +279,7 @@ def _enrich_admin_error(status: int, payload: Any) -> Any:
 
 
 def send_json_error(
-    handler: Any,
+    handler: AdminHandlerProtocol,
     code: int,
     message: Optional[str] = None,
     explain: Optional[str] = None,
@@ -307,7 +332,7 @@ def validate_body_framing(
     return length, err
 
 
-def prepare_connection_for_response(handler: Any, status: int) -> None:
+def prepare_connection_for_response(handler: AdminHandlerProtocol, status: int) -> None:
     """Prevent HTTP/1.1 keep-alive desync when a request body has not been consumed."""
     if getattr(handler, "_body_consumed", False):
         return
@@ -329,7 +354,7 @@ def prepare_connection_for_response(handler: Any, status: int) -> None:
             handler.close_connection = True
 
 
-def read_json_body(handler: Any) -> Tuple[Optional[Any], Optional[Tuple[int, str]]]:
+def read_json_body(handler: AdminHandlerProtocol) -> Tuple[Optional[Any], Optional[Tuple[int, str]]]:
     """Read and parse a strictly framed JSON request body from an AdminRequestHandler."""
     length, framing_err = handler._validate_body_framing()
     if framing_err is not None or length is None:
@@ -350,7 +375,7 @@ def read_json_body(handler: Any) -> Tuple[Optional[Any], Optional[Tuple[int, str
 
 
 def send_bytes_response(
-    handler: Any,
+    handler: AdminHandlerProtocol,
     status: int,
     body: bytes,
     content_type: str,

@@ -42,6 +42,33 @@ def _validate_issue_request(
     return norm, None
 
 
+def _replay_existing_approval(
+    data: Dict[str, Any],
+    rec: Optional[Dict[str, Any]],
+    now: float,
+    via: str,
+) -> Optional[Tuple[int, Dict[str, Any], str]]:
+    """Return existing approved redirect_url idempotently if its code is still unexpired."""
+    if rec is None or rec.get("status") != "approved" or not rec.get("redirect_url"):
+        return None
+    existing_url = str(rec["redirect_url"])
+    code_q = urllib.parse.parse_qs(urllib.parse.urlsplit(existing_url).query).get("code", [""])[0]
+    code_rec = data.get("codes", {}).get(code_q)
+    if not isinstance(code_rec, dict) or float(code_rec.get("exp", 0)) < now:
+        return 400, {
+            "error": "invalid_request",
+            "error_description": "authorization code has expired",
+        }, ""
+    rec["expires_at"] = max(float(rec.get("expires_at", 0)), now + config.CSRF_TTL)
+    decided_via = str(rec.get("decided_via") or via)
+    return 200, {
+        "ok": True,
+        "status": "approved",
+        "redirect_url": existing_url,
+        "decided_via": decided_via,
+    }, existing_url
+
+
 def issue_code_for_pending(
     data: Dict[str, Any],
     rec: Optional[Dict[str, Any]],
@@ -55,15 +82,18 @@ def issue_code_for_pending(
     route: Any,
     via: str,
 ) -> Tuple[int, Dict[str, Any], str]:
-    """Issue a PKCE-bound authorization code, mark the pending record approved, return redirect URL."""
+    """Issue a PKCE-bound authorization code, extend pending expiry, return redirect URL."""
     norm, err = _validate_issue_request(
         data, client_id, redirect_uri, challenge, method, norm_scope, route
     )
     if err is not None:
         return err[0], err[1], ""
+    now = time.time()
+    replayed = _replay_existing_approval(data, rec, now, via)
+    if replayed is not None:
+        return replayed
     new_id = config.resolve_attr("_new_id", store._new_id)
     code = new_id("mcp_code", 24)
-    now = time.time()
     code_rec: Dict[str, Any] = {
         "client_id": client_id,
         "redirect_uri": redirect_uri,
@@ -89,6 +119,7 @@ def issue_code_for_pending(
         rec["redirect_url"] = redirect_url
         rec["decided_via"] = via
         rec["decided_at"] = now
+        rec["expires_at"] = max(float(rec.get("expires_at", 0)), now + config.CSRF_TTL)
     return 200, {
         "ok": True,
         "status": "approved",

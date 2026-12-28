@@ -7,13 +7,14 @@ from __future__ import annotations
 import csv
 import io
 import json
+import os
 import subprocess
 import sys
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from common.child_cmd import which_executable as _which_executable
 from common.net import is_loopback_host
-from common.win_acl import _decode_process_output
+from common.win_acl import decode_process_output as _decode_process_output
 
 from .metadata import (
     DEFAULT_ADMIN_HOST,
@@ -39,7 +40,17 @@ from .probes import (
     http_get_local,
 )
 
-# schtasks /FO CSV reports the state column in the OS display language.
+# Locale-neutral Windows Task Scheduler TASK_STATE numeric codes (MSFT_ScheduledTask).
+_WINDOWS_PS_STATE_LABELS: Dict[int, str] = {
+    0: "Unknown",
+    1: "Disabled",
+    2: "Queued",
+    3: "Ready",
+    4: "Running",
+}
+_WINDOWS_PS_HEALTHY_CODES = frozenset({3, 4})
+
+# Fallback schtasks /FO CSV display-language state tokens (when PowerShell is unavailable).
 _WINDOWS_TASK_READY_STATES = frozenset({
     "running",
     "ready",
@@ -327,224 +338,18 @@ def check_service_manager_status(
     run_fn: Any = None,
 ) -> CheckResult:
     """Read-only check of OS service manager status for the 3 official GeminiWebMCP services."""
+    from . import service_managers
+
     plat = (platform_name or sys.platform).lower()
     lookup = which_fn or _which_executable
     runner = run_fn or subprocess.run
 
     if plat.startswith("linux"):
-        ctl = lookup("systemctl")
-        if not ctl:
-            return CheckResult(
-                id="service_manager_status",
-                status="skip",
-                message="systemctl not found on PATH; skipping systemd user service check.",
-            )
-        try:
-            proc = runner(
-                [
-                    ctl,
-                    "--user",
-                    "show",
-                    "--property=Id,LoadState,ActiveState,SubState",
-                    *_LINUX_SYSTEMD_SERVICES,
-                ],
-                capture_output=True,
-                timeout=5,
-                check=False,
-            )
-        except (OSError, subprocess.SubprocessError) as exc:
-            return CheckResult(
-                id="service_manager_status",
-                status="skip",
-                message=f"Could not query systemd user services: {exc}.",
-            )
-        systemd_out = _decode_process_output(getattr(proc, "stdout", None))
-        if proc.returncode != 0 and not systemd_out.strip():
-            return CheckResult(
-                id="service_manager_status",
-                status="skip",
-                message="systemd --user session unavailable; skipping service manager check.",
-            )
-
-        units: List[Dict[str, str]] = []
-        current: Dict[str, str] = {}
-        for line in systemd_out.splitlines():
-            s = line.strip()
-            if not s:
-                if current:
-                    units.append(current)
-                    current = {}
-                continue
-            if "=" in s:
-                k, v = s.split("=", 1)
-                current[k.strip()] = v.strip()
-        if current:
-            units.append(current)
-
-        installed = [u for u in units if u.get("LoadState", "not-found") != "not-found"]
-        if not installed:
-            return CheckResult(
-                id="service_manager_status",
-                status="skip",
-                message="No GeminiWebMCP systemd user services installed.",
-            )
-        active = [u.get("Id", "?") for u in installed if u.get("ActiveState") == "active"]
-        inactive = [
-            f"{u.get('Id', '?')} ({u.get('ActiveState', '?')}/{u.get('SubState', '?')})"
-            for u in installed
-            if u.get("ActiveState") != "active"
-        ]
-        if inactive:
-            return CheckResult(
-                id="service_manager_status",
-                status="warn",
-                message=(
-                    f"systemd user services: {len(active)}/{len(installed)} active; "
-                    f"inactive: {', '.join(inactive)}."
-                ),
-                remediation="Inspect with `systemctl --user status gemini-web-mcp-bridge.service gemini-web-mcp-proxy.service gemini-web-mcp-admin.service`.",
-            )
-        return CheckResult(
-            id="service_manager_status",
-            status="pass",
-            message=f"All {len(installed)} installed systemd user service(s) are active ({', '.join(active)}).",
-        )
-
+        return service_managers.check_linux_systemd(lookup=lookup, runner=runner)
     if plat == "darwin":
-        ctl = lookup("launchctl")
-        if not ctl:
-            return CheckResult(
-                id="service_manager_status",
-                status="skip",
-                message="launchctl not found on PATH; skipping launchd service check.",
-            )
-        try:
-            proc = runner(
-                [ctl, "list"],
-                capture_output=True,
-                timeout=5,
-                check=False,
-            )
-        except (OSError, subprocess.SubprocessError) as exc:
-            return CheckResult(
-                id="service_manager_status",
-                status="skip",
-                message=f"Could not query launchctl: {exc}.",
-            )
-        if proc.returncode != 0:
-            return CheckResult(
-                id="service_manager_status",
-                status="skip",
-                message=f"`launchctl list` exited with code {proc.returncode}; skipping launchd check.",
-            )
-        launchctl_out = _decode_process_output(getattr(proc, "stdout", None))
-        found: Dict[str, Tuple[str, str]] = {}
-        label_set = set(_MACOS_LAUNCHD_LABELS)
-        for line in launchctl_out.splitlines():
-            parts = line.strip().split()
-            if len(parts) >= 3 and parts[2] in label_set:
-                found[parts[2]] = (parts[0], parts[1])
-        if not found:
-            return CheckResult(
-                id="service_manager_status",
-                status="skip",
-                message="No GeminiWebMCP launchd agents loaded.",
-            )
-        running: List[str] = []
-        not_running: List[str] = []
-        for label in _MACOS_LAUNCHD_LABELS:
-            if label not in found:
-                continue
-            pid_str, exit_code = found[label]
-            if pid_str.isdigit():
-                running.append(f"{label} (pid={pid_str})")
-            else:
-                not_running.append(f"{label} (exit={exit_code})")
-        if not_running:
-            return CheckResult(
-                id="service_manager_status",
-                status="warn",
-                message=(
-                    f"launchd agents: {len(running)}/{len(found)} running; "
-                    f"stopped: {', '.join(not_running)}."
-                ),
-                remediation="Inspect with `launchctl list | grep com.mcp` and check service logs.",
-            )
-        return CheckResult(
-            id="service_manager_status",
-            status="pass",
-            message=f"All {len(found)} loaded launchd agent(s) are running ({', '.join(running)}).",
-        )
-
+        return service_managers.check_macos_launchd(lookup=lookup, runner=runner)
     if plat.startswith("win") or plat == "nt":
-        ctl = lookup("schtasks")
-        if not ctl:
-            return CheckResult(
-                id="service_manager_status",
-                status="skip",
-                message="schtasks not found on PATH; skipping Windows Scheduled Tasks check.",
-            )
-        try:
-            proc = runner(
-                [ctl, "/Query", "/FO", "CSV", "/NH"],
-                capture_output=True,
-                timeout=5,
-                check=False,
-            )
-        except (OSError, subprocess.SubprocessError) as exc:
-            return CheckResult(
-                id="service_manager_status",
-                status="skip",
-                message=f"Could not query Windows Scheduled Tasks: {exc}.",
-            )
-        if proc.returncode != 0:
-            return CheckResult(
-                id="service_manager_status",
-                status="skip",
-                message=f"`schtasks /Query` exited with code {proc.returncode}; skipping task check.",
-            )
-        schtasks_out = _decode_process_output(getattr(proc, "stdout", None))
-        task_set = set(_WINDOWS_SCHTASKS_NAMES)
-        found_tasks: Dict[str, str] = {}
-        reader = csv.reader(io.StringIO(schtasks_out))
-        for row in reader:
-            if len(row) < 3:
-                continue
-            tname = row[0].strip().lstrip("\\")
-            if tname in task_set:
-                found_tasks[tname] = row[2].strip()
-        if not found_tasks:
-            return CheckResult(
-                id="service_manager_status",
-                status="skip",
-                message="No GeminiWebMCP Windows Scheduled Tasks found.",
-            )
-        healthy_tasks: List[str] = []
-        warn_tasks: List[str] = []
-        for tname in _WINDOWS_SCHTASKS_NAMES:
-            if tname not in found_tasks:
-                continue
-            tstatus = found_tasks[tname]
-            if tstatus.strip().lower() in _WINDOWS_TASK_READY_STATES:
-                healthy_tasks.append(f"{tname} ({tstatus})")
-            else:
-                warn_tasks.append(f"{tname} ({tstatus})")
-        if warn_tasks:
-            return CheckResult(
-                id="service_manager_status",
-                status="warn",
-                message=(
-                    f"Windows Scheduled Tasks: {len(healthy_tasks)}/{len(found_tasks)} ready/running; "
-                    f"issues: {', '.join(warn_tasks)}."
-                ),
-                remediation="Inspect Task Scheduler or run `schtasks /Query /TN DesktopCommanderBridge`.",
-            )
-        return CheckResult(
-            id="service_manager_status",
-            status="pass",
-            message=f"All {len(found_tasks)} Windows Scheduled Task(s) healthy ({', '.join(healthy_tasks)}).",
-        )
-
+        return service_managers.check_windows_scheduled_tasks(lookup=lookup, runner=runner)
     return CheckResult(
         id="service_manager_status",
         status="skip",

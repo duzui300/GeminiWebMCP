@@ -5,19 +5,32 @@ Python 3.9+ standard library only.
 from __future__ import annotations
 
 import json
+import os
 import time
 import urllib.parse
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, Optional, Tuple
 
-from . import config, oauth_approval, routing, security, store, target_binding
+from common.envfile import bootstrap_runtime_env
+from common.oauth_store import (
+    revoke_all_tokens_in_store,
+    revoke_client_in_store,
+    revoke_token_by_id_in_store,
+)
+from common.types import ProxyHandlerProtocol
+
+from . import config, oauth_approval, routing, runtime_state, security, store, target_binding
 
 
-def handle_internal(handler: Any, parsed: urllib.parse.ParseResult) -> None:
+def handle_internal(handler: ProxyHandlerProtocol, parsed: urllib.parse.ParseResult) -> None:
     """Authenticate and dispatch /internal/* admin endpoints."""
     rejected = security._check_internal_admin_request(handler)
     if rejected is not None:
         return security._send_json(handler, rejected[0], rejected[1])
     parts = [urllib.parse.unquote(p) for p in parsed.path.split("/") if p]
+    if parts == ["internal", "reload"]:
+        if handler.command != "POST":
+            return security._send_json(handler, 405, {"error": "method_not_allowed"})
+        return handle_internal_reload(handler)
     if parts == ["internal", "logs"]:
         if handler.command != "GET":
             return security._send_json(handler, 405, {"error": "method_not_allowed"})
@@ -55,7 +68,41 @@ def handle_internal(handler: Any, parsed: urllib.parse.ParseResult) -> None:
     return security._send_json(handler, 404, {"error": "not_found"})
 
 
-def handle_internal_logs(handler: Any, parsed: urllib.parse.ParseResult) -> None:
+def handle_internal_reload(handler: ProxyHandlerProtocol) -> None:
+    """Re-read the unified env file and hot-reload proxy configuration globals."""
+    cfg = runtime_state.config_for(handler)
+    conf_dir = cfg.conf_dir.strip()
+    if not conf_dir:
+        return security._send_json(handler, 400, {"error": "conf_dir_unset"})
+    try:
+        _, effective_env, _ = bootstrap_runtime_env(conf_dir, base_env=os.environ)
+        rt = runtime_state.runtime_from_handler(handler)
+        if rt is not None:
+            reloaded = rt.reload_config(env=effective_env)
+            pub_host = reloaded.public_host
+            pub_base_domain = reloaded.public_base_domain
+            agg_mode = reloaded.aggregate_mode
+        else:
+            values = config.reload_config(env=effective_env)
+            pub_host = str(values.get("PUBLIC_HOST", ""))
+            pub_base_domain = str(values.get("PUBLIC_BASE_DOMAIN", ""))
+            agg_mode = str(values.get("AGGREGATE_MODE", ""))
+    except (ValueError, OSError) as exc:
+        return security._send_json(handler, 400, {"error": "reload_failed", "detail": str(exc)})
+    security._log(
+        f"{handler.address_string()} reloaded proxy config public_host={pub_host}",
+        log_buffer=runtime_state.log_buffer_for(handler),
+    )
+    return security._send_json(handler, 200, {
+        "ok": True,
+        "reloaded": True,
+        "public_host": pub_host,
+        "public_base_domain": pub_base_domain,
+        "aggregate_mode": agg_mode,
+    })
+
+
+def handle_internal_logs(handler: ProxyHandlerProtocol, parsed: urllib.parse.ParseResult) -> None:
     """Return cursor-paginated sanitized log ring entries."""
     q = urllib.parse.parse_qs(parsed.query)
     raw_after = (q.get("after") or ["0"])[0].strip()
@@ -68,22 +115,39 @@ def handle_internal_logs(handler: Any, parsed: urllib.parse.ParseResult) -> None
     if after < 0 or limit < 1:
         return security._send_json(handler, 400, {"error": "invalid_request"})
     limit = min(limit, config.LOG_RING_MAX_ENTRIES)
-    return security._send_json(handler, 200, security._get_log_entries(after=after, limit=limit))
+    return security._send_json(
+        handler,
+        200,
+        security._get_log_entries(
+            after=after,
+            limit=limit,
+            log_buffer=runtime_state.log_buffer_for(handler),
+        ),
+    )
 
 
-def handle_internal_oauth_state(handler: Any) -> None:
+def handle_internal_oauth_state(handler: ProxyHandlerProtocol) -> None:
     """Return sanitized OAuth pending requests, clients, and active tokens."""
-    with store._lock:
-        data = store._load_store_readonly()
-        state = store.build_sanitized_oauth_state(data)
+    cfg = runtime_state.config_for(handler)
+    oauth_store = runtime_state.store_for(handler)
+    with oauth_store.lock:
+        data = oauth_store.load_readonly()
+        state = store.build_sanitized_oauth_state(
+            data,
+            refresh_ttl=cfg.refresh_ttl,
+            default_resource=cfg.resource_url,
+        )
     return security._send_json(handler, 200, state)
 
 
 def _approve_pending_record(
     data: Dict[str, Any],
     request_id: str,
+    *,
+    cfg: Optional[config.ProxyConfig] = None,
 ) -> Tuple[int, Dict[str, Any], str, str]:
     """Validate and approve a pending record inside the store lock."""
+    active = config.resolve_config(cfg)
     rec = data.get("pending", {}).get(request_id)
     if rec is None or rec.get("expires_at", 0) < time.time():
         return 404, {"error": "not_found", "error_description": "pending request not found or expired"}, "", ""
@@ -91,7 +155,9 @@ def _approve_pending_record(
         return 409, {"error": "invalid_state", "error_description": f"request already {rec.get('status')}"}, "", ""
     client_id = str(rec.get("client_id", ""))
     redirect_uri = str(rec.get("redirect_uri", ""))
-    route = routing._resolve_target_resource(store._record_resource(rec))
+    route = routing._resolve_target_resource(
+        store._record_resource(rec, default_resource=active.resource_url), cfg=active
+    )
     if route is None or not target_binding.record_matches_route(rec, route):
         return 400, {"error": "invalid_target"}, "", ""
     norm_scope = routing._normalize_scope(
@@ -116,27 +182,39 @@ def _approve_pending_record(
     return status, payload, client_id, redirect_uri
 
 
-def handle_internal_oauth_pending_approve(handler: Any, request_id: str) -> None:
+def handle_internal_oauth_pending_approve(
+    handler: ProxyHandlerProtocol,
+    request_id: str,
+) -> None:
     """Approve a pending OAuth authorization request from the admin backend."""
-    with store._lock, store.store_file_lock():
-        data = store._load_store()
+    cfg = runtime_state.config_for(handler)
+    oauth_store = runtime_state.store_for(handler)
+    with oauth_store.lock, oauth_store.file_lock():
+        data = oauth_store.load()
         store._purge_expired(data)
-        status, payload, client_id, redirect_uri = _approve_pending_record(data, request_id)
+        status, payload, client_id, redirect_uri = _approve_pending_record(
+            data, request_id, cfg=cfg  # type: ignore[arg-type]
+        )
         if status != 200:
             return security._send_json(handler, status, payload)
-        store._save_store(data)
+        oauth_store.save(data)
     security._log(
         f"{handler.address_string()} approved client={client_id} "
         f"redirect_host={routing._redirect_host(redirect_uri)} "
-        f"via=internal_admin request_id={request_id}"
+        f"via=internal_admin request_id={request_id}",
+        log_buffer=runtime_state.log_buffer_for(handler),
     )
     return security._send_json(handler, 200, payload)
 
 
-def handle_internal_oauth_pending_deny(handler: Any, request_id: str) -> None:
+def handle_internal_oauth_pending_deny(
+    handler: ProxyHandlerProtocol,
+    request_id: str,
+) -> None:
     """Deny a pending OAuth authorization request."""
-    with store._lock, store.store_file_lock():
-        data = store._load_store()
+    oauth_store = runtime_state.store_for(handler)
+    with oauth_store.lock, oauth_store.file_lock():
+        data = oauth_store.load()
         store._purge_expired(data)
         rec = data.get("pending", {}).get(request_id)
         if rec is None or rec.get("expires_at", 0) < time.time():
@@ -149,31 +227,40 @@ def handle_internal_oauth_pending_deny(handler: Any, request_id: str) -> None:
                 "error": "invalid_state",
                 "error_description": f"request already {rec.get('status')}",
             })
-        rec["status"] = "denied"
-        rec["redirect_url"] = None
-        rec["expires_at"] = max(float(rec.get("expires_at", 0)), time.time() + config.CSRF_TTL)
-        client_id = rec.get("client_id", "")
-        store._save_store(data)
+        rec_raw: Dict[str, Any] = rec  # type: ignore[assignment]
+        rec_raw["status"] = "denied"
+        rec_raw["redirect_url"] = None
+        rec_raw["expires_at"] = max(float(rec_raw.get("expires_at", 0)), time.time() + config.CSRF_TTL)
+        client_id = rec_raw.get("client_id", "")
+        oauth_store.save(data)
     security._log(
         f"{handler.address_string()} denied client={client_id} "
-        f"via=internal_admin request_id={request_id}"
+        f"via=internal_admin request_id={request_id}",
+        log_buffer=runtime_state.log_buffer_for(handler),
     )
     return security._send_json(handler, 200, {"ok": True, "status": "denied"})
 
 
-def handle_internal_oauth_client_revoke(handler: Any, client_id: str) -> None:
+def handle_internal_oauth_client_revoke(
+    handler: ProxyHandlerProtocol,
+    client_id: str,
+) -> None:
     """Revoke a registered OAuth client and cascade-delete its tokens/codes/pending."""
-    with store._lock, store.store_file_lock():
-        data = store._load_store()
+    oauth_store = runtime_state.store_for(handler)
+    with oauth_store.lock, oauth_store.file_lock():
+        data = oauth_store.load()
         store._purge_expired(data)
-        counts = store.revoke_client_in_store(data, client_id)
+        counts = revoke_client_in_store(data, client_id)  # type: ignore[arg-type]
         if counts is None:
             return security._send_json(handler, 404, {
                 "error": "not_found",
                 "error_description": "client not found",
             })
-        store._save_store(data)
-    security._log(f"{handler.address_string()} revoked client={client_id} via=internal_admin")
+        oauth_store.save(data)
+    security._log(
+        f"{handler.address_string()} revoked client={client_id} via=internal_admin",
+        log_buffer=runtime_state.log_buffer_for(handler),
+    )
     return security._send_json(handler, 200, {
         "ok": True,
         "client_id": client_id,
@@ -181,9 +268,12 @@ def handle_internal_oauth_client_revoke(handler: Any, client_id: str) -> None:
     })
 
 
-def handle_internal_oauth_tokens_revoke(handler: Any) -> None:
+def handle_internal_oauth_tokens_revoke(handler: ProxyHandlerProtocol) -> None:
     """Revoke all tokens or a single token by hashed token_id."""
-    raw, err = handler._body(max_bytes=int(config.get_setting("FORM_MAX_BYTES")))
+    cfg = runtime_state.config_for(handler)
+    oauth_store = runtime_state.store_for(handler)
+    log_buf = runtime_state.log_buffer_for(handler)
+    raw, err = handler._body(max_bytes=cfg.form_max_bytes)
     if raw is None:
         err_code = "too_large" if err == 413 else ("request_timeout" if err == 408 else "invalid_request")
         return security._send_json(handler, err, {"error": err_code})
@@ -194,13 +284,14 @@ def handle_internal_oauth_tokens_revoke(handler: Any) -> None:
     if not isinstance(req, dict):
         return security._send_json(handler, 400, {"error": "invalid_request"})
     if req.get("all") is True:
-        with store._lock, store.store_file_lock():
-            data = store._load_store()
-            counts = store.revoke_all_tokens_in_store(data)
-            store._save_store(data)
+        with oauth_store.lock, oauth_store.file_lock():
+            data = oauth_store.load()
+            counts = revoke_all_tokens_in_store(data)  # type: ignore[arg-type]
+            oauth_store.save(data)
         security._log(
             f"{handler.address_string()} revoked all tokens via=internal_admin "
-            f"codes={counts['codes']} access={counts['access']} refresh={counts['refresh']}"
+            f"codes={counts['codes']} access={counts['access']} refresh={counts['refresh']}",
+            log_buffer=log_buf,
         )
         return security._send_json(handler, 200, {
             "ok": True, "revoked_all": True, "revoked": counts,
@@ -209,19 +300,20 @@ def handle_internal_oauth_tokens_revoke(handler: Any) -> None:
     if not isinstance(target_id, str) or not target_id.strip():
         return security._send_json(handler, 400, {"error": "invalid_request"})
     target_id = target_id.strip()
-    with store._lock, store.store_file_lock():
-        data = store._load_store()
+    with oauth_store.lock, oauth_store.file_lock():
+        data = oauth_store.load()
         store._purge_expired(data)
-        found_type = store.revoke_token_by_id_in_store(data, target_id)
+        found_type = revoke_token_by_id_in_store(data, target_id)  # type: ignore[arg-type]
         if found_type is None:
             return security._send_json(handler, 404, {
                 "error": "not_found",
                 "error_description": "token not found",
             })
-        store._save_store(data)
+        oauth_store.save(data)
     security._log(
         f"{handler.address_string()} revoked token_id={target_id} "
-        f"type={found_type} via=internal_admin"
+        f"type={found_type} via=internal_admin",
+        log_buffer=log_buf,
     )
     return security._send_json(handler, 200, {
         "ok": True, "token_id": target_id, "type": found_type,

@@ -29,6 +29,7 @@ SAFE_ENV_FILE_KEYS: FrozenSet[str] = frozenset({
     "MCP_UPSTREAM_PORT",
     "MCP_UPSTREAM_PATH",
     "MCP_UPSTREAM_TIMEOUT",
+    "MCP_UPSTREAM_SSE_TIMEOUT",
     "MCP_RPC_TIMEOUT",
     "MCP_ADMIN_HOST",
     "MCP_ADMIN_PORT",
@@ -52,6 +53,7 @@ SAFE_ENV_FILE_KEYS: FrozenSet[str] = frozenset({
     "MCP_CLIENT_TIMEOUT",
     "MCP_BRIDGE_CLIENT_TIMEOUT",
     "MCP_MAX_BODY_BYTES",
+    "MCP_FORM_MAX_BYTES",
     "MCP_MAX_STDIO_LINE_BYTES",
     "MCP_MAX_BATCH_SIZE",
     "MCP_PROTOCOL_VERSION",
@@ -62,16 +64,27 @@ SAFE_ENV_FILE_KEYS: FrozenSet[str] = frozenset({
     "MCP_TRUSTED_REDIRECT_HOSTS",
     "MCP_ACCESS_TTL",
     "MCP_REFRESH_TTL",
-    "MCP_CODE_TTL",
-    "MCP_DCR_RATE_LIMIT",
-    "MCP_DCR_RATE_WINDOW",
-    "MCP_AUTH_FAIL_LIMIT",
+    "MCP_REFRESH_ROTATE",
+    "MCP_OWNER_COOKIE_TTL",
+    "MCP_MAX_PENDING_REQUESTS",
+    "MCP_MAX_ACCESS_PER_CLIENT",
+    "MCP_MAX_REFRESH_PER_CLIENT",
+    "MCP_AUTHORIZE_MAX_QUERY_LEN",
+    "MCP_AUTHORIZE_MAX_STATE_LEN",
+    "MCP_DCR_WINDOW",
+    "MCP_DCR_MAX_PER_WINDOW",
+    "MCP_DCR_GLOBAL_MAX_PER_WINDOW",
+    "MCP_DCR_MAX_CLIENTS",
+    "MCP_DCR_MAX_REDIRECT_URIS",
+    "MCP_DCR_MAX_REDIRECT_URI_LEN",
+    "MCP_AUTH_FAIL_MAX",
     "MCP_AUTH_FAIL_WINDOW",
-    "MCP_ALLOW_UNTRUSTED_REDIRECTS",
+    "MCP_AUTH_FAIL_DELAY",
 })
 
 _EXPORT_PREFIX_RE = re.compile(r"\Aexport[ \t]+")
 _DOUBLE_QUOTE_UNESCAPE_RE = re.compile(r'\\(["\\])')
+_TRIVIAL_NON_SECRET_VAL_RE = re.compile(r"\A(?:\d+(?:\.\d+)?|true|false|yes|no|on|off)\Z", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -155,7 +168,8 @@ def parse_env_file(
             safe[key] = val
         elif val:
             secret_keys.add(key)
-            secret_vals.add(val)
+            if not _TRIVIAL_NON_SECRET_VAL_RE.match(val):
+                secret_vals.add(val)
 
     return ParsedEnvFile(
         path=path,

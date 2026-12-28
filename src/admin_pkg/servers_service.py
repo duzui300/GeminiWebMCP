@@ -6,6 +6,7 @@ import threading
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 import registry as mcp_registry
+from common.types import ApiErrorItem
 from common.aggregate import resolve_aggregate_mode as _resolve_aggregate_mode
 
 from .bundles_service import (
@@ -54,10 +55,11 @@ def list_servers(
     proxy_port: int,
     public_host: str,
     public_base_domain: str = "",
+    env: Optional[Mapping[str, str]] = None,
 ) -> Tuple[int, Dict[str, Any]]:
     """List all configured MCP servers, bundles, and Gemini Web connect metadata."""
     try:
-        snap = load_registry_snapshot(registry_path)
+        snap = load_registry_snapshot(registry_path, env=env)
     except mcp_registry.RegistryError as exc:
         return 500, {"error": "registry_error", "detail": str(exc)}
     servers = [
@@ -84,7 +86,7 @@ def list_servers(
     clean_host = str(public_host or "").strip().lower().rstrip(".")
     clean_base = str(public_base_domain or "").strip().lower().rstrip(".")
     enabled_count = len(snap.list_enabled_servers())
-    agg = _resolve_aggregate_mode(snap.aggregate_mode, enabled_count=enabled_count)
+    agg = _resolve_aggregate_mode(snap.aggregate_mode, enabled_count=enabled_count, env=env)
     return 200, {
         "default_server": snap.default_server,
         "synthetic": snap.synthetic,
@@ -104,11 +106,66 @@ def list_servers(
     }
 
 
+def _extract_preflight_env(body: Mapping[str, Any]) -> Dict[str, Any]:
+    """Extract non-masked env values from a request body for preflight validation."""
+    if isinstance(body.get("env_entries"), list):
+        out: Dict[str, Any] = {}
+        for entry in body["env_entries"]:
+            if not isinstance(entry, dict):
+                continue
+            k = str(entry.get("key") or "").strip()
+            v = entry.get("value")
+            if k and isinstance(v, str) and not entry.get("keep"):
+                out[k] = v
+        return out
+    if isinstance(body.get("env"), dict):
+        return {str(k): v for k, v in body["env"].items() if isinstance(v, str)}
+    return {}
+
+
+def _validate_candidate_in_registry(
+    body: Mapping[str, Any],
+    snap: Optional[mcp_registry.RegistrySnapshot],
+    server_id: str,
+    spec_dict: Mapping[str, Any],
+    registry_path: str,
+    errors: List[ApiErrorItem],
+) -> None:
+    servers_map: Dict[str, Mapping[str, Any]] = (
+        {sid: sp.to_dict() for sid, sp in snap.servers.items()} if snap else {}
+    )
+    servers_map[server_id] = spec_dict
+    default_server = snap.default_server if snap else server_id
+    if body.get("is_default") is True and spec_dict.get("enabled", True):
+        default_server = server_id
+    elif default_server not in servers_map:
+        default_server = server_id
+    payload = _build_registry_payload(snap, servers_map=servers_map, default_server=default_server)
+    try:
+        mcp_registry.validate_registry_data(payload, source_path=registry_path)
+    except mcp_registry.RegistryValidationError as exc:
+        errors.extend(parse_validation_errors(exc, default_server_id=server_id))
+
+
+def _run_server_preflight(
+    body: Mapping[str, Any], server_id: Optional[str], raw_id: Any
+) -> List[Dict[str, Any]]:
+    raw_cmd = body.get("command") if isinstance(body.get("command"), str) else None
+    raw_cwd = body.get("cwd") if isinstance(body.get("cwd"), str) else None
+    return mcp_registry.preflight_server_spec(
+        server_id or str(raw_id or "server"),
+        raw_cmd,
+        cwd=raw_cwd,
+        env=_extract_preflight_env(body),
+    )
+
+
 def validate_server(
     body: Any,
     *,
     registry_path: str,
     registry_lock: threading.RLock,
+    env: Optional[Mapping[str, str]] = None,
 ) -> Tuple[int, Dict[str, Any]]:
     """Run schema + preflight checks for a single server payload without writing to disk."""
     if not isinstance(body, dict):
@@ -117,7 +174,7 @@ def validate_server(
 
     raw_id = body.get("id")
     is_edit = bool(body.get("is_edit", False))
-    errors: List[Dict[str, Any]] = []
+    errors: List[ApiErrorItem] = []
     server_id: Optional[str] = None
     try:
         server_id = mcp_registry.validate_server_id(raw_id, field="id")
@@ -126,24 +183,16 @@ def validate_server(
 
     with registry_lock:
         try:
-            snap = load_registry_snapshot(registry_path)
+            snap = load_registry_snapshot(registry_path, env=env)
         except mcp_registry.RegistryError:
             snap = None
 
-    existing_spec: Optional[mcp_registry.ServerSpec] = None
-    existing_env: Dict[str, str] = {}
-    if snap is not None and server_id and server_id in snap.servers:
-        existing_spec = snap.servers[server_id]
-        existing_env = dict(existing_spec.env)
-        if not is_edit and not snap.synthetic:
-            errors.append(
-                _make_error_item(
-                    "id",
-                    f"Server '{server_id}' already exists",
-                    server_id=server_id,
-                    code="already_exists",
-                )
-            )
+    existing_spec = snap.servers.get(server_id) if (snap is not None and server_id) else None
+    existing_env = dict(existing_spec.env) if existing_spec is not None else {}
+    if existing_spec is not None and not is_edit and snap is not None and not snap.synthetic:
+        errors.append(
+            _make_error_item("id", f"Server '{server_id}' already exists", server_id=server_id, code="already_exists")
+        )
 
     spec_dict, payload_errs = extract_server_payload_detailed(
         body,
@@ -152,46 +201,10 @@ def validate_server(
         server_id=server_id,
     )
     errors.extend(payload_errs)
+    warnings = _run_server_preflight(body, server_id, raw_id)
 
-    # Run preflight checks on command/cwd/env (even if some schema fields failed)
-    raw_cmd = body.get("command") if isinstance(body.get("command"), str) else None
-    raw_cwd = body.get("cwd") if isinstance(body.get("cwd"), str) else None
-    preflight_env: Dict[str, Any] = {}
-    if isinstance(body.get("env_entries"), list):
-        for entry in body["env_entries"]:
-            if isinstance(entry, dict):
-                k = str(entry.get("key") or "").strip()
-                v = entry.get("value")
-                if k and isinstance(v, str) and not entry.get("keep"):
-                    preflight_env[k] = v
-    elif isinstance(body.get("env"), dict):
-        preflight_env = {str(k): v for k, v in body["env"].items() if isinstance(v, str)}
-
-    warnings = mcp_registry.preflight_server_spec(
-        server_id or str(raw_id or "server"),
-        raw_cmd,
-        cwd=raw_cwd,
-        env=preflight_env,
-    )
-
-    # Run full registry schema validation in memory if basic checks passed
     if not errors and spec_dict is not None and server_id is not None:
-        servers_map: Dict[str, Mapping[str, Any]] = {sid: sp.to_dict() for sid, sp in snap.servers.items()} if snap else {}
-        servers_map[server_id] = spec_dict
-        default_server = snap.default_server if snap else server_id
-        if body.get("is_default") is True and spec_dict.get("enabled", True):
-            default_server = server_id
-        elif default_server not in servers_map:
-            default_server = server_id
-        payload = _build_registry_payload(
-            snap,
-            servers_map=servers_map,
-            default_server=default_server,
-        )
-        try:
-            mcp_registry.validate_registry_data(payload, source_path=registry_path)
-        except mcp_registry.RegistryValidationError as exc:
-            errors.extend(parse_validation_errors(exc, default_server_id=server_id))
+        _validate_candidate_in_registry(body, snap, server_id, spec_dict, registry_path, errors)
 
     valid = len(errors) == 0
     return 200, {
@@ -212,6 +225,7 @@ def create_server(
     public_host: str,
     public_base_domain: str = "",
     bridge_caller: BridgeCaller,
+    env: Optional[Mapping[str, str]] = None,
 ) -> Tuple[int, Dict[str, Any]]:
     """Create a new MCP server entry and trigger Bridge reload."""
     if not isinstance(body, dict):
@@ -229,7 +243,7 @@ def create_server(
 
     with registry_lock:
         try:
-            snap = load_registry_snapshot(registry_path)
+            snap = load_registry_snapshot(registry_path, env=env)
         except mcp_registry.RegistryError as exc:
             return _registry_error_response(exc)
         servers_map: Dict[str, Mapping[str, Any]] = {sid: sp.to_dict() for sid, sp in snap.servers.items()}
@@ -288,6 +302,7 @@ def update_server(
     public_host: str,
     public_base_domain: str = "",
     bridge_caller: BridgeCaller,
+    env: Optional[Mapping[str, str]] = None,
 ) -> Tuple[int, Dict[str, Any]]:
     """Update an existing MCP server entry while preserving masked env vars."""
     try:
@@ -300,7 +315,7 @@ def update_server(
 
     with registry_lock:
         try:
-            snap = load_registry_snapshot(registry_path)
+            snap = load_registry_snapshot(registry_path, env=env)
         except mcp_registry.RegistryError as exc:
             return _registry_error_response(exc)
         if server_id not in snap.servers:
@@ -356,11 +371,12 @@ def delete_server(
     registry_path: str,
     registry_lock: threading.RLock,
     bridge_caller: BridgeCaller,
+    env: Optional[Mapping[str, str]] = None,
 ) -> Tuple[int, Dict[str, Any]]:
     """Delete an MCP server entry if at least one enabled server remains."""
     with registry_lock:
         try:
-            snap = load_registry_snapshot(registry_path)
+            snap = load_registry_snapshot(registry_path, env=env)
         except mcp_registry.RegistryError as exc:
             return _registry_error_response(exc)
         if server_id not in snap.servers:

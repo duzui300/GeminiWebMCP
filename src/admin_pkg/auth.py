@@ -92,14 +92,19 @@ def verify_session_cookie(
     if len(parts) != 2:
         return None
     body, sig_b64 = parts
+    try:
+        body_bytes = body.encode("ascii")
+        sig_bytes = sig_b64.encode("ascii")
+    except UnicodeEncodeError:
+        return None
     expected_sig = _b64u_encode(
         hmac.new(
             cookie_secret.encode("utf-8"),
-            body.encode("ascii"),
+            body_bytes,
             hashlib.sha256,
         ).digest()
     )
-    if not hmac.compare_digest(sig_b64, expected_sig):
+    if not hmac.compare_digest(sig_bytes, expected_sig.encode("ascii")):
         return None
     try:
         payload = json.loads(_b64u_decode(body).decode("utf-8"))
@@ -171,7 +176,10 @@ def verify_csrf_token(session: Mapping[str, Any], csrf_header: Optional[str]) ->
     expected = session.get("csrf")
     if not csrf_hdr or not isinstance(expected, str) or not expected:
         return False
-    return hmac.compare_digest(csrf_hdr, expected)
+    try:
+        return hmac.compare_digest(csrf_hdr.encode("utf-8"), expected.encode("utf-8"))
+    except (TypeError, UnicodeEncodeError):
+        return False
 
 
 def authenticate_request(

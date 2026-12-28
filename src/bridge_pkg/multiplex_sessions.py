@@ -152,6 +152,7 @@ class MultiplexSessionManager:
                 "client_params": dict(client_params) if isinstance(client_params, dict) else None,
                 "child_bindings": {},
                 "child_proxies": {},
+                "child_workers": {},
                 "stream_workers": {},
                 "resource_routes": {},
                 "resource_templates": [],
@@ -197,6 +198,7 @@ class MultiplexSessionManager:
                 return
             s["child_bindings"].pop(server_id, None)
             s["child_proxies"].pop(server_id, None)
+            s["child_workers"].pop(server_id, None)
             worker_to_end = s["stream_workers"].pop(server_id, None)
             self._end_worker_stream_safe(worker_to_end)
 
@@ -216,9 +218,14 @@ class MultiplexSessionManager:
                 return False
             s["child_bindings"][server_id] = (child_sid, worker_id)
             s["child_proxies"][server_id] = proxy
+            if worker is not None:
+                s["child_workers"][server_id] = worker
             if s["queues"] and worker is not None:
-                s["stream_workers"][server_id] = worker
-                worker.begin_stream()
+                prev_worker = s["stream_workers"].get(server_id)
+                if prev_worker is not worker:
+                    self._end_worker_stream_safe(prev_worker)
+                    s["stream_workers"][server_id] = worker
+                    worker.begin_stream()
         return True
 
     def record_resource_routes(self, sid: str, uris: Iterable[str], server_id: str) -> None:
@@ -265,11 +272,13 @@ class MultiplexSessionManager:
             s = self._sessions.get(sid)
             if s is None:
                 return None
-            templates = list(s["resource_templates"])
+            templates: List[Tuple[str, str, re.Pattern[str], int]] = list(s["resource_templates"])
         best: Optional[Tuple[int, str]] = None
-        for srv_id, _, pat, lit_len in templates:
+        for srv_id, tpl, pat, lit_len in templates:
             if allowed is not None and srv_id not in allowed:
                 continue
+            if tpl == uri:
+                return srv_id
             if pat.match(uri):
                 if best is None or lit_len > best[0]:
                     best = (lit_len, srv_id)
@@ -322,7 +331,7 @@ class MultiplexSessionManager:
         registry: Any = None,
     ) -> bool:
         evicted: Optional[QueueLike] = None
-        bound_snapshot: List[Tuple[str, int]] = []
+        bound_snapshot: List[Tuple[str, str, int]] = []
         with self._lock:
             s = self._sessions.get(sid)
             if s is None or s["route_key"] != route_key:
@@ -333,7 +342,10 @@ class MultiplexSessionManager:
                 evicted = s["queues"].pop(0)
             s["queues"].append(q)
             if was_empty and registry is not None:
-                bound_snapshot = [(srv_id, wid) for srv_id, (_, wid) in s["child_bindings"].items()]
+                bound_snapshot = [
+                    (srv_id, child_sid, wid)
+                    for srv_id, (child_sid, wid) in s["child_bindings"].items()
+                ]
         if evicted is not None:
             SessionManager._push_sentinel(evicted)
         if bound_snapshot and registry is not None:
@@ -343,10 +355,10 @@ class MultiplexSessionManager:
     def _attach_stream_workers(
         self,
         sid: str,
-        bound_snapshot: List[Tuple[str, int]],
+        bound_snapshot: List[Tuple[str, str, int]],
         registry: Any,
     ) -> None:
-        for srv_id, wid in bound_snapshot:
+        for srv_id, child_sid, wid in bound_snapshot:
             entry = registry.get_existing(srv_id)
             if entry is None:
                 continue
@@ -355,9 +367,17 @@ class MultiplexSessionManager:
                 s = self._sessions.get(sid)
                 if s is None or not s["queues"]:
                     break
-                if srv_id not in s["stream_workers"]:
-                    s["stream_workers"][srv_id] = worker
-                    worker.begin_stream()
+                if s["child_bindings"].get(srv_id) != (child_sid, wid):
+                    continue
+                recorded_worker = s["child_workers"].get(srv_id)
+                if recorded_worker is not None and recorded_worker is not worker:
+                    continue
+                prev_worker = s["stream_workers"].get(srv_id)
+                if prev_worker is worker:
+                    continue
+                self._end_worker_stream_safe(prev_worker)
+                s["stream_workers"][srv_id] = worker
+                worker.begin_stream()
 
     def remove_sse_queue(self, sid: str, q: QueueLike) -> None:
         with self._lock:
@@ -417,21 +437,14 @@ class MultiplexSessionManager:
             if srv_id in targets:
                 child_sid, _ = s["child_bindings"].pop(srv_id)
                 proxy = s["child_proxies"].pop(srv_id, None)
+                s["child_workers"].pop(srv_id, None)
                 worker = s["stream_workers"].pop(srv_id, None)
                 cls._end_worker_stream_safe(worker)
                 detached.append((srv_id, child_sid, proxy, None))
-        s["resource_routes"] = {
-            u: sid for u, sid in s["resource_routes"].items() if sid not in targets
-        }
-        s["resource_templates"] = [
-            t for t in s["resource_templates"] if t[0] not in targets
-        ]
-        s["tool_owners"] = {
-            name: pair for name, pair in s["tool_owners"].items() if pair[0] not in targets
-        }
-        s["prompt_owners"] = {
-            name: pair for name, pair in s["prompt_owners"].items() if pair[0] not in targets
-        }
+        s["resource_routes"] = {u: sid for u, sid in s["resource_routes"].items() if sid not in targets}
+        s["resource_templates"] = [t for t in s["resource_templates"] if t[0] not in targets]
+        s["tool_owners"] = {name: pair for name, pair in s["tool_owners"].items() if pair[0] not in targets}
+        s["prompt_owners"] = {name: pair for name, pair in s["prompt_owners"].items() if pair[0] not in targets}
 
     @staticmethod
     def _finalize_detached(
@@ -455,6 +468,76 @@ class MultiplexSessionManager:
                 child_sessions.remove_sse_queue(child_sid, proxy)
             child_sessions.delete(child_sid)
 
+    @staticmethod
+    def _build_list_changed_notifs(
+        *,
+        struct_changed: bool,
+        tools_changed: bool,
+    ) -> List[Dict[str, Any]]:
+        if struct_changed:
+            return [
+                {"jsonrpc": "2.0", "method": "notifications/tools/list_changed"},
+                {"jsonrpc": "2.0", "method": "notifications/resources/list_changed"},
+                {"jsonrpc": "2.0", "method": "notifications/prompts/list_changed"},
+            ]
+        if tools_changed:
+            return [{"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}]
+        return []
+
+    def _reconcile_one_session_locked(
+        self,
+        sid: str,
+        s: Dict[str, Any],
+        *,
+        removed_set: Set[str],
+        active_bundles: Mapping[str, BundlePoolConfig],
+        enabled_servers: Set[str],
+        aggregate_active: bool,
+        inv_servers: Set[str],
+        inv_bundles: Set[str],
+        chg_servers: Set[str],
+        tf_servers: Set[str],
+        chg_bundles: Set[str],
+        tf_bundles: Set[str],
+        detached: List[Tuple[str, str, Optional[_ForwardingSSEQueue], Any]],
+        closed_sessions: List[Dict[str, Any]],
+        closed_queues: List[QueueLike],
+        notifs_to_send: List[Tuple[List[QueueLike], List[Dict[str, Any]]]],
+    ) -> None:
+        rkey = s["route_key"]
+        if rkey == "__aggregate__":
+            allowed = enabled_servers if aggregate_active else set()
+        elif rkey in active_bundles:
+            allowed = set(active_bundles[rkey].servers) & enabled_servers
+        else:
+            allowed = set()
+        if not allowed:
+            self._sessions.pop(sid, None)
+            self._end_session_streams_locked(s)
+            closed_sessions.append(s)
+            closed_queues.extend(list(s["queues"]))
+            return
+        stale = (set(s["child_bindings"].keys()) - allowed) | removed_set
+        stale |= {srv for srv in s["resource_routes"].values()} - allowed
+        stale |= {t[0] for t in s["resource_templates"]} - allowed
+        if stale:
+            self._detach_session_servers_locked(s, stale, detached)
+        legacy_mode = not (chg_servers or tf_servers or chg_bundles or tf_bundles)
+        struct_changed = (
+            bool(stale)
+            or (rkey in chg_bundles)
+            or bool(chg_servers & allowed)
+            or (rkey == "__aggregate__" and bool(chg_servers | removed_set))
+            or (legacy_mode and ((rkey in inv_bundles) or bool(inv_servers & allowed)))
+        )
+        tools_changed = (rkey in tf_bundles) or bool(tf_servers & allowed)
+        if struct_changed or tools_changed or (rkey in inv_bundles) or bool(inv_servers & allowed):
+            s["tool_owners"].clear()
+            s["prompt_owners"].clear()
+        notifs = self._build_list_changed_notifs(struct_changed=struct_changed, tools_changed=tools_changed)
+        if notifs and s["queues"]:
+            notifs_to_send.append((list(s["queues"]), notifs))
+
     def reconcile_reload(
         self,
         *,
@@ -465,40 +548,36 @@ class MultiplexSessionManager:
         stopped_entries: Optional[Mapping[str, Any]] = None,
         invalidated_servers: Sequence[str] = (),
         invalidated_bundles: Sequence[str] = (),
+        aggregate_active: bool = True,
+        changed_servers: Sequence[str] = (),
+        tool_filter_servers: Sequence[str] = (),
+        changed_bundles: Sequence[str] = (),
+        tool_filter_bundles: Sequence[str] = (),
     ) -> None:
-        """Invalidate stale child bindings, ownership caches, and removed bundle sessions after reload."""
-        removed_set = set(removed_servers)
-        inv_servers = set(invalidated_servers)
-        inv_bundles = set(invalidated_bundles)
+        """Invalidate stale bindings/caches, tear down inactive routes, and push list_changed notifications."""
         detached: List[Tuple[str, str, Optional[_ForwardingSSEQueue], Any]] = []
         closed_sessions: List[Dict[str, Any]] = []
         closed_queues: List[QueueLike] = []
+        notifs_to_send: List[Tuple[List[QueueLike], List[Dict[str, Any]]]] = []
         with self._lock:
             for sid in list(self._sessions.keys()):
-                s = self._sessions[sid]
-                rkey = s["route_key"]
-                if rkey != "__aggregate__" and rkey not in active_bundles:
-                    self._sessions.pop(sid, None)
-                    self._end_session_streams_locked(s)
-                    closed_sessions.append(s)
-                    closed_queues.extend(list(s["queues"]))
-                    continue
-                allowed = (
-                    enabled_servers
-                    if rkey == "__aggregate__"
-                    else (set(active_bundles[rkey].servers) & enabled_servers)
+                self._reconcile_one_session_locked(
+                    sid, self._sessions[sid],
+                    removed_set=set(removed_servers), active_bundles=active_bundles,
+                    enabled_servers=enabled_servers, aggregate_active=aggregate_active,
+                    inv_servers=set(invalidated_servers), inv_bundles=set(invalidated_bundles),
+                    chg_servers=set(changed_servers), tf_servers=set(tool_filter_servers),
+                    chg_bundles=set(changed_bundles), tf_bundles=set(tool_filter_bundles),
+                    detached=detached, closed_sessions=closed_sessions,
+                    closed_queues=closed_queues, notifs_to_send=notifs_to_send,
                 )
-                stale = (set(s["child_bindings"].keys()) - allowed) | removed_set
-                stale |= ({srv for srv in s["resource_routes"].values()} - allowed)
-                if stale:
-                    self._detach_session_servers_locked(s, stale, detached)
-                if stale or (rkey in inv_bundles) or bool(inv_servers & allowed):
-                    s["tool_owners"].clear()
-                    s["prompt_owners"].clear()
         for q in closed_queues:
             SessionManager._push_sentinel(q)
         self._teardown_bindings(closed_sessions, registry, stopped_entries=stopped_entries)
         self._finalize_detached(detached, registry, stopped_entries)
+        for queues, notifs in notifs_to_send:
+            for notif in notifs:
+                SessionManager._enqueue_to_queues(queues, notif)
 
     def close_all(self, registry: Any = None) -> None:
         with self._lock:

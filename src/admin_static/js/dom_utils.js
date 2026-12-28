@@ -17,7 +17,46 @@ export function downloadBlobFile(filename, content, mimeType = "text/plain;chars
 }
 
 /**
- * Copy text to clipboard with toast feedback and optional success/failure handlers.
+ * Return true when the user has requested reduced motion.
+ */
+export function prefersReducedMotion() {
+  return Boolean(
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(prefers-reduced-motion: reduce)").matches
+  );
+}
+
+function tryExecCommandCopy(text) {
+  if (
+    typeof document === "undefined" ||
+    typeof document.execCommand !== "function" ||
+    !document.body ||
+    typeof document.createElement !== "function"
+  ) {
+    return false;
+  }
+  const ta = document.createElement("textarea");
+  ta.className = "sr-only";
+  ta.setAttribute("readonly", "");
+  ta.setAttribute("aria-hidden", "true");
+  ta.value = String(text);
+  document.body.appendChild(ta);
+  let ok = false;
+  try {
+    if (typeof ta.select === "function") ta.select();
+    if (typeof ta.setSelectionRange === "function") ta.setSelectionRange(0, ta.value.length);
+    ok = Boolean(document.execCommand("copy"));
+  } catch (_) {
+    ok = false;
+  } finally {
+    if (typeof ta.remove === "function") ta.remove();
+  }
+  return ok;
+}
+
+/**
+ * Copy text to clipboard with execCommand fallback and clean toast feedback.
  */
 export function copyTextWithToast(
   text,
@@ -25,13 +64,23 @@ export function copyTextWithToast(
   { onSuccess = null, onFailure = null } = {}
 ) {
   const msg = label ? `Copied ${label}` : `Copied ${text}`;
+  const failMsg = label
+    ? `Unable to copy ${label} — copy manually`
+    : "Unable to copy to clipboard — copy manually";
   const handleSuccess = typeof onSuccess === "function" ? onSuccess : () => showToast(msg);
-  const handleFailure = typeof onFailure === "function" ? onFailure : () => showToast(text);
+  const handleFailure = typeof onFailure === "function" ? onFailure : () => showToast(failMsg, true);
+  const fallbackCopy = () => {
+    if (tryExecCommandCopy(text)) {
+      handleSuccess();
+    } else {
+      handleFailure();
+    }
+  };
 
   if (typeof navigator !== "undefined" && navigator.clipboard && navigator.clipboard.writeText) {
-    return navigator.clipboard.writeText(text).then(handleSuccess, handleFailure);
+    return navigator.clipboard.writeText(text).then(handleSuccess, fallbackCopy);
   }
-  handleFailure();
+  fallbackCopy();
   return Promise.resolve();
 }
 

@@ -19,6 +19,7 @@ import { updateSetupReadinessBanner, renderTopBar, setTabActivator } from "../..
 import { updateOuterOAuthArc, setAstrolabeHandlers, renderAstrolabe } from "../../src/admin_static/js/astrolabe.js";
 import { setImportCallbacks, runImport } from "../../src/admin_static/js/servers_import.js";
 import { loadOAuthState, revokeClient, revokeSingleToken, revokeAllTokens } from "../../src/admin_static/js/oauth.js";
+import { statusMeta, formatSecondsLeft, pendingClientLabel, hostHintText, summarizeToolCounts } from "../../src/admin_static/js/simple_logic.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const STATIC_DIR = path.resolve(__dirname, "../../src/admin_static");
@@ -720,5 +721,124 @@ test("astrolabe: setAstrolabeHandlers injects fault log jump and worker selectio
     assert.deepEqual(selected, ["alpha:2"]);
     assert.deepEqual(jumped, [{ slot: 2, pid: 4242 }]);
   });
+});
+
+
+test("simple_logic: status, pending, host hint, and tool count labels are human-readable", () => {
+  assert.deepEqual(statusMeta("ready"), { key: "ready", label: "Ready", pillClass: "is-ready", dotClass: "dot-brass" });
+  assert.equal(statusMeta("waiting_auth").label, "Waiting for authorization");
+  assert.equal(statusMeta("needs_action").label, "Needs attention");
+  assert.equal(formatSecondsLeft(1000 + 45, 1000000), "45s");
+  assert.equal(formatSecondsLeft(1000 + 180, 1000000), "3 min");
+  assert.equal(pendingClientLabel({ client_name: "Gemini Web", client_id: "cid" }), "Gemini Web");
+  assert.equal(hostHintText({ public_host_source: "configured", public_host: "box.tail.ts.net" }).includes("box.tail.ts.net"), true);
+  assert.equal(hostHintText({ public_host_source: "tailscale_detected", detected_public_host: "det.tail.ts.net" }).includes("Detected Tailscale"), true);
+  assert.equal(summarizeToolCounts([{ enabled: true }, { enabled: false }]), "2 tools · 1 enabled");
+});
+
+function collectMissingDomIds(htmlContent, jsSources) {
+  const htmlIds = new Set();
+  for (const m of htmlContent.matchAll(/\bid=["']([^"']+)["']/g)) {
+    htmlIds.add(m[1]);
+  }
+  const missing = [];
+  for (const { file, content } of jsSources) {
+    for (const m of content.matchAll(/(?<![\w$])\$\(\s*["']([^"'${}]+)["']\s*\)/g)) {
+      const id = m[1];
+      if (!htmlIds.has(id)) {
+        missing.push(`${file}: $("${id}")`);
+      }
+    }
+  }
+  return missing;
+}
+
+test("wave21b: DOM-ID parity between index.html and all Admin JS literal $('...') calls", () => {
+  const html = fs.readFileSync(path.join(STATIC_DIR, "index.html"), "utf8");
+  const jsFiles = fs.readdirSync(JS_DIR).filter((f) => f.endsWith(".js")).sort();
+  const sources = [
+    { file: "app.js", content: fs.readFileSync(path.join(STATIC_DIR, "app.js"), "utf8") },
+    ...jsFiles.map((f) => ({ file: `js/${f}`, content: fs.readFileSync(path.join(JS_DIR, f), "utf8") })),
+  ];
+  const missing = collectMissingDomIds(html, sources);
+  assert.deepEqual(missing, [], `Stale or missing DOM IDs referenced in JS: ${missing.join(", ")}`);
+
+  const synthetic = collectMissingDomIds(html, [{ file: "synthetic.js", content: 'const x = $("nonexistent-id");' }]);
+  assert.deepEqual(synthetic, ['synthetic.js: $("nonexistent-id")']);
+});
+
+function measureJsFunctions(source) {
+  const lines = source.split("\n");
+  const results = [];
+  const fnRe = /^\s*(?:export\s+)?(?:async\s+)?function\s+([A-Za-z0-9_$]+)\s*\(/;
+  for (let i = 0; i < lines.length; i += 1) {
+    const m = lines[i].match(fnRe);
+    if (!m) continue;
+    const name = m[1];
+    let depth = 0;
+    let started = false;
+    let end = i;
+    for (let j = i; j < lines.length; j += 1) {
+      const stripped = lines[j]
+        .replace(/\/\/.*$/, "")
+        .replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`/g, '""');
+      for (const ch of stripped) {
+        if (ch === "{") {
+          depth += 1;
+          started = true;
+        } else if (ch === "}") {
+          depth -= 1;
+        }
+      }
+      if (started && depth <= 0) {
+        end = j;
+        break;
+      }
+    }
+    const body = lines.slice(i, end + 1).join("\n")
+      .replace(/\/\*[\s\S]*?\*\//g, "")
+      .replace(/\/\/.*$/gm, "")
+      .replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`/g, '""');
+    const branches = (body.match(/\b(?:if|for|while|case|catch)\b|&&|\|\||\?(?!\.)/g) || []).length;
+    results.push({ name, startLine: i + 1, lines: end - i + 1, cc: 1 + branches });
+  }
+  return results;
+}
+
+test("wave21b: zero-dependency function length and cyclomatic complexity gate for Admin JS", () => {
+  const TARGET_RENDERERS = new Set([
+    "js/astrolabe_runes.js:reconcileWorkerRunes",
+    "js/overview.js:renderWorkersAndSessions",
+    "js/overview.js:renderTopBar",
+    "js/connect.js:renderGeminiConnectPanel",
+    "js/diagnostics.js:renderDiagnostics",
+    "js/almanac.js:renderCelestialAlmanac",
+    "js/oauth.js:renderOAuthState",
+    "js/servers_import.js:renderImportDiffPreview",
+    "js/connect_drawer.js:renderConnectDrawerContent",
+  ]);
+  const jsFiles = fs.readdirSync(JS_DIR).filter((f) => f.endsWith(".js")).sort();
+  const targets = [
+    { rel: "app.js", full: path.join(STATIC_DIR, "app.js") },
+    ...jsFiles.map((f) => ({ rel: `js/${f}`, full: path.join(JS_DIR, f) })),
+  ];
+  const seenTargets = new Set();
+  const violations = [];
+  for (const { rel, full } of targets) {
+    const src = fs.readFileSync(full, "utf8");
+    for (const fn of measureJsFunctions(src)) {
+      const key = `${rel}:${fn.name}`;
+      if (TARGET_RENDERERS.has(key)) {
+        seenTargets.add(key);
+        if (fn.lines >= 80 || fn.cc > 20) {
+          violations.push(`Target renderer ${key} exceeds budget: ${fn.lines} lines (limit < 80), CC=${fn.cc} (limit <= 20)`);
+        }
+      } else if (fn.lines > 175 || fn.cc > 35) {
+        violations.push(`Function ${key} exceeds global ceiling: ${fn.lines} lines (max 175), CC=${fn.cc} (max 35)`);
+      }
+    }
+  }
+  assert.equal(seenTargets.size, TARGET_RENDERERS.size, `Missing target renderers: ${[...TARGET_RENDERERS].filter((k) => !seenTargets.has(k)).join(", ")}`);
+  assert.deepEqual(violations, [], violations.join("\n"));
 });
 

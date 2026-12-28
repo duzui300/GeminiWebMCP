@@ -6,109 +6,138 @@ import re
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 import registry as mcp_registry
+from common.types import ApiErrorItem
 
 from .servers_serializers import (
     ACCEPTED_MASKED_PLACEHOLDERS,
     _make_error_item,
 )
 
+def _parse_pool_size_field(
+    raw: Any, *, server_id: Optional[str], errors: List[ApiErrorItem]
+) -> Optional[int]:
+    if raw is None or str(raw).strip() == "":
+        return None
+    if isinstance(raw, bool):
+        errors.append(_make_error_item("pool_size", "pool_size must be an integer >= 1", server_id=server_id))
+        return None
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        errors.append(_make_error_item("pool_size", "pool_size must be an integer >= 1", server_id=server_id))
+        return None
+    if val < 1:
+        errors.append(_make_error_item("pool_size", "pool_size must be an integer >= 1", server_id=server_id))
+        return None
+    return val
+
+
+def _parse_idle_ttl_field(
+    raw: Any, *, server_id: Optional[str], errors: List[ApiErrorItem]
+) -> Optional[float]:
+    if raw is None or str(raw).strip() == "":
+        return None
+    if isinstance(raw, bool):
+        errors.append(_make_error_item("idle_ttl", "idle_ttl must be a number >= 0", server_id=server_id))
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        errors.append(_make_error_item("idle_ttl", "idle_ttl must be a number >= 0", server_id=server_id))
+        return None
+    if val < 0.0:
+        errors.append(_make_error_item("idle_ttl", "idle_ttl must be a number >= 0", server_id=server_id))
+        return None
+    return val
+
+
+def _parse_isolation_field(
+    raw: Any, *, server_id: Optional[str], errors: List[ApiErrorItem]
+) -> Optional[str]:
+    if raw is None or str(raw).strip() == "":
+        return None
+    iso_str = str(raw).strip().lower()
+    if iso_str not in mcp_registry.POOL_ISOLATION_MODES:
+        errors.append(
+            _make_error_item(
+                "session_isolation",
+                f"session_isolation must be one of {sorted(mcp_registry.POOL_ISOLATION_MODES)}",
+                server_id=server_id,
+            )
+        )
+        return None
+    return iso_str
+
+
+def _parse_recycle_field(
+    raw: Any, *, server_id: Optional[str], errors: List[ApiErrorItem]
+) -> Optional[bool]:
+    if raw is None:
+        return None
+    if not isinstance(raw, bool):
+        errors.append(_make_error_item("recycle_on_close", "recycle_on_close must be a boolean", server_id=server_id))
+        return None
+    return raw
+
+
+def _extract_raw_pool_inputs(body: Mapping[str, Any]) -> Tuple[Dict[str, bool], Dict[str, Any]]:
+    raw_pool_val = body.get("pool")
+    raw_pool: Dict[str, Any] = raw_pool_val if isinstance(raw_pool_val, dict) else {}
+    present = {
+        "pool_size": "pool_size" in body or "pool_size" in raw_pool,
+        "idle_ttl": "idle_ttl" in body or "idle_ttl" in raw_pool,
+        "isolation": any(k in body or k in raw_pool for k in ("session_isolation", "isolation")),
+        "recycle_on_close": "recycle_on_close" in body or "recycle_on_close" in raw_pool,
+    }
+    values: Dict[str, Any] = {
+        "pool_size": raw_pool.get("pool_size", body.get("pool_size")),
+        "idle_ttl": raw_pool.get("idle_ttl", body.get("idle_ttl")),
+        "isolation": body.get("session_isolation") if "session_isolation" in body else body.get("isolation"),
+        "recycle_on_close": raw_pool.get("recycle_on_close", body.get("recycle_on_close")),
+    }
+    if "isolation" in raw_pool:
+        values["isolation"] = raw_pool.get("isolation")
+    elif "session_isolation" in raw_pool:
+        values["isolation"] = raw_pool.get("session_isolation")
+    return present, values
+
+
 def _parse_pool_config(
     body: Mapping[str, Any],
     *,
     server_id: Optional[str] = None,
     existing_pool: Optional[mcp_registry.PoolConfig] = None,
-) -> Tuple[Optional[Dict[str, Any]], List[Dict[str, Any]]]:
+) -> Tuple[Optional[Dict[str, Any]], List[ApiErrorItem]]:
     """Extract and validate pool_size, idle_ttl, isolation, and recycle_on_close fields."""
-    errors: List[Dict[str, Any]] = []
-    raw_pool_val = body.get("pool")
-    raw_pool: Dict[str, Any] = raw_pool_val if isinstance(raw_pool_val, dict) else {}
-
-    has_pool_size = "pool_size" in body or "pool_size" in raw_pool
-    has_idle_ttl = "idle_ttl" in body or "idle_ttl" in raw_pool
-    has_isolation = (
-        "session_isolation" in body
-        or "isolation" in body
-        or "isolation" in raw_pool
-        or "session_isolation" in raw_pool
-    )
-    has_recycle = "recycle_on_close" in body or "recycle_on_close" in raw_pool
-
-    pool_size = body.get("pool_size")
-    idle_ttl = body.get("idle_ttl")
-    isolation = body.get("session_isolation") if "session_isolation" in body else body.get("isolation")
-    recycle_on_close = body.get("recycle_on_close")
-
-    if raw_pool:
-        pool_size = raw_pool.get("pool_size", pool_size)
-        idle_ttl = raw_pool.get("idle_ttl", idle_ttl)
-        if "isolation" in raw_pool:
-            isolation = raw_pool.get("isolation")
-        elif "session_isolation" in raw_pool:
-            isolation = raw_pool.get("session_isolation")
-        if "recycle_on_close" in raw_pool:
-            recycle_on_close = raw_pool.get("recycle_on_close")
-
+    errors: List[ApiErrorItem] = []
+    present, raw = _extract_raw_pool_inputs(body)
     pool_obj: Dict[str, Any] = {}
-    if has_pool_size:
-        if pool_size is not None and str(pool_size).strip() != "":
-            if isinstance(pool_size, bool):
-                errors.append(_make_error_item("pool_size", "pool_size must be an integer >= 1", server_id=server_id))
-            else:
-                try:
-                    ps_int = int(pool_size)
-                    if ps_int < 1:
-                        errors.append(_make_error_item("pool_size", "pool_size must be an integer >= 1", server_id=server_id))
-                    else:
-                        pool_obj["pool_size"] = ps_int
-                except (TypeError, ValueError):
-                    errors.append(_make_error_item("pool_size", "pool_size must be an integer >= 1", server_id=server_id))
+
+    if present["pool_size"]:
+        ps = _parse_pool_size_field(raw["pool_size"], server_id=server_id, errors=errors)
+        if ps is not None:
+            pool_obj["pool_size"] = ps
     elif existing_pool is not None:
         pool_obj["pool_size"] = existing_pool.pool_size
 
-    if has_idle_ttl:
-        if idle_ttl is not None and str(idle_ttl).strip() != "":
-            if isinstance(idle_ttl, bool):
-                errors.append(_make_error_item("idle_ttl", "idle_ttl must be a number >= 0", server_id=server_id))
-            else:
-                try:
-                    ttl_float = float(idle_ttl)
-                    if ttl_float < 0.0:
-                        errors.append(_make_error_item("idle_ttl", "idle_ttl must be a number >= 0", server_id=server_id))
-                    else:
-                        pool_obj["idle_ttl"] = ttl_float
-                except (TypeError, ValueError):
-                    errors.append(_make_error_item("idle_ttl", "idle_ttl must be a number >= 0", server_id=server_id))
+    if present["idle_ttl"]:
+        ttl = _parse_idle_ttl_field(raw["idle_ttl"], server_id=server_id, errors=errors)
+        if ttl is not None:
+            pool_obj["idle_ttl"] = ttl
     elif existing_pool is not None:
         pool_obj["idle_ttl"] = existing_pool.idle_ttl
 
-    if has_isolation:
-        if isolation is not None and str(isolation).strip() != "":
-            iso_str = str(isolation).strip().lower()
-            if iso_str not in mcp_registry.POOL_ISOLATION_MODES:
-                errors.append(
-                    _make_error_item(
-                        "session_isolation",
-                        f"session_isolation must be one of {sorted(mcp_registry.POOL_ISOLATION_MODES)}",
-                        server_id=server_id,
-                    )
-                )
-            else:
-                pool_obj["isolation"] = iso_str
+    if present["isolation"]:
+        iso = _parse_isolation_field(raw["isolation"], server_id=server_id, errors=errors)
+        if iso is not None:
+            pool_obj["isolation"] = iso
     elif existing_pool is not None:
         pool_obj["isolation"] = existing_pool.isolation
 
-    if has_recycle:
-        if recycle_on_close is not None:
-            if not isinstance(recycle_on_close, bool):
-                errors.append(
-                    _make_error_item(
-                        "recycle_on_close",
-                        "recycle_on_close must be a boolean",
-                        server_id=server_id,
-                    )
-                )
-            else:
-                pool_obj["recycle_on_close"] = recycle_on_close
+    if present["recycle_on_close"]:
+        rec = _parse_recycle_field(raw["recycle_on_close"], server_id=server_id, errors=errors)
+        if rec is not None:
+            pool_obj["recycle_on_close"] = rec
     elif existing_pool is not None:
         pool_obj["recycle_on_close"] = existing_pool.recycle_on_close
 
@@ -117,7 +146,7 @@ def _parse_pool_config(
     return pool_obj, []
 
 
-def _parse_pattern_list(raw: Any, field: str, server_id: Optional[str]) -> Tuple[Optional[List[str]], Optional[Dict[str, Any]]]:
+def _parse_pattern_list(raw: Any, field: str, server_id: Optional[str]) -> Tuple[Optional[List[str]], Optional[ApiErrorItem]]:
     if raw is None:
         return [], None
     if isinstance(raw, str):
@@ -133,77 +162,103 @@ def _parse_pattern_list(raw: Any, field: str, server_id: Optional[str]) -> Tuple
     return None, _make_error_item(field, f"{field} must be a list of pattern strings", server_id=server_id)
 
 
+def _resolve_tool_pattern_field(
+    body: Mapping[str, Any],
+    tools_dict: Mapping[str, Any],
+    *,
+    body_key: str,
+    tools_key: str,
+    has_tools_obj: bool,
+    existing_vals: Optional[List[str]],
+    server_id: Optional[str],
+    errors: List[ApiErrorItem],
+) -> List[str]:
+    if body_key in body or tools_key in tools_dict:
+        raw = body.get(body_key) if body_key in body else tools_dict.get(tools_key)
+        parsed, err = _parse_pattern_list(raw, body_key, server_id)
+        if err:
+            errors.append(err)
+            return []
+        return parsed or []
+    if not has_tools_obj and existing_vals is not None:
+        return list(existing_vals)
+    return []
+
+
+def _parse_tool_prefix_field(
+    raw_prefix: Any, *, server_id: Optional[str], errors: List[ApiErrorItem]
+) -> Optional[str]:
+    if raw_prefix is None:
+        return None
+    if not isinstance(raw_prefix, str):
+        errors.append(_make_error_item("tool_prefix", "tool_prefix must be a string", server_id=server_id))
+        return None
+    stripped = raw_prefix.strip()
+    if not stripped:
+        return None
+    if not mcp_registry.TOOL_PREFIX_RE.match(stripped):
+        errors.append(
+            _make_error_item(
+                "tool_prefix",
+                "tool_prefix must be 1-64 printable ASCII characters with no whitespace",
+                server_id=server_id,
+                code="invalid_format",
+            )
+        )
+        return None
+    return stripped
+
+
+def _has_any_tools_input(body: Mapping[str, Any], tools_dict: Mapping[str, Any]) -> bool:
+    if "tools" in body:
+        return True
+    for k in ("include_tools", "exclude_tools", "tool_prefix"):
+        if k in body:
+            return True
+    for k in ("allow", "deny", "prefix"):
+        if k in tools_dict:
+            return True
+    return False
+
+
 def _parse_tools_config(
     body: Mapping[str, Any],
     *,
     server_id: Optional[str] = None,
     existing_tools: Optional[mcp_registry.ToolFilterConfig] = None,
-) -> Tuple[Optional[Dict[str, Any]], List[Dict[str, Any]]]:
-    errors: List[Dict[str, Any]] = []
+) -> Tuple[Optional[Dict[str, Any]], List[ApiErrorItem]]:
+    errors: List[ApiErrorItem] = []
     has_tools_obj = "tools" in body
     raw_tools = body.get("tools")
     if raw_tools is not None and not isinstance(raw_tools, dict):
         return None, [_make_error_item("tools", "tools must be an object", server_id=server_id)]
 
-    tools_dict = raw_tools if isinstance(raw_tools, dict) else {}
-
-    has_allow = "include_tools" in body or "allow" in tools_dict
-    has_deny = "exclude_tools" in body or "deny" in tools_dict
-    has_prefix = "tool_prefix" in body or "prefix" in tools_dict
-
-    # If the caller omitted all tool fields entirely, preserve existing_tools verbatim.
-    if not has_tools_obj and not has_allow and not has_deny and not has_prefix:
+    tools_dict: Dict[str, Any] = raw_tools if isinstance(raw_tools, dict) else {}
+    if not _has_any_tools_input(body, tools_dict):
         if existing_tools is not None:
             preserved: Dict[str, Any] = dict(existing_tools.to_dict())
             return (preserved if preserved else None), []
         return None, []
 
-    if has_allow:
-        raw_allow = body.get("include_tools") if "include_tools" in body else tools_dict.get("allow")
-        allow_list, allow_err = _parse_pattern_list(raw_allow, "include_tools", server_id)
-        if allow_err:
-            errors.append(allow_err)
-    elif not has_tools_obj and existing_tools is not None:
-        allow_list = list(existing_tools.allow)
-    else:
-        allow_list = []
-
-    if has_deny:
-        raw_deny = body.get("exclude_tools") if "exclude_tools" in body else tools_dict.get("deny")
-        deny_list, deny_err = _parse_pattern_list(raw_deny, "exclude_tools", server_id)
-        if deny_err:
-            errors.append(deny_err)
-    elif not has_tools_obj and existing_tools is not None:
-        deny_list = list(existing_tools.deny)
-    else:
-        deny_list = []
-
+    existing_allow = list(existing_tools.allow) if existing_tools is not None else None
+    existing_deny = list(existing_tools.deny) if existing_tools is not None else None
+    allow_list = _resolve_tool_pattern_field(
+        body, tools_dict, body_key="include_tools", tools_key="allow",
+        has_tools_obj=has_tools_obj, existing_vals=existing_allow, server_id=server_id, errors=errors,
+    )
+    deny_list = _resolve_tool_pattern_field(
+        body, tools_dict, body_key="exclude_tools", tools_key="deny",
+        has_tools_obj=has_tools_obj, existing_vals=existing_deny, server_id=server_id, errors=errors,
+    )
     prefix_val: Optional[str] = None
-    if has_prefix:
+    if "tool_prefix" in body or "prefix" in tools_dict:
         raw_prefix = body.get("tool_prefix") if "tool_prefix" in body else tools_dict.get("prefix")
-        if raw_prefix is not None:
-            if not isinstance(raw_prefix, str):
-                errors.append(_make_error_item("tool_prefix", "tool_prefix must be a string", server_id=server_id))
-            else:
-                stripped = raw_prefix.strip()
-                if stripped:
-                    if not mcp_registry.TOOL_PREFIX_RE.match(stripped):
-                        errors.append(
-                            _make_error_item(
-                                "tool_prefix",
-                                "tool_prefix must be 1-64 printable ASCII characters with no whitespace",
-                                server_id=server_id,
-                                code="invalid_format",
-                            )
-                        )
-                    else:
-                        prefix_val = stripped
+        prefix_val = _parse_tool_prefix_field(raw_prefix, server_id=server_id, errors=errors)
     elif not has_tools_obj and existing_tools is not None:
         prefix_val = existing_tools.prefix
 
     if errors:
         return None, errors
-
     result: Dict[str, Any] = {}
     if allow_list:
         result["allow"] = allow_list
@@ -214,40 +269,69 @@ def _parse_tools_config(
     return (result if result else None), []
 
 
+def _resolve_preserved_env_secret(
+    key: str, orig_key: str, prev_env: Mapping[str, str]
+) -> Tuple[Optional[str], Optional[str]]:
+    """Resolve a masked/kept env value from ``prev_env``, guarding unknown keys."""
+    lookup_key = orig_key or key
+    if lookup_key in prev_env:
+        return prev_env[lookup_key], None
+    return None, f"Cannot preserve masked secret for unknown env key '{lookup_key}'; provide a new value."
+
+
+def _merge_env_entry_list(
+    entries: List[Any], prev_env: Mapping[str, str]
+) -> Tuple[Optional[Dict[str, str]], Optional[str]]:
+    new_env: Dict[str, str] = {}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        k = str(entry.get("key") or "").strip()
+        if not k:
+            continue
+        val = entry.get("value")
+        wants_keep = bool(entry.get("keep", False)) or (
+            isinstance(val, str) and val in ACCEPTED_MASKED_PLACEHOLDERS
+        )
+        if wants_keep:
+            orig_key = str(entry.get("original_key") or entry.get("prev_key") or "").strip()
+            resolved, err = _resolve_preserved_env_secret(k, orig_key, prev_env)
+            if err is not None or resolved is None:
+                return None, err
+            new_env[k] = resolved
+        else:
+            new_env[k] = val if isinstance(val, str) else ""
+    return new_env, None
+
+
+def _merge_env_dict_value(
+    key: str, val: Any, prev_env: Mapping[str, str]
+) -> Tuple[Optional[str], Optional[str]]:
+    if isinstance(val, dict):
+        val_field = val.get("value")
+        wants_keep = bool(val.get("keep") or val.get("masked")) or (
+            isinstance(val_field, str) and val_field in ACCEPTED_MASKED_PLACEHOLDERS
+        )
+        if wants_keep:
+            orig_key = str(val.get("original_key") or val.get("prev_key") or "").strip()
+            return _resolve_preserved_env_secret(key, orig_key, prev_env)
+        if isinstance(val_field, str):
+            return val_field, None
+        return None, f"env.{key} value must be a string"
+    if isinstance(val, str):
+        if val in ACCEPTED_MASKED_PLACEHOLDERS:
+            return _resolve_preserved_env_secret(key, "", prev_env)
+        return val, None
+    return None, f"env.{key} value must be a string"
+
+
 def _merge_env_entries(
     body: Mapping[str, Any],
     prev_env: Mapping[str, str],
 ) -> Tuple[Optional[Dict[str, str]], Optional[str]]:
     """Merge env variables, preserving unchanged masked secrets and guarding key renames."""
-    new_env: Dict[str, str] = {}
     if "env_entries" in body and isinstance(body["env_entries"], list):
-        for entry in body["env_entries"]:
-            if not isinstance(entry, dict):
-                continue
-            k = str(entry.get("key") or "").strip()
-            if not k:
-                continue
-            keep = bool(entry.get("keep", False))
-            val = entry.get("value")
-            is_masked_sentinel = isinstance(val, str) and val in ACCEPTED_MASKED_PLACEHOLDERS
-            orig_key = str(entry.get("original_key") or entry.get("prev_key") or "").strip()
-
-            if keep or is_masked_sentinel:
-                if k in prev_env:
-                    new_env[k] = prev_env[k]
-                elif orig_key and orig_key in prev_env:
-                    new_env[k] = prev_env[orig_key]
-                else:
-                    return (
-                        None,
-                        f"Cannot preserve masked secret for unknown env key '{k}'; provide a new value.",
-                    )
-            elif isinstance(val, str):
-                new_env[k] = val
-            else:
-                new_env[k] = ""
-        return new_env, None
-
+        return _merge_env_entry_list(body["env_entries"], prev_env)
     if "env" not in body:
         return dict(prev_env), None
 
@@ -256,44 +340,105 @@ def _merge_env_entries(
         return {}, None
     if not isinstance(raw_env, dict):
         return None, "env must be an object mapping strings to strings"
+    new_env: Dict[str, str] = {}
     for raw_k, v in raw_env.items():
         if not isinstance(raw_k, str) or not raw_k.strip():
             continue
         k = raw_k.strip()
-        if isinstance(v, dict):
-            orig_key = str(v.get("original_key") or v.get("prev_key") or "").strip()
-            val_field = v.get("value")
-            wants_keep = bool(v.get("keep") or v.get("masked")) or (
-                isinstance(val_field, str) and val_field in ACCEPTED_MASKED_PLACEHOLDERS
-            )
-            if wants_keep:
-                if k in prev_env:
-                    new_env[k] = prev_env[k]
-                elif orig_key and orig_key in prev_env:
-                    new_env[k] = prev_env[orig_key]
-                else:
-                    return (
-                        None,
-                        f"Cannot preserve masked secret for unknown env key '{k}'; provide a new value.",
-                    )
-            elif isinstance(val_field, str):
-                new_env[k] = val_field
-            else:
-                return None, f"env.{k} value must be a string"
-        elif isinstance(v, str):
-            if v in ACCEPTED_MASKED_PLACEHOLDERS:
-                if k in prev_env:
-                    new_env[k] = prev_env[k]
-                else:
-                    return (
-                        None,
-                        f"Cannot preserve masked secret for unknown env key '{k}'; provide a new value.",
-                    )
-            else:
-                new_env[k] = v
-        else:
-            return None, f"env.{k} value must be a string"
+        resolved, err = _merge_env_dict_value(k, v, prev_env)
+        if err is not None or resolved is None:
+            return None, err
+        new_env[k] = resolved
     return new_env, None
+
+
+def _parse_command_field(
+    body: Mapping[str, Any],
+    existing_spec: Optional[mcp_registry.ServerSpec],
+    server_id: Optional[str],
+    errors: List[ApiErrorItem],
+) -> str:
+    if "command" in body or existing_spec is None:
+        command = body.get("command")
+        if not isinstance(command, str) or not command.strip():
+            errors.append(_make_error_item("command", "command must be a non-empty string", server_id=server_id))
+            return ""
+        return command.strip()
+    return existing_spec.command
+
+
+def _parse_args_field(
+    body: Mapping[str, Any],
+    existing_spec: Optional[mcp_registry.ServerSpec],
+    server_id: Optional[str],
+    errors: List[ApiErrorItem],
+) -> List[str]:
+    if "args" not in body:
+        return list(existing_spec.args) if existing_spec is not None else []
+    raw_args = body.get("args", [])
+    if isinstance(raw_args, str):
+        return [a for a in raw_args.splitlines() if a.strip()]
+    if isinstance(raw_args, list):
+        return [str(a) for a in raw_args]
+    errors.append(_make_error_item("args", "args must be a list of strings", server_id=server_id))
+    return []
+
+
+def _parse_cwd_field(
+    body: Mapping[str, Any],
+    existing_spec: Optional[mcp_registry.ServerSpec],
+    server_id: Optional[str],
+    errors: List[ApiErrorItem],
+) -> Optional[str]:
+    if "cwd" not in body:
+        return existing_spec.cwd if existing_spec is not None else None
+    cwd_val = body.get("cwd")
+    if isinstance(cwd_val, str):
+        return cwd_val.strip() or None
+    if cwd_val is not None:
+        errors.append(_make_error_item("cwd", "cwd must be a string or null", server_id=server_id))
+    return None
+
+
+def _parse_host_alias_field(
+    body: Mapping[str, Any],
+    existing_spec: Optional[mcp_registry.ServerSpec],
+    server_id: Optional[str],
+    errors: List[ApiErrorItem],
+) -> Optional[str]:
+    if "host_alias" not in body:
+        return existing_spec.host_alias if existing_spec is not None else None
+    host_alias_raw = body.get("host_alias")
+    if host_alias_raw is None:
+        return None
+    if not isinstance(host_alias_raw, str):
+        errors.append(_make_error_item("host_alias", "host_alias must be a string or null", server_id=server_id))
+        return None
+    stripped_alias = host_alias_raw.strip().lower()
+    if not stripped_alias:
+        return None
+    alias_errs: List[str] = []
+    validated = mcp_registry.validate_host_alias(stripped_alias, "server", alias_errs)
+    if alias_errs:
+        err_msg = alias_errs[0].split(": ", 1)[-1]
+        code = "reserved_id" if "reserved" in err_msg else "invalid_format"
+        errors.append(_make_error_item("host_alias", f"host_alias {err_msg}", server_id=server_id, code=code))
+        return None
+    return validated
+
+
+def _resolve_server_auth(
+    body: Mapping[str, Any], existing_spec: Optional[mcp_registry.ServerSpec]
+) -> Optional[Dict[str, Any]]:
+    if "scopes" in body or "auth" in body:
+        if isinstance(body.get("scopes"), list) and body["scopes"]:
+            return {"scopes": body["scopes"]}
+        if isinstance(body.get("auth"), dict):
+            return dict(body["auth"])
+        return None
+    if existing_spec is not None:
+        return dict(existing_spec.auth.to_dict())
+    return None
 
 
 def extract_server_payload_detailed(
@@ -302,110 +447,41 @@ def extract_server_payload_detailed(
     existing_env: Optional[Mapping[str, str]] = None,
     existing_spec: Optional[mcp_registry.ServerSpec] = None,
     server_id: Optional[str] = None,
-) -> Tuple[Optional[Dict[str, Any]], List[Dict[str, Any]]]:
+) -> Tuple[Optional[Dict[str, Any]], List[ApiErrorItem]]:
     """Validate and normalize a server create/update payload, preserving omitted fields on edit."""
-    errors: List[Dict[str, Any]] = []
-
-    if "command" in body or existing_spec is None:
-        command = body.get("command")
-        if not isinstance(command, str) or not command.strip():
-            errors.append(_make_error_item("command", "command must be a non-empty string", server_id=server_id))
-            cmd_clean = ""
-        else:
-            cmd_clean = command.strip()
-    else:
-        cmd_clean = existing_spec.command
-
-    if "args" in body:
-        raw_args = body.get("args", [])
-        args_list: List[str] = []
-        if isinstance(raw_args, str):
-            args_list = [a for a in raw_args.splitlines() if a.strip()]
-        elif isinstance(raw_args, list):
-            args_list = [str(a) for a in raw_args]
-        else:
-            errors.append(_make_error_item("args", "args must be a list of strings", server_id=server_id))
-    elif existing_spec is not None:
-        args_list = list(existing_spec.args)
-    else:
-        args_list = []
-
-    if "cwd" in body:
-        cwd_val = body.get("cwd")
-        if isinstance(cwd_val, str):
-            cwd_val = cwd_val.strip() or None
-        elif cwd_val is not None:
-            errors.append(_make_error_item("cwd", "cwd must be a string or null", server_id=server_id))
-            cwd_val = None
-    elif existing_spec is not None:
-        cwd_val = existing_spec.cwd
-    else:
-        cwd_val = None
+    errors: List[ApiErrorItem] = []
+    cmd_clean = _parse_command_field(body, existing_spec, server_id, errors)
+    args_list = _parse_args_field(body, existing_spec, server_id, errors)
+    cwd_val = _parse_cwd_field(body, existing_spec, server_id, errors)
 
     if "enabled" in body:
         enabled = body.get("enabled", True)
         if not isinstance(enabled, bool):
             errors.append(_make_error_item("enabled", "enabled must be a boolean", server_id=server_id))
             enabled = True
-    elif existing_spec is not None:
-        enabled = existing_spec.enabled
     else:
-        enabled = True
+        enabled = existing_spec.enabled if existing_spec is not None else True
 
     if "description" in body:
         description = body.get("description", "")
         if not isinstance(description, str):
             errors.append(_make_error_item("description", "description must be a string", server_id=server_id))
             description = ""
-    elif existing_spec is not None:
-        description = existing_spec.description
     else:
-        description = ""
+        description = existing_spec.description if existing_spec is not None else ""
 
-    host_alias: Optional[str] = None
-    if "host_alias" in body:
-        host_alias_raw = body.get("host_alias")
-        if host_alias_raw is not None:
-            if not isinstance(host_alias_raw, str):
-                errors.append(_make_error_item("host_alias", "host_alias must be a string or null", server_id=server_id))
-            else:
-                stripped_alias = host_alias_raw.strip().lower()
-                if stripped_alias:
-                    alias_errs: List[str] = []
-                    validated = mcp_registry.validate_host_alias(stripped_alias, "server", alias_errs)
-                    if alias_errs:
-                        err_msg = alias_errs[0].split(": ", 1)[-1]
-                        code = "reserved_id" if "reserved" in err_msg else "invalid_format"
-                        errors.append(
-                            _make_error_item(
-                                "host_alias",
-                                f"host_alias {err_msg}",
-                                server_id=server_id,
-                                code=code,
-                            )
-                        )
-                    else:
-                        host_alias = validated
-    elif existing_spec is not None:
-        host_alias = existing_spec.host_alias
-
+    host_alias = _parse_host_alias_field(body, existing_spec, server_id, errors)
     pool_obj, pool_errs = _parse_pool_config(
-        body,
-        server_id=server_id,
-        existing_pool=existing_spec.pool if existing_spec is not None else None,
+        body, server_id=server_id, existing_pool=existing_spec.pool if existing_spec is not None else None
     )
     errors.extend(pool_errs)
-
     tools_obj, tools_errs = _parse_tools_config(
-        body,
-        server_id=server_id,
-        existing_tools=existing_spec.tools if existing_spec is not None else None,
+        body, server_id=server_id, existing_tools=existing_spec.tools if existing_spec is not None else None
     )
     errors.extend(tools_errs)
 
     base_env = (
-        dict(existing_env)
-        if existing_env is not None
+        dict(existing_env) if existing_env is not None
         else (dict(existing_spec.env) if existing_spec is not None else {})
     )
     new_env, env_err = _merge_env_entries(body, base_env)
@@ -417,12 +493,8 @@ def extract_server_payload_detailed(
         return None, errors
 
     spec_dict: Dict[str, Any] = {
-        "command": cmd_clean,
-        "args": args_list,
-        "env": new_env,
-        "cwd": cwd_val,
-        "enabled": enabled,
-        "description": description,
+        "command": cmd_clean, "args": args_list, "env": new_env,
+        "cwd": cwd_val, "enabled": enabled, "description": description,
     }
     if pool_obj:
         spec_dict["pool"] = pool_obj
@@ -430,13 +502,9 @@ def extract_server_payload_detailed(
         spec_dict["tools"] = tools_obj
     if host_alias is not None:
         spec_dict["host_alias"] = host_alias
-    if "scopes" in body or "auth" in body:
-        if isinstance(body.get("scopes"), list) and body["scopes"]:
-            spec_dict["auth"] = {"scopes": body["scopes"]}
-        elif isinstance(body.get("auth"), dict):
-            spec_dict["auth"] = body["auth"]
-    elif existing_spec is not None:
-        spec_dict["auth"] = existing_spec.auth.to_dict()
+    auth_dict = _resolve_server_auth(body, existing_spec)
+    if auth_dict is not None:
+        spec_dict["auth"] = auth_dict
     return spec_dict, []
 
 

@@ -9,7 +9,20 @@ import time
 import urllib.parse
 from typing import Any, Dict, Optional, Set, Tuple
 
-from . import body_reader, config, errors, log_summary, origin as origin_mod, routing, security, store
+from common.types import ProxyHandlerProtocol
+
+from . import (
+    body_reader,
+    config,
+    errors,
+    log_summary,
+    origin as origin_mod,
+    registry_loader,
+    routing,
+    runtime_state,
+    security,
+    store,
+)
 
 _MCP_CORS_HEADERS: Dict[str, str] = {
     "Access-Control-Allow-Origin": "*",
@@ -27,7 +40,10 @@ def _unpack_auth_result(res: Tuple[Any, ...]) -> Tuple[bool, Optional[str], Set[
     return bool(ok), who, scopes, (None if ok else "invalid_token")
 
 
-def _call_check_mcp_auth(handler: Any, route: routing._McpRoute) -> Tuple[bool, Optional[str], Set[str], Optional[str]]:
+def _call_check_mcp_auth(
+    handler: ProxyHandlerProtocol,
+    route: routing._McpRoute,
+) -> Tuple[bool, Optional[str], Set[str], Optional[str]]:
     check_auth = config.resolve_attr("_check_mcp_auth", routing._check_mcp_auth)
     try:
         res = check_auth(
@@ -42,7 +58,7 @@ def _call_check_mcp_auth(handler: Any, route: routing._McpRoute) -> Tuple[bool, 
 
 
 def _send_empty_head(
-    handler: Any,
+    handler: ProxyHandlerProtocol,
     status: int,
     *,
     close: bool = True,
@@ -60,8 +76,10 @@ def _send_empty_head(
     handler.end_headers()
 
 
-def handle_head(handler: Any) -> None:
+def handle_head(handler: ProxyHandlerProtocol) -> None:
     """Handle HEAD requests for /healthz and /mcp[/<id>]."""
+    log_buf = runtime_state.log_buffer_for(handler)
+    cfg = runtime_state.config_for(handler)
     try:
         path = urllib.parse.urlparse(handler.path).path
     except ValueError:
@@ -71,8 +89,8 @@ def handle_head(handler: Any) -> None:
         return _send_empty_head(handler, rejected[0] if rejected is not None else 405)
     try:
         req_origin = origin_mod._resolve_request_context(handler)
-    except routing._RegistryError as e:
-        security._log(f"{security._client_ip(handler)} registry error: {e}")
+    except registry_loader._RegistryError as e:
+        security._log(f"{security._client_ip(handler)} registry error: {e}", log_buffer=log_buf)
         return _send_empty_head(handler, 500)
     if req_origin is None:
         return _send_empty_head(handler, 403)
@@ -83,16 +101,16 @@ def handle_head(handler: Any) -> None:
         handler.end_headers()
         return
     try:
-        route = routing._call_route_resolver(path, origin=req_origin)
-    except routing._RegistryError as e:
-        security._log(f"{security._client_ip(handler)} registry error: {e}")
+        route = routing._call_route_resolver(path, origin=req_origin, cfg=cfg)
+    except registry_loader._RegistryError as e:
+        security._log(f"{security._client_ip(handler)} registry error: {e}", log_buffer=log_buf)
         return _send_empty_head(handler, 500)
     if route is None:
         return _send_empty_head(handler, 404)
     try:
         ok, who, scopes, _ = _call_check_mcp_auth(handler, route)
     except store.StoreCorruptError as e:
-        security._log(f"{security._client_ip(handler)} store error: {e}")
+        security._log(f"{security._client_ip(handler)} store error: {e}", log_buffer=log_buf)
         return _send_empty_head(handler, 500)
     if not ok:
         return _send_empty_head(
@@ -113,13 +131,13 @@ def handle_head(handler: Any) -> None:
     return _send_empty_head(handler, 200, close=False, cors=True)
 
 
-def _build_upstream_headers(handler: Any) -> Dict[str, str]:
+def _build_upstream_headers(handler: ProxyHandlerProtocol) -> Dict[str, str]:
     fwd: Dict[str, str] = {
         k: v for k, v in handler.headers.items()
         if k.lower() not in config.HOP_BY_HOP
         and k.lower() not in ("cookie", "authorization", "origin", "x-bridge-token")
     }
-    bridge_tok = security._get_bridge_token()
+    bridge_tok = security._get_bridge_token(cfg=runtime_state.config_for(handler))
     if bridge_tok:
         fwd["X-Bridge-Token"] = bridge_tok
     fwd["Connection"] = "close"
@@ -127,7 +145,7 @@ def _build_upstream_headers(handler: Any) -> Dict[str, str]:
 
 
 def _stream_upstream_response(
-    handler: Any,
+    handler: ProxyHandlerProtocol,
     resp: http.client.HTTPResponse,
 ) -> Tuple[int, Optional[int]]:
     handler.send_response(resp.status)
@@ -154,7 +172,10 @@ def _stream_upstream_response(
         try:
             chunk = resp.read1(65536)
         except (TimeoutError, OSError, http.client.HTTPException) as e:
-            security._log(f"{security._client_ip(handler)} upstream read interrupted: {e}")
+            security._log(
+                f"{security._client_ip(handler)} upstream read interrupted: {e}",
+                log_buffer=runtime_state.log_buffer_for(handler),
+            )
             break
         if not chunk:
             break
@@ -170,14 +191,15 @@ def _stream_upstream_response(
 
 
 def _send_well_known_oauth(
-    handler: Any,
+    handler: ProxyHandlerProtocol,
     req_origin: Optional[origin_mod._RequestOrigin],
 ) -> None:
-    base = req_origin.base_url if req_origin is not None else str(config.get_setting("PUBLIC_BASE"))
+    cfg = runtime_state.config_for(handler)
+    base = req_origin.base_url if req_origin is not None else cfg.public_base
     scopes = (
         list(req_origin.scopes)
         if (req_origin is not None and req_origin.is_subdomain and req_origin.scopes)
-        else routing._all_supported_scopes()
+        else routing._all_supported_scopes(cfg=cfg)
     )
     security._send_json(handler, 200, {
         "issuer": base,
@@ -197,16 +219,18 @@ def _send_well_known_oauth(
 def _resolve_dispatch_mcp_route(
     path: str,
     req_origin: Optional[origin_mod._RequestOrigin],
+    *,
+    cfg: Optional[config.ProxyConfig] = None,
 ) -> Tuple[Optional[routing._McpRoute], Optional[str]]:
     custom = config.resolve_attr("_resolve_mcp_route", routing._resolve_mcp_route)
     if custom is not routing._resolve_mcp_route:
-        route = routing._call_route_resolver(path, origin=req_origin)
+        route = routing._call_route_resolver(path, origin=req_origin, cfg=cfg)
         return route, (None if route is not None else "unknown_server")
-    return routing._resolve_mcp_route_with_reason(path, origin=req_origin)
+    return routing._resolve_mcp_route_with_reason(path, origin=req_origin, cfg=cfg)
 
 
 def _dispatch_oauth_endpoint(
-    handler: Any,
+    handler: ProxyHandlerProtocol,
     parsed: urllib.parse.ParseResult,
 ) -> bool:
     """Handle /oauth/* routes; return True if path was handled."""
@@ -241,7 +265,7 @@ def _dispatch_oauth_endpoint(
 
 
 def dispatch_route(
-    handler: Any,
+    handler: ProxyHandlerProtocol,
     parsed: urllib.parse.ParseResult,
     req_origin: Optional[origin_mod._RequestOrigin] = None,
 ) -> None:
@@ -260,8 +284,9 @@ def dispatch_route(
         handler.end_headers()
         handler.wfile.write(b"ok")
         return
+    cfg = runtime_state.config_for(handler)
     if path == "/health":
-        snap = routing._load_registry_readonly()
+        snap = registry_loader._load_registry_readonly(cfg=cfg)
         return security._send_json(handler, 200, {
             "ok": True, "status": "ok", "default_server": snap.default_server,
             "servers": [spec.id for spec in snap.list_enabled_servers()],
@@ -271,7 +296,7 @@ def dispatch_route(
         return _send_well_known_oauth(handler, resolved)
     if _dispatch_oauth_endpoint(handler, parsed):
         return
-    pr_route = routing._resolve_protected_resource_route(path, origin=resolved)
+    pr_route = routing._resolve_protected_resource_route(path, origin=resolved, cfg=cfg)
     if pr_route is not None:
         return security._send_json(handler, 200, {
             "resource": pr_route.resource,
@@ -285,11 +310,13 @@ def dispatch_route(
 
 
 def _dispatch_mcp_path(
-    handler: Any,
+    handler: ProxyHandlerProtocol,
     parsed: urllib.parse.ParseResult,
     req_origin: origin_mod._RequestOrigin,
 ) -> None:
-    mcp_route, reason = _resolve_dispatch_mcp_route(parsed.path, req_origin)
+    mcp_route, reason = _resolve_dispatch_mcp_route(
+        parsed.path, req_origin, cfg=runtime_state.config_for(handler)
+    )
     if mcp_route is None:
         eff_reason = reason or "unknown_server"
         msg, hint = errors.route_not_found_details(eff_reason, parsed.path)
@@ -310,7 +337,7 @@ def _dispatch_mcp_path(
 
 
 def _authorize_mcp_request(
-    handler: Any,
+    handler: ProxyHandlerProtocol,
     route: routing._McpRoute,
     req_origin: Optional[origin_mod._RequestOrigin],
 ) -> Tuple[Optional[bytes], str, int, Optional[int]]:
@@ -318,7 +345,11 @@ def _authorize_mcp_request(
     ok, who, scopes, reason = _call_check_mcp_auth(handler, route)
     if not ok:
         auth_reason = reason or "invalid_token"
-        base = req_origin.base_url if req_origin is not None else str(config.get_setting("PUBLIC_BASE"))
+        base = (
+            req_origin.base_url
+            if req_origin is not None
+            else runtime_state.config_for(handler).public_base
+        )
         msg, hint = errors.auth_failure_details(auth_reason, base)
         payload = errors.jsonrpc_error_payload(
             errors.JSONRPC_AUTH_ERROR, msg, reason=auth_reason, hint=hint, retryable=True,
@@ -348,63 +379,60 @@ def _authorize_mcp_request(
     return body, who or "?", 0, None
 
 
-def proxy_mcp(
-    handler: Any,
-    parsed: urllib.parse.ParseResult,
-    route: routing._McpRoute,
-) -> None:
+def proxy_mcp(handler: ProxyHandlerProtocol, parsed: urllib.parse.ParseResult, route: routing._McpRoute) -> None:
     """Authenticate, enforce scopes, stream MCP HTTP/SSE requests, and log redacted summary."""
     t0 = time.monotonic()
+    cfg = runtime_state.config_for(handler)
+    log_buf = runtime_state.log_buffer_for(handler)
     sid_hash = log_summary.hash_session_id(handler.headers.get("Mcp-Session-Id"))
-    req_origin = origin_mod._resolve_request_context(handler)
-    body, who, err_status, err_rpc = _authorize_mcp_request(handler, route, req_origin)
+    body, who, err_status, err_rpc = _authorize_mcp_request(
+        handler, route, origin_mod._resolve_request_context(handler),
+    )
     if body is None:
-        security._log(log_summary.format_mcp_summary(
-            server_id=route.server_id, client_id=who, sid_hash=sid_hash,
-            method=handler.command.lower(), status=err_status, rpc_err=err_rpc,
-            duration_ms=int((time.monotonic() - t0) * 1000),
-        ))
+        security._log(
+            log_summary.format_mcp_summary(
+                server_id=route.server_id, client_id=who, sid_hash=sid_hash,
+                method=handler.command.lower(), status=err_status, rpc_err=err_rpc,
+                duration_ms=int((time.monotonic() - t0) * 1000),
+            ), log_buffer=log_buf,
+        )
         return
     summary = log_summary.summarize_jsonrpc_body(body, handler.headers, http_method=handler.command)
     fwd = _build_upstream_headers(handler)
     upstream_path = route.upstream_path + (f"?{parsed.query}" if parsed.query else "")
-    upstream_timeout = (
-        float(config.get_setting("UPSTREAM_SSE_TIMEOUT"))
-        if handler.command == "GET"
-        else float(config.get_setting("UPSTREAM_TIMEOUT"))
-    )
-    conn = http.client.HTTPConnection(
-        str(config.get_setting("UPSTREAM_HOST")),
-        int(config.get_setting("UPSTREAM_PORT")),
-        timeout=upstream_timeout,
-    )
+    upstream_timeout = cfg.upstream_sse_timeout if handler.command == "GET" else cfg.upstream_timeout
+    conn = http.client.HTTPConnection(cfg.upstream_host, cfg.upstream_port, timeout=upstream_timeout)
     try:
         conn.request(handler.command, upstream_path, body=body if body else None, headers=fwd)
         resp = conn.getresponse()
     except (OSError, http.client.HTTPException) as e:
         conn.close()
-        security._log(f"{security._client_ip(handler)} upstream error: {e}")
+        security._log(f"{security._client_ip(handler)} upstream error: {e}", log_buffer=log_buf)
         payload = errors.jsonrpc_error_payload(
-            errors.JSONRPC_UPSTREAM_ERROR,
-            "Upstream MCP bridge is unavailable.",
-            reason="upstream_unavailable",
-            hint="Verify the local MCP bridge is running and retry shortly.",
+            errors.JSONRPC_UPSTREAM_ERROR, "Upstream MCP bridge is unavailable.",
+            reason="upstream_unavailable", hint="Verify the local MCP bridge is running and retry shortly.",
             retryable=True,
         )
         security._send_json(handler, 502, payload, _MCP_CORS_HEADERS)
-        security._log(log_summary.format_mcp_summary(
-            server_id=route.server_id, client_id=who, sid_hash=sid_hash,
-            method=summary["method"], tool=summary["tool"], batch=summary["batch"],
-            status=502, rpc_err=errors.JSONRPC_UPSTREAM_ERROR,
-            duration_ms=int((time.monotonic() - t0) * 1000),
-        ))
+        security._log(
+            log_summary.format_mcp_summary(
+                server_id=route.server_id, client_id=who, sid_hash=sid_hash,
+                method=summary["method"], tool=summary["tool"], batch=summary["batch"],
+                status=502, rpc_err=errors.JSONRPC_UPSTREAM_ERROR,
+                duration_ms=int((time.monotonic() - t0) * 1000),
+            ),
+            log_buffer=log_buf,
+        )
         return
     try:
         status, rpc_err = _stream_upstream_response(handler, resp)
     finally:
         conn.close()
-    security._log(log_summary.format_mcp_summary(
-        server_id=route.server_id, client_id=who, sid_hash=sid_hash,
-        method=summary["method"], tool=summary["tool"], batch=summary["batch"],
-        status=status, rpc_err=rpc_err, duration_ms=int((time.monotonic() - t0) * 1000),
-    ))
+    security._log(
+        log_summary.format_mcp_summary(
+            server_id=route.server_id, client_id=who, sid_hash=sid_hash,
+            method=summary["method"], tool=summary["tool"], batch=summary["batch"],
+            status=status, rpc_err=rpc_err, duration_ms=int((time.monotonic() - t0) * 1000),
+        ),
+        log_buffer=log_buf,
+    )

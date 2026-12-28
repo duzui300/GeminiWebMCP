@@ -1,12 +1,13 @@
 import { state, $, POLL_INTERVAL_MS, setState, incrementSessionGen } from "./state.js";
 import { copyTextWithToast } from "./dom_utils.js";
-import { apiFetch, setUnauthorizedHandler } from "./api.js";
+import { apiFetch, formatApiError, setUnauthorizedHandler } from "./api.js";
 import { showToast, updateTabBarOverflow } from "./ui_helpers.js";
 import { closeConnectDrawer } from "./connect.js";
 import { loadOverview, startDialTimer, stopDialTimer } from "./overview.js";
 import { loadLogs } from "./logs.js";
 import { loadServers } from "./servers.js";
 import { loadOAuthState, stopPendingCountdownTimer } from "./oauth.js";
+import { startSimplePolling, stopSimplePolling, refreshSimpleHome } from "./simple.js";
 
 export function handleSessionExpired() {
   setState("authenticated", false);
@@ -16,6 +17,7 @@ export function handleSessionExpired() {
   stopPolling();
   stopDialTimer();
   stopPendingCountdownTimer();
+  stopSimplePolling();
 
   closeConnectDrawer({ restoreFocus: false });
   const drawer = $("connect-drawer");
@@ -149,12 +151,17 @@ export async function submitLogin(evt) {
     enterApp();
   } else {
     const errCode = (res.data && res.data.error) || "";
-    if (res.status === 503 || errCode === "owner_code_not_configured") {
+    const hasStructuredDetail = Boolean(res.data && (res.data.detail || res.data.hint || res.data.retry_after));
+    if (res.status === 429 || errCode === "rate_limited") {
+      errEl.textContent = formatApiError(res, "Too many login attempts — please wait and retry");
+    } else if (hasStructuredDetail) {
+      errEl.textContent = formatApiError(res, "Authentication failed");
+    } else if (res.status === 503 || errCode === "owner_code_not_configured") {
       errEl.textContent = "Host owner_code is not configured on this machine (HTTP 503).";
     } else if (res.status === 401 || errCode === "invalid_credentials") {
       errEl.textContent = "Invalid owner_code — credentials did not match the host secret.";
     } else {
-      errEl.textContent = errCode ? `Authentication failed: ${errCode}` : "Authentication failed";
+      errEl.textContent = formatApiError(res, "Authentication failed");
     }
     errEl.classList.remove("hidden");
     renderLoginGuidance(res.status, errCode);
@@ -171,8 +178,7 @@ export async function logout() {
     if (res.ok || res.status === 401) {
       handleSessionExpired();
     } else {
-      const detail = (res.data && (res.data.detail || res.data.error)) || `HTTP ${res.status}`;
-      showToast(`Sign-out failed (${detail})`, true);
+      showToast(`Sign-out failed: ${formatApiError(res, "Request failed")}`, true);
     }
   } catch (err) {
     showToast(`Sign-out failed: ${err && err.message ? err.message : "network error"}`, true);
@@ -188,6 +194,7 @@ export function enterApp() {
   refreshAll();
   startPolling();
   startDialTimer();
+  startSimplePolling();
 }
 
 function scheduleNextPoll(gen) {
@@ -230,7 +237,7 @@ export async function pollTelemetryAndLogs(expectedGen = state.sessionGen) {
   if (!state.authenticated || expectedGen !== state.sessionGen) return;
   setState("pollInFlight", true);
   try {
-    const [ovRes, logRes] = await Promise.all([loadOverview(), loadLogs()]);
+    const [ovRes, logRes] = await Promise.all([loadOverview(), loadLogs(), refreshSimpleHome()]);
     if (!state.authenticated || expectedGen !== state.sessionGen) return;
     const isOffline = Boolean(
       (ovRes && ovRes.networkError) || (logRes && logRes.networkError)

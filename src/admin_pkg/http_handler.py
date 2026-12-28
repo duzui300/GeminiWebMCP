@@ -9,7 +9,7 @@ import json
 import os
 import socket
 import urllib.parse
-from typing import Any, Dict, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Optional, Sequence, Tuple
 
 from common.net import format_http_host
 
@@ -21,6 +21,7 @@ from . import (
     oauth_service,
     rpc_client,
     servers_service,
+    simple_api,
 )
 from .config import (
     DEFAULT_CLIENT_SOCKET_TIMEOUT,
@@ -59,18 +60,32 @@ _JS_MODULES: Tuple[str, ...] = (
     "oauth.js",
     "tester.js",
     "diagnostics.js",
+    "simple_dom.js",
+    "simple_logic.js",
+    "simple_home.js",
+    "simple_tools.js",
+    "simple_health.js",
+    "simple_settings.js",
+    "simple.js",
+)
+
+_CSS_MODULES: Tuple[str, ...] = (
+    "tokens.css",
+    "layout.css",
+    "astrolabe.css",
+    "components.css",
+    "panels.css",
+    "modals.css",
+    "responsive.css",
 )
 
 _STATIC_DIR = os.path.join(_SRC_DIR, "admin_static")
 _STATIC_FILES: Dict[str, Tuple[str, str]] = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/index.html": ("index.html", "text/html; charset=utf-8"),
-    "/static/app.css": ("app.css", "text/css; charset=utf-8"),
     "/static/app.js": ("app.js", "application/javascript; charset=utf-8"),
-    **{
-        f"/static/js/{mod}": (f"js/{mod}", "application/javascript; charset=utf-8")
-        for mod in _JS_MODULES
-    },
+    **{f"/static/css/{mod}": (f"css/{mod}", "text/css; charset=utf-8") for mod in _CSS_MODULES},
+    **{f"/static/js/{mod}": (f"js/{mod}", "application/javascript; charset=utf-8") for mod in _JS_MODULES},
 }
 
 
@@ -304,6 +319,20 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
 
     def _dispatch_api(self, parsed: urllib.parse.ParseResult) -> None:
         parts = [urllib.parse.unquote(p) for p in parsed.path.split("/") if p]
+        if parts == ["api", "home"]:
+            return self._route_method("GET", self._handle_home)
+        if parts == ["api", "settings"]:
+            if self.command == "GET":
+                return self._send_json(*self._handle_settings(parsed.query))
+            if self.command == "POST":
+                return self._route_with_body(self._handle_settings_update)
+            return self._send_json(405, {"error": "method_not_allowed"})
+        if parts == ["api", "health-check"]:
+            return self._route_method("GET", self._handle_health_check)
+        if parts == ["api", "health-check", "repair"]:
+            if self.command != "POST":
+                return self._send_json(405, {"error": "method_not_allowed"})
+            return self._route_with_body(self._handle_health_repair)
         if parts == ["api", "overview"]:
             return self._route_method("GET", self._handle_overview)
         if parts == ["api", "diagnostics"]:
@@ -314,10 +343,10 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
             if self.command != "GET":
                 return self._send_json(405, {"error": "method_not_allowed"})
             return self._send_json(*servers_service.get_aggregated_snippets(
-                registry_path=self.server.registry_path,
-                proxy_port=self.server.proxy_port,
+                registry_path=self.server.registry_path, proxy_port=self.server.proxy_port,
                 public_host=self.server.get_public_host(),
                 public_base_domain=self.server.get_public_base_domain(),
+                env=self.server._runtime_env(),
             ))
         if parts[:2] == ["api", "servers"]:
             return self._dispatch_servers(parts)
@@ -331,7 +360,7 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
             return self._route_with_body(self._handle_mcp_test)
         self._send_json(404, {"error": "not_found"})
 
-    def _route_method(self, expected: str, handler: Any) -> None:
+    def _route_method(self, expected: str, handler: Callable[[], Tuple[int, Any]]) -> None:
         if self.command != expected:
             return self._send_json(405, {"error": "method_not_allowed"})
         if self.command in ("POST", "PUT", "PATCH", "DELETE"):
@@ -341,7 +370,7 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
         status, payload = handler()
         self._send_json(status, payload)
 
-    def _route_with_body(self, handler: Any) -> None:
+    def _route_with_body(self, handler: Callable[[Any], Tuple[int, Any]]) -> None:
         body, err = self._read_json_body()
         if err is not None:
             return self._send_json(err[0], {"error": err[1]})
@@ -361,6 +390,7 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
             registry_path=self.server.registry_path,
             bridge_caller=self._bridge_call,
             proxy_caller=self._proxy_call,
+            env=self.server._runtime_env(),
         )
 
     def _handle_diagnostics(self, query: str) -> Tuple[int, Dict[str, Any]]:
@@ -378,6 +408,7 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
             known_secrets=self.server.get_known_secrets(),
             cache_store=self.server._diagnostics_cache,
             cache_lock=self.server._diagnostics_lock,
+            base_env=self.server._runtime_env(),
         )
 
     def _handle_logs(self, query: str) -> Tuple[int, Dict[str, Any]]:
@@ -388,7 +419,25 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
             proxy_caller=self._proxy_call,
         )
 
-    def _handle_mcp_test(self, body: Any) -> Tuple[int, Dict[str, Any]]:
+    def _handle_home(self) -> Tuple[int, Dict[str, Any]]:
+        return simple_api.handle_home(self.server, self._bridge_call, self._proxy_call)
+
+    def _handle_settings(self, query: str) -> Tuple[int, Dict[str, Any]]:
+        return simple_api.handle_settings(self.server, query, self._bridge_call, self._proxy_call)
+
+    def _handle_settings_update(self, body: Any) -> Tuple[int, Dict[str, Any]]:
+        return simple_api.handle_settings_update(self.server, body, self._bridge_call, self._proxy_call)
+
+    def _handle_health_check(self) -> Tuple[int, Dict[str, Any]]:
+        return simple_api.handle_health_check(self.server, self._bridge_call, self._proxy_call)
+
+    def _handle_health_repair(self, body: Any) -> Tuple[int, Dict[str, Any]]:
+        return simple_api.handle_health_repair(self.server, body, self._bridge_call, self._proxy_call)
+
+    def _handle_quick_add(self, body: Any) -> Tuple[int, Dict[str, Any]]:
+        return simple_api.handle_quick_add(self.server, body, self._bridge_call, self._proxy_call)
+
+    def _handle_mcp_test(self, body: Any) -> Tuple[int, Any]:
         return mcp_tester.run_mcp_test(
             body,
             bridge_port=self.server.bridge_port,
@@ -406,34 +455,35 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
             "public_host": self.server.get_public_host(),
             "public_base_domain": self.server.get_public_base_domain(),
             "bridge_caller": self._bridge_call,
+            "env": self.server._runtime_env(),
         }
 
     def _dispatch_servers(self, parts: Sequence[str]) -> None:
+        env = self.server._runtime_env()
         if parts == ["api", "servers"]:
             if self.command == "GET":
                 return self._send_json(*servers_service.list_servers(
-                    self.server.registry_path,
-                    proxy_port=self.server.proxy_port,
+                    self.server.registry_path, proxy_port=self.server.proxy_port,
                     public_host=self.server.get_public_host(),
-                    public_base_domain=self.server.get_public_base_domain(),
+                    public_base_domain=self.server.get_public_base_domain(), env=env,
                 ))
             if self.command == "POST":
                 return self._route_with_body(
                     lambda b: servers_service.create_server(b, **self._server_kwargs())
                 )
             return self._send_json(405, {"error": "method_not_allowed"})
+        if self.command == "POST" and parts == ["api", "servers", "quick-add"]:
+            return self._route_with_body(self._handle_quick_add)
         if self.command == "POST" and parts == ["api", "servers", "validate"]:
             return self._route_with_body(lambda b: servers_service.validate_server(
-                b,
-                registry_path=self.server.registry_path,
-                registry_lock=self.server._registry_lock,
+                b, registry_path=self.server.registry_path,
+                registry_lock=self.server._registry_lock, env=env,
             ))
         if self.command == "POST" and parts == ["api", "servers", "import"]:
             return self._route_with_body(lambda b: servers_service.import_servers(
-                b,
-                registry_path=self.server.registry_path,
+                b, registry_path=self.server.registry_path,
                 registry_lock=self.server._registry_lock,
-                bridge_caller=self._bridge_call,
+                bridge_caller=self._bridge_call, env=env,
             ))
         if self.command == "POST" and parts == ["api", "servers", "reload"]:
             return self._route_method("POST", lambda: servers_service.reload_servers(self._bridge_call))
@@ -441,11 +491,9 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
             if self.command != "GET":
                 return self._send_json(405, {"error": "method_not_allowed"})
             return self._send_json(*servers_service.get_server_snippets(
-                parts[2],
-                registry_path=self.server.registry_path,
-                proxy_port=self.server.proxy_port,
-                public_host=self.server.get_public_host(),
-                public_base_domain=self.server.get_public_base_domain(),
+                parts[2], registry_path=self.server.registry_path,
+                proxy_port=self.server.proxy_port, public_host=self.server.get_public_host(),
+                public_base_domain=self.server.get_public_base_domain(), env=env,
             ))
         if len(parts) == 3:
             sid = parts[2]
@@ -455,22 +503,21 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
                 )
             if self.command == "DELETE":
                 return self._send_json(*servers_service.delete_server(
-                    sid,
-                    registry_path=self.server.registry_path,
+                    sid, registry_path=self.server.registry_path,
                     registry_lock=self.server._registry_lock,
-                    bridge_caller=self._bridge_call,
+                    bridge_caller=self._bridge_call, env=env,
                 ))
             return self._send_json(405, {"error": "method_not_allowed"})
         self._send_json(404, {"error": "not_found"})
 
     def _dispatch_bundles(self, parts: Sequence[str]) -> None:
+        env = self.server._runtime_env()
         if parts == ["api", "bundles"]:
             if self.command == "GET":
                 return self._send_json(*servers_service.list_bundles(
-                    self.server.registry_path,
-                    proxy_port=self.server.proxy_port,
+                    self.server.registry_path, proxy_port=self.server.proxy_port,
                     public_host=self.server.get_public_host(),
-                    public_base_domain=self.server.get_public_base_domain(),
+                    public_base_domain=self.server.get_public_base_domain(), env=env,
                 ))
             if self.command == "POST":
                 return self._route_with_body(
@@ -481,11 +528,9 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
             if self.command != "GET":
                 return self._send_json(405, {"error": "method_not_allowed"})
             return self._send_json(*servers_service.get_bundle_snippets(
-                parts[2],
-                registry_path=self.server.registry_path,
-                proxy_port=self.server.proxy_port,
-                public_host=self.server.get_public_host(),
-                public_base_domain=self.server.get_public_base_domain(),
+                parts[2], registry_path=self.server.registry_path,
+                proxy_port=self.server.proxy_port, public_host=self.server.get_public_host(),
+                public_base_domain=self.server.get_public_base_domain(), env=env,
             ))
         if len(parts) == 3:
             bid = parts[2]
@@ -495,10 +540,9 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
                 )
             if self.command == "DELETE":
                 return self._send_json(*servers_service.delete_bundle(
-                    bid,
-                    registry_path=self.server.registry_path,
+                    bid, registry_path=self.server.registry_path,
                     registry_lock=self.server._registry_lock,
-                    bridge_caller=self._bridge_call,
+                    bridge_caller=self._bridge_call, env=env,
                 ))
             return self._send_json(405, {"error": "method_not_allowed"})
         self._send_json(404, {"error": "not_found"})
@@ -535,6 +579,7 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
 
 __all__ = [
     "AdminRequestHandler",
+    "_CSS_MODULES",
     "_JS_MODULES",
     "_STATIC_DIR",
     "_STATIC_FILES",

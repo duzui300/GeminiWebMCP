@@ -58,6 +58,7 @@ from admin_pkg.config import (
 )
 from admin_pkg.http_handler import (
     AdminRequestHandler,
+    _CSS_MODULES,
     _JS_MODULES,
     _STATIC_DIR,
     _STATIC_FILES,

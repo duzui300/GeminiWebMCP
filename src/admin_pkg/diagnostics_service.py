@@ -71,7 +71,7 @@ def _build_inprocess_local_getter(
     ) -> Tuple[Optional[int], bytes, Optional[str]]:
         if url in self_health_urls:
             return 200, b'{"ok":true,"status":"ok","service":"admin"}', None
-        return doctor_mod._call_local_http_get(delegate, url, timeout, headers=headers)
+        return doctor_mod.call_local_http_get(delegate, url, timeout, headers=headers)
 
     return _local_get
 
@@ -79,10 +79,12 @@ def _build_inprocess_local_getter(
 def _collect_registry_context(
     registry_path: str,
     known_secrets: Sequence[str],
+    *,
+    env: Optional[Mapping[str, str]] = None,
 ) -> Tuple[bool, Optional[str]]:
     """Inspect whether the active registry is synthetic or has a load error."""
     try:
-        snap = mcp_registry.load_registry(path=registry_path)
+        snap = mcp_registry.load_registry(path=registry_path, env=env)
         return bool(getattr(snap, "synthetic", False)), None
     except Exception as exc:
         return False, redact_text(str(exc), extra_secrets=known_secrets)
@@ -157,8 +159,8 @@ def get_diagnostics(
     cache_key = (bool(local_only),)
     lock = cache_lock if cache_lock is not None else threading.Lock()
 
-    with lock:
-        if cache_store is not None and not refresh:
+    if cache_store is not None and not refresh:
+        with lock:
             cached_entry = cache_store.get(cache_key)
             if cached_entry is not None:
                 cached_ts, cached_payload = cached_entry
@@ -167,82 +169,85 @@ def get_diagnostics(
                     result["cached"] = True
                     return 200, result
 
-        diag_env = _build_diagnostics_env(
-            bind_host=bind_host,
-            bound_port=bound_port,
-            bridge_port=bridge_port,
-            proxy_port=proxy_port,
-            conf_dir=conf_dir,
-            registry_path=registry_path,
-            bridge_token_file=bridge_token_file or os.path.join(conf_dir, "bridge_token"),
-            public_host=public_host,
-            public_base_domain=public_base_domain,
-            base_env=base_env,
-        )
+    diag_env = _build_diagnostics_env(
+        bind_host=bind_host,
+        bound_port=bound_port,
+        bridge_port=bridge_port,
+        proxy_port=proxy_port,
+        conf_dir=conf_dir,
+        registry_path=registry_path,
+        bridge_token_file=bridge_token_file or os.path.join(conf_dir, "bridge_token"),
+        public_host=public_host,
+        public_base_domain=public_base_domain,
+        base_env=base_env,
+    )
 
-        safe_local_getter = _build_inprocess_local_getter(
-            bind_host, bound_port, base_getter=local_http_get_fn
-        )
-        runner: Callable[..., DiagnosticsReportDict] = run_diagnostics_fn or doctor_mod.run_diagnostics  # type: ignore[assignment]
-        raw_report: DiagnosticsReportDict = runner(
-            conf_dir=conf_dir,
-            local_only=local_only,
-            env=diag_env,
-            local_timeout=DEFAULT_LOCAL_PROBE_TIMEOUT,
-            remote_timeout=DEFAULT_REMOTE_PROBE_TIMEOUT,
-            local_http_get_fn=safe_local_getter,
-            remote_http_get_fn=remote_http_get_fn,
-            which_fn=which_fn,
-            run_fn=run_fn,
-        )
+    safe_local_getter = _build_inprocess_local_getter(
+        bind_host, bound_port, base_getter=local_http_get_fn
+    )
+    runner: Callable[..., DiagnosticsReportDict] = run_diagnostics_fn or doctor_mod.run_diagnostics  # type: ignore[assignment]
+    raw_report: DiagnosticsReportDict = runner(
+        conf_dir=conf_dir,
+        local_only=local_only,
+        env=diag_env,
+        local_timeout=DEFAULT_LOCAL_PROBE_TIMEOUT,
+        remote_timeout=DEFAULT_REMOTE_PROBE_TIMEOUT,
+        local_http_get_fn=safe_local_getter,
+        remote_http_get_fn=remote_http_get_fn,
+        which_fn=which_fn,
+        run_fn=run_fn,
+    )
 
-        # Extra defensive redaction pass across every returned string.
-        sanitized_checks: List[CheckResultDict] = []
-        for item in raw_report.get("checks", []):
-            if not isinstance(item, dict):
-                continue
-            cid = str(item.get("id") or "unknown")
-            category, label = doctor_mod.get_check_metadata(cid)
-            entry: CheckResultDict = {
-                "id": cid,
-                "category": category,
-                "label": label,
-                "status": str(item.get("status") or "fail"),
-                "message": redact_text(str(item.get("message") or ""), extra_secrets=known_secrets),
-            }
-            if item.get("remediation"):
-                entry["remediation"] = redact_text(
-                    str(item.get("remediation")), extra_secrets=known_secrets
-                )
-            sanitized_checks.append(entry)
-
-        summary = dict(raw_report.get("summary") or {})
-        overall_status = _compute_overall_status(summary)
-        registry_synthetic, registry_error = _collect_registry_context(registry_path, known_secrets)
-        clean_public_host = redact_text(str(public_host or "").strip(), extra_secrets=known_secrets)
-        clean_base_domain = redact_text(str(public_base_domain or "").strip(), extra_secrets=known_secrets)
-        placeholder = doctor_mod.PLACEHOLDER_PUBLIC_HOST
-        public_host_configured = bool(clean_public_host and clean_public_host != placeholder)
-
-        payload: Dict[str, Any] = {
-            "ok": bool(raw_report.get("ok", False)),
-            "overall_status": overall_status,
-            "local_only": local_only,
-            "cached": False,
-            "generated_at": int(time.time()),
-            "summary": summary,
-            "categories": [
-                {"id": cat_id, "label": cat_label} for cat_id, cat_label in _CATEGORY_ORDER
-            ],
-            "checks": sanitized_checks,
-            "context": {
-                "public_host": clean_public_host,
-                "public_base_domain": clean_base_domain,
-                "public_host_configured": public_host_configured,
-                "registry_synthetic": registry_synthetic,
-                "registry_error": registry_error,
-            },
+    # Extra defensive redaction pass across every returned string.
+    sanitized_checks: List[CheckResultDict] = []
+    for item in raw_report.get("checks", []):
+        if not isinstance(item, dict):
+            continue
+        cid = str(item.get("id") or "unknown")
+        category, label = doctor_mod.get_check_metadata(cid)
+        entry: CheckResultDict = {
+            "id": cid,
+            "category": category,
+            "label": label,
+            "status": str(item.get("status") or "fail"),
+            "message": redact_text(str(item.get("message") or ""), extra_secrets=known_secrets),
         }
-        if cache_store is not None:
+        if item.get("remediation"):
+            entry["remediation"] = redact_text(
+                str(item.get("remediation")), extra_secrets=known_secrets
+            )
+        sanitized_checks.append(entry)
+
+    summary = dict(raw_report.get("summary") or {})
+    overall_status = _compute_overall_status(summary)
+    registry_synthetic, registry_error = _collect_registry_context(
+        registry_path, known_secrets, env=diag_env
+    )
+    clean_public_host = redact_text(str(public_host or "").strip(), extra_secrets=known_secrets)
+    clean_base_domain = redact_text(str(public_base_domain or "").strip(), extra_secrets=known_secrets)
+    placeholder = doctor_mod.PLACEHOLDER_PUBLIC_HOST
+    public_host_configured = bool(clean_public_host and clean_public_host != placeholder)
+
+    payload: Dict[str, Any] = {
+        "ok": bool(raw_report.get("ok", False)),
+        "overall_status": overall_status,
+        "local_only": local_only,
+        "cached": False,
+        "generated_at": int(time.time()),
+        "summary": summary,
+        "categories": [
+            {"id": cat_id, "label": cat_label} for cat_id, cat_label in _CATEGORY_ORDER
+        ],
+        "checks": sanitized_checks,
+        "context": {
+            "public_host": clean_public_host,
+            "public_base_domain": clean_base_domain,
+            "public_host_configured": public_host_configured,
+            "registry_synthetic": registry_synthetic,
+            "registry_error": registry_error,
+        },
+    }
+    if cache_store is not None:
+        with lock:
             cache_store[cache_key] = (now_fn(), dict(payload))
-        return 200, payload
+    return 200, payload

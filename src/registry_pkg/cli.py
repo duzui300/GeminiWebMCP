@@ -8,15 +8,19 @@ import argparse
 import json
 import os
 import sys
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from common.aggregate import resolve_aggregate_mode as _resolve_aggregate_mode
 from common.cli import JsonArgumentParser
+from common.envfile import bootstrap_runtime_env as _bootstrap_runtime_env
 
 from .importers import import_mcp_servers
 from .models import (
     DEFAULT_AGGREGATE_MODE,
+    DEFAULT_SCOPES,
+    BundleSpec,
     RegistryError,
+    RegistrySnapshot,
     RegistryValidationError,
     ServerSpec,
 )
@@ -41,6 +45,11 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         default=False,
         help="Emit machine-readable JSON output.",
     )
+    parser.add_argument(
+        "--conf-dir",
+        default=None,
+        help="Config directory containing mcp_servers.json and env.",
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_import = sub.add_parser(
@@ -56,7 +65,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     p_import.add_argument(
         "--conf-dir",
-        default=None,
+        default=argparse.SUPPRESS,
         help="Config directory containing mcp_servers.json (overridden by -o/--output).",
     )
     p_import.add_argument(
@@ -94,7 +103,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     p_validate.add_argument(
         "--conf-dir",
-        default=None,
+        default=argparse.SUPPRESS,
         help="Config directory containing mcp_servers.json (overridden by -f/--file).",
     )
     p_validate.add_argument(
@@ -116,7 +125,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     p_list.add_argument(
         "--conf-dir",
-        default=None,
+        default=argparse.SUPPRESS,
         help="Config directory containing mcp_servers.json (overridden by -f/--file).",
     )
     p_list.add_argument(
@@ -153,7 +162,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     p_snippets.add_argument(
         "--conf-dir",
-        default=None,
+        default=argparse.SUPPRESS,
         help="Config directory for resolving mcp_servers.json, public_host, public_base_domain, and env.",
     )
     p_snippets.add_argument(
@@ -236,19 +245,72 @@ def _serialize_spec_for_cli_json(spec: ServerSpec, *, default_server: str) -> Di
         "pool": spec.pool.to_dict(),
         "scopes": list(spec.auth.scopes),
         "tools": spec.tools.to_dict() if spec.tools is not None else None,
+        "include_tools": list(spec.tools.allow) if spec.tools is not None else [],
+        "exclude_tools": list(spec.tools.deny) if spec.tools is not None else [],
         "synthetic": bool(spec.synthetic),
     }
 
 
+def _effective_bundle_scopes(bundle: BundleSpec, snapshot: RegistrySnapshot) -> List[str]:
+    """Compute effective OAuth scopes for a bundle (explicit or inherited from enabled members)."""
+    if bundle.auth is not None and bundle.auth.scopes:
+        return list(bundle.auth.scopes)
+    scopes: List[str] = []
+    seen: set[str] = set()
+    for sid in bundle.servers:
+        sp = snapshot.get_server(sid, enabled_only=True)
+        if sp is not None:
+            for sc in sp.auth.scopes:
+                if sc not in seen:
+                    seen.add(sc)
+                    scopes.append(sc)
+    return scopes if scopes else list(DEFAULT_SCOPES)
+
+
+def _serialize_bundle_for_cli_json(bundle: BundleSpec, snapshot: RegistrySnapshot) -> Dict[str, Any]:
+    """Serialize BundleSpec for CLI JSON with host_alias, tool filters, and effective scopes."""
+    return {
+        "id": bundle.id,
+        "servers": list(bundle.servers),
+        "description": bundle.description,
+        "host_alias": bundle.host_alias,
+        "scopes": _effective_bundle_scopes(bundle, snapshot),
+        "tools": {sid: cfg.to_dict() for sid, cfg in bundle.tools.items()},
+        "include_tools": {sid: list(cfg.allow) for sid, cfg in bundle.tools.items() if cfg.allow},
+        "exclude_tools": {sid: list(cfg.deny) for sid, cfg in bundle.tools.items() if cfg.deny},
+    }
+
+
+def _load_cli_env(
+    conf_dir: Optional[str],
+    explicit_path: Optional[str] = None,
+) -> Tuple[str, Dict[str, str], str]:
+    """Load merged env from ``<conf-dir>/env`` and resolve the effective registry file path."""
+    resolved_conf, effective_env, parsed_env = _bootstrap_runtime_env(conf_dir)
+    if explicit_path is not None and str(explicit_path).strip():
+        reg_path = get_registry_path(explicit_path, env=effective_env)
+    elif conf_dir is not None and str(conf_dir).strip():
+        env_file_reg = parsed_env.values.get("MCP_REGISTRY_FILE", "").strip()
+        if env_file_reg:
+            reg_path = os.path.expanduser(env_file_reg)
+        else:
+            reg_path = get_registry_path(None, env=effective_env, conf_dir=resolved_conf)
+    else:
+        reg_path = get_registry_path(None, env=effective_env)
+    return resolved_conf, effective_env, reg_path
+
+
 def _handle_snippets_cli(args: argparse.Namespace, *, as_json: bool) -> int:
     canonical_client = normalize_snippet_client(args.client)
+    resolved_conf, effective_env, reg_path = _load_cli_env(args.conf_dir, args.file)
     endpoint = resolve_snippet_endpoint_settings(
         host=args.host,
         port=args.port,
         base_domain=args.base_domain,
-        conf_dir=args.conf_dir,
+        conf_dir=resolved_conf,
+        env=effective_env,
     )
-    snapshot = load_registry(path=args.file, conf_dir=args.conf_dir)
+    snapshot = load_registry(path=reg_path, env=effective_env)
 
     pub_host = endpoint["public_host"]
     pub_base_domain = endpoint["public_base_domain"]
@@ -257,6 +319,7 @@ def _handle_snippets_cli(args: argparse.Namespace, *, as_json: bool) -> int:
     agg = _resolve_aggregate_mode(
         snapshot.aggregate_mode,
         enabled_count=len(enabled_specs),
+        env=effective_env,
     )
 
     targets: List[Dict[str, Any]] = []
@@ -270,6 +333,7 @@ def _handle_snippets_cli(args: argparse.Namespace, *, as_json: bool) -> int:
                     proxy_port=proxy_port,
                     public_base_domain=pub_base_domain,
                     client=canonical_client,
+                    env=effective_env,
                 )
             )
         else:
@@ -312,6 +376,7 @@ def _handle_snippets_cli(args: argparse.Namespace, *, as_json: bool) -> int:
                     proxy_port=proxy_port,
                     public_base_domain=pub_base_domain,
                     client=canonical_client,
+                    env=effective_env,
                 )
             )
         for spec in enabled_specs:
@@ -369,13 +434,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     try:
         if args.command == "import":
+            _resolved_conf, effective_env, target_path = _load_cli_env(args.conf_dir, args.output)
             result = import_mcp_servers(
                 args.source,
-                target_path=args.output,
-                conf_dir=args.conf_dir,
+                target_path=target_path,
                 mode=args.mode,
                 default_server=args.default_server,
                 dry_run=args.dry_run,
+                env=effective_env,
             )
             if as_json:
                 print(json.dumps({
@@ -407,7 +473,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 0
 
         if args.command == "validate":
-            reg_path = get_registry_path(args.file, conf_dir=args.conf_dir)
+            _resolved_conf, effective_env, reg_path = _load_cli_env(args.conf_dir, args.file)
             if not os.path.exists(reg_path):
                 msg = f"Registry file not found: {reg_path}"
                 if as_json:
@@ -422,7 +488,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 else:
                     print(msg, file=sys.stderr)
                 return 1
-            snapshot = load_registry(path=reg_path, conf_dir=args.conf_dir)
+            snapshot = load_registry(path=reg_path, env=effective_env)
             if as_json:
                 print(json.dumps({
                     "ok": True,
@@ -446,7 +512,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 0
 
         if args.command == "list":
-            snapshot = load_registry(path=args.file, conf_dir=args.conf_dir)
+            _resolved_conf, effective_env, reg_path = _load_cli_env(args.conf_dir, args.file)
+            snapshot = load_registry(path=reg_path, env=effective_env)
             specs = snapshot.list_servers() if args.include_disabled else snapshot.list_enabled_servers()
             source_label = "synthetic fallback" if snapshot.synthetic else str(snapshot.source_path)
             if as_json:
@@ -464,12 +531,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         for spec in specs
                     ],
                     "bundles": [
-                        {
-                            "id": b.id,
-                            "servers": list(b.servers),
-                            "description": b.description,
-                            "scopes": list(b.auth.scopes) if b.auth is not None else [],
-                        }
+                        _serialize_bundle_for_cli_json(b, snapshot)
                         for b in snapshot.list_bundles()
                     ],
                 }, indent=2))
@@ -485,12 +547,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     f"pool={spec.pool.pool_size}/{spec.pool.idle_ttl}s "
                     f"scopes={','.join(spec.auth.scopes)}"
                 )
+            bundles = snapshot.list_bundles()
+            if bundles:
+                print("Bundles:")
+                for b in bundles:
+                    eff_scopes = _effective_bundle_scopes(b, snapshot)
+                    alias_part = f" host_alias={b.host_alias}" if b.host_alias else ""
+                    print(
+                        f"   {b.id} [bundle] servers={','.join(b.servers)}"
+                        f"{alias_part} scopes={','.join(eff_scopes)}"
+                    )
             return 0
 
         if args.command == "snippets":
             return _handle_snippets_cli(args, as_json=as_json)
 
-    except RegistryError as exc:
+    except (RegistryError, OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
         extra = {"valid": False} if args.command == "validate" else None
         return _emit_cli_error(args.command, exc, as_json=as_json, extra=extra)
 

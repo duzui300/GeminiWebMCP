@@ -18,22 +18,19 @@ from common.env import (
     parse_trusted_redirect_hosts as _parse_trusted_redirect_hosts,
     resolve_conf_dir as _common_resolve_conf_dir,
 )
+from common.envfile import (
+    resolve_public_base_domain as _resolve_public_base_domain,
+    resolve_public_host as _resolve_public_host,
+)
 
 _T = TypeVar("_T")
 _SENTINEL: Any = object()
 
 SCOPES: List[str] = ["mcp:read", "mcp:write"]
 MCP_READ_ONLY_METHODS: FrozenSet[str] = frozenset({
-    "initialize",
-    "notifications/initialized",
-    "ping",
-    "tools/list",
-    "resources/list",
-    "resources/read",
-    "resources/templates/list",
-    "prompts/list",
-    "prompts/get",
-    "completion/complete",
+    "initialize", "notifications/initialized", "ping", "tools/list",
+    "resources/list", "resources/read", "resources/templates/list",
+    "prompts/list", "prompts/get", "completion/complete",
 })
 
 CODE_TTL: int = 600
@@ -54,23 +51,10 @@ LOG_RING_MAX_ENTRIES: int = 500
 LOG_RING_MAX_LINE_LEN: int = 2048
 _HEX_CHUNK_RE: re.Pattern[bytes] = re.compile(rb"^[0-9a-fA-F]{1,8}$")
 _RATE_MAX_BUCKETS: int = 1024
-_TUNNEL_FORWARD_HEADERS: Tuple[str, ...] = (
-    "X-Forwarded-Host",
-    "X-Forwarded-For",
-    "CF-Connecting-IP",
-    "Forwarded",
-)
+_TUNNEL_FORWARD_HEADERS: Tuple[str, ...] = ("X-Forwarded-Host", "X-Forwarded-For", "CF-Connecting-IP", "Forwarded")
 _LOG_REDACT_TOKENS: Tuple[str, ...] = (
-    "bearer",
-    "basic ",
-    "code=",
-    "code%3d",
-    "secret",
-    "token=",
-    "code_verifier=",
-    "mcp_at_",
-    "mcp_rt_",
-    "mcp_code_",
+    "bearer", "basic ", "code=", "code%3d", "secret", "token=",
+    "code_verifier=", "mcp_at_", "mcp_rt_", "mcp_code_",
 )
 
 # Runtime-reloaded configuration globals (populated by reload_config()).
@@ -112,6 +96,9 @@ AUTH_FAIL_DELAY: float = 0.0
 AUTHORIZE_WINDOW: int = 60
 AUTHORIZE_MAX_PER_WINDOW: int = 30
 AUTHORIZE_GLOBAL_MAX_PER_WINDOW: int = 120
+AUTHORIZE_STATUS_WINDOW: int = 60
+AUTHORIZE_STATUS_MAX_PER_WINDOW: int = 120
+AUTHORIZE_STATUS_GLOBAL_MAX_PER_WINDOW: int = 480
 AUTHORIZE_MAX_QUERY_LEN: int = 16384
 AUTHORIZE_MAX_STATE_LEN: int = 4096
 DCR_WINDOW: int = 3600
@@ -144,6 +131,7 @@ CONFIG_NAMES: Tuple[str, ...] = (
     "TRUSTED_REDIRECT_HOSTS", "OWNER_COOKIE_NAME", "OWNER_COOKIE_TTL",
     "AUTH_FAIL_WINDOW", "AUTH_FAIL_MAX", "AUTH_FAIL_GLOBAL_MAX", "AUTH_FAIL_DELAY",
     "AUTHORIZE_WINDOW", "AUTHORIZE_MAX_PER_WINDOW", "AUTHORIZE_GLOBAL_MAX_PER_WINDOW",
+    "AUTHORIZE_STATUS_WINDOW", "AUTHORIZE_STATUS_MAX_PER_WINDOW", "AUTHORIZE_STATUS_GLOBAL_MAX_PER_WINDOW",
     "AUTHORIZE_MAX_QUERY_LEN", "AUTHORIZE_MAX_STATE_LEN",
     "DCR_WINDOW", "DCR_MAX_PER_WINDOW", "DCR_GLOBAL_MAX_PER_WINDOW",
     "DCR_MAX_CLIENTS", "DCR_MAX_REDIRECT_URIS", "DCR_MAX_REDIRECT_URI_LEN",
@@ -166,21 +154,13 @@ def _parse_network_and_paths(env_map: Mapping[str, str]) -> Dict[str, Any]:
     raw_up = env_map.get("MCP_UPSTREAM_PATH", "/mcp").strip() or "/mcp"
     upstream_path = raw_up if raw_up.startswith("/") else "/" + raw_up
     conf_dir = _common_resolve_conf_dir(env=env_map)
-    bridge_tok_file = (
-        env_map.get("MCP_BRIDGE_TOKEN_FILE", "").strip()
-        or os.path.join(conf_dir, "bridge_token")
-    )
+    bridge_tok_file = env_map.get("MCP_BRIDGE_TOKEN_FILE", "").strip() or os.path.join(conf_dir, "bridge_token")
     registry_file = os.path.expanduser(
-        env_map.get("MCP_REGISTRY_FILE", "").strip()
-        or os.path.join(conf_dir, "mcp_servers.json")
+        env_map.get("MCP_REGISTRY_FILE", "").strip() or os.path.join(conf_dir, "mcp_servers.json")
     )
-    pub_host = (
-        env_map.get("MCP_PUBLIC_HOST", DEFAULT_PUBLIC_HOST).strip() or DEFAULT_PUBLIC_HOST
-    ).lower().rstrip(".")
+    pub_host, _ = _resolve_public_host(conf_dir, env=env_map, env_file_values={}, prefer_file=True, default=DEFAULT_PUBLIC_HOST)
     pub_base = f"https://{pub_host}"
-    pub_base_domain = (
-        env_map.get("MCP_PUBLIC_BASE_DOMAIN", "").strip().lower().rstrip(".")
-    )
+    pub_base_domain, _ = _resolve_public_base_domain(conf_dir, env=env_map, env_file_values={}, prefer_file=True)
     trust_xfh = env_map.get("MCP_TRUST_FORWARDED_HOST", "0").strip() == "1"
     agg_mode = env_map.get("MCP_AGGREGATE_MODE", "").strip().lower()
     return {
@@ -228,17 +208,14 @@ def _parse_oauth_and_limits(env_map: Mapping[str, str]) -> Dict[str, Any]:
         "AUTHORIZE_WINDOW": 60,
         "AUTHORIZE_MAX_PER_WINDOW": 30,
         "AUTHORIZE_GLOBAL_MAX_PER_WINDOW": 120,
-        "AUTHORIZE_MAX_QUERY_LEN": _env_int(
-            "MCP_AUTHORIZE_MAX_QUERY_LEN", 16384, minimum=1024, env=env_map
-        ),
-        "AUTHORIZE_MAX_STATE_LEN": _env_int(
-            "MCP_AUTHORIZE_MAX_STATE_LEN", 4096, minimum=64, env=env_map
-        ),
+        "AUTHORIZE_STATUS_WINDOW": 60,
+        "AUTHORIZE_STATUS_MAX_PER_WINDOW": 120,
+        "AUTHORIZE_STATUS_GLOBAL_MAX_PER_WINDOW": 480,
+        "AUTHORIZE_MAX_QUERY_LEN": _env_int("MCP_AUTHORIZE_MAX_QUERY_LEN", 16384, minimum=1024, env=env_map),
+        "AUTHORIZE_MAX_STATE_LEN": _env_int("MCP_AUTHORIZE_MAX_STATE_LEN", 4096, minimum=64, env=env_map),
         "DCR_WINDOW": _env_int("MCP_DCR_WINDOW", 3600, minimum=1, env=env_map),
         "DCR_MAX_PER_WINDOW": dcr_per,
-        "DCR_GLOBAL_MAX_PER_WINDOW": _env_int(
-            "MCP_DCR_GLOBAL_MAX_PER_WINDOW", max(dcr_per * 4, 120), minimum=1, env=env_map
-        ),
+        "DCR_GLOBAL_MAX_PER_WINDOW": _env_int("MCP_DCR_GLOBAL_MAX_PER_WINDOW", max(dcr_per * 4, 120), minimum=1, env=env_map),
         "DCR_MAX_CLIENTS": _env_int("MCP_DCR_MAX_CLIENTS", 200, minimum=1, env=env_map),
         "DCR_MAX_REDIRECT_URIS": _env_int("MCP_DCR_MAX_REDIRECT_URIS", 10, minimum=1, env=env_map),
         "DCR_MAX_REDIRECT_URI_LEN": _env_int("MCP_DCR_MAX_REDIRECT_URI_LEN", 2048, minimum=64, env=env_map),
@@ -279,7 +256,13 @@ class ProxyConfig:
     upstream_port: int
     upstream_path: str
     allow_remote: bool
+    log_file: str
+    log_max_bytes: int
     conf_dir: str
+    master_bearer_file: str
+    owner_code_file: str
+    cookie_secret_file: str
+    bridge_token_file: str
     store_file: str
     registry_file: str
     public_host: str
@@ -288,41 +271,130 @@ class ProxyConfig:
     public_base_domain: str
     trust_forwarded_host: bool
     aggregate_mode: str
+    access_ttl: int
+    refresh_ttl: int
+    refresh_rotate: bool
+    max_pending_requests: int
+    trusted_redirect_hosts: FrozenSet[str]
+    owner_cookie_ttl: int
+    auth_fail_window: int
+    auth_fail_max: int
+    auth_fail_global_max: int
+    auth_fail_delay: float
+    authorize_window: int
+    authorize_max_per_window: int
+    authorize_global_max_per_window: int
+    authorize_status_window: int
+    authorize_status_max_per_window: int
+    authorize_status_global_max_per_window: int
+    authorize_max_query_len: int
+    authorize_max_state_len: int
+    dcr_window: int
+    dcr_max_per_window: int
+    dcr_global_max_per_window: int
+    dcr_max_clients: int
+    dcr_max_redirect_uris: int
+    dcr_max_redirect_uri_len: int
+    max_access_per_client: int
+    max_refresh_per_client: int
     max_body_bytes: int
     form_max_bytes: int
     max_connections: int
+    client_ip_header: str
     client_socket_timeout: float
     body_read_timeout: float
     upstream_timeout: float
     upstream_sse_timeout: float
 
+    @classmethod
+    def _from_values(cls, values: Mapping[str, Any]) -> ProxyConfig:
+        raw_trusted = values.get("TRUSTED_REDIRECT_HOSTS") or ()
+        return cls(
+            listen_host=str(values["LISTEN_HOST"]),
+            listen_port=int(values["LISTEN_PORT"]),
+            upstream_host=str(values["UPSTREAM_HOST"]),
+            upstream_port=int(values["UPSTREAM_PORT"]),
+            upstream_path=str(values["UPSTREAM_PATH"]),
+            allow_remote=bool(values["ALLOW_REMOTE"]),
+            log_file=str(values["LOG_FILE"]),
+            log_max_bytes=int(values["LOG_MAX_BYTES"]),
+            conf_dir=str(values["CONF_DIR"]),
+            master_bearer_file=str(values["MASTER_BEARER_FILE"]),
+            owner_code_file=str(values["OWNER_CODE_FILE"]),
+            cookie_secret_file=str(values["COOKIE_SECRET_FILE"]),
+            bridge_token_file=str(values["BRIDGE_TOKEN_FILE"]),
+            store_file=str(values["STORE_FILE"]),
+            registry_file=str(values["REGISTRY_FILE"]),
+            public_host=str(values["PUBLIC_HOST"]),
+            public_base=str(values["PUBLIC_BASE"]),
+            resource_url=str(values["RESOURCE_URL"]),
+            public_base_domain=str(values["PUBLIC_BASE_DOMAIN"]),
+            trust_forwarded_host=bool(values["TRUST_FORWARDED_HOST"]),
+            aggregate_mode=str(values["AGGREGATE_MODE"]),
+            access_ttl=int(values["ACCESS_TTL"]),
+            refresh_ttl=int(values["REFRESH_TTL"]),
+            refresh_rotate=bool(values["REFRESH_ROTATE"]),
+            max_pending_requests=int(values["MAX_PENDING_REQUESTS"]),
+            trusted_redirect_hosts=frozenset(str(h) for h in raw_trusted),
+            owner_cookie_ttl=int(values["OWNER_COOKIE_TTL"]),
+            auth_fail_window=int(values["AUTH_FAIL_WINDOW"]),
+            auth_fail_max=int(values["AUTH_FAIL_MAX"]),
+            auth_fail_global_max=int(values["AUTH_FAIL_GLOBAL_MAX"]),
+            auth_fail_delay=float(values["AUTH_FAIL_DELAY"]),
+            authorize_window=int(values["AUTHORIZE_WINDOW"]),
+            authorize_max_per_window=int(values["AUTHORIZE_MAX_PER_WINDOW"]),
+            authorize_global_max_per_window=int(values["AUTHORIZE_GLOBAL_MAX_PER_WINDOW"]),
+            authorize_status_window=int(values["AUTHORIZE_STATUS_WINDOW"]),
+            authorize_status_max_per_window=int(values["AUTHORIZE_STATUS_MAX_PER_WINDOW"]),
+            authorize_status_global_max_per_window=int(values["AUTHORIZE_STATUS_GLOBAL_MAX_PER_WINDOW"]),
+            authorize_max_query_len=int(values["AUTHORIZE_MAX_QUERY_LEN"]),
+            authorize_max_state_len=int(values["AUTHORIZE_MAX_STATE_LEN"]),
+            dcr_window=int(values["DCR_WINDOW"]),
+            dcr_max_per_window=int(values["DCR_MAX_PER_WINDOW"]),
+            dcr_global_max_per_window=int(values["DCR_GLOBAL_MAX_PER_WINDOW"]),
+            dcr_max_clients=int(values["DCR_MAX_CLIENTS"]),
+            dcr_max_redirect_uris=int(values["DCR_MAX_REDIRECT_URIS"]),
+            dcr_max_redirect_uri_len=int(values["DCR_MAX_REDIRECT_URI_LEN"]),
+            max_access_per_client=int(values["MAX_ACCESS_PER_CLIENT"]),
+            max_refresh_per_client=int(values["MAX_REFRESH_PER_CLIENT"]),
+            max_body_bytes=int(values["MAX_BODY_BYTES"]),
+            form_max_bytes=int(values["FORM_MAX_BYTES"]),
+            max_connections=int(values["MAX_CONNECTIONS"]),
+            client_ip_header=str(values["CLIENT_IP_HEADER"]),
+            client_socket_timeout=float(values["CLIENT_SOCKET_TIMEOUT"]),
+            body_read_timeout=float(values["BODY_READ_TIMEOUT"]),
+            upstream_timeout=float(values["UPSTREAM_TIMEOUT"]),
+            upstream_sse_timeout=float(values["UPSTREAM_SSE_TIMEOUT"]),
+        )
+
+    @classmethod
+    def from_env(cls, env: Optional[Mapping[str, str]] = None) -> ProxyConfig:
+        """Build an isolated ProxyConfig from ``env`` without mutating module globals."""
+        env_map = os.environ if env is None else env
+        values = _parse_network_and_paths(env_map)
+        values.update(_parse_oauth_and_limits(env_map))
+        return cls._from_values(values)
+
 
 def get_config() -> ProxyConfig:
     """Return a typed ProxyConfig snapshot reflecting active settings (and facade patches)."""
-    return ProxyConfig(
-        listen_host=str(get_setting("LISTEN_HOST")),
-        listen_port=int(get_setting("LISTEN_PORT")),
-        upstream_host=str(get_setting("UPSTREAM_HOST")),
-        upstream_port=int(get_setting("UPSTREAM_PORT")),
-        upstream_path=str(get_setting("UPSTREAM_PATH")),
-        allow_remote=bool(get_setting("ALLOW_REMOTE")),
-        conf_dir=str(get_setting("CONF_DIR")),
-        store_file=str(get_setting("STORE_FILE")),
-        registry_file=str(get_setting("REGISTRY_FILE")),
-        public_host=str(get_setting("PUBLIC_HOST")),
-        public_base=str(get_setting("PUBLIC_BASE")),
-        resource_url=str(get_setting("RESOURCE_URL")),
-        public_base_domain=str(get_setting("PUBLIC_BASE_DOMAIN")),
-        trust_forwarded_host=bool(get_setting("TRUST_FORWARDED_HOST")),
-        aggregate_mode=str(get_setting("AGGREGATE_MODE")),
-        max_body_bytes=int(get_setting("MAX_BODY_BYTES")),
-        form_max_bytes=int(get_setting("FORM_MAX_BYTES")),
-        max_connections=int(get_setting("MAX_CONNECTIONS")),
-        client_socket_timeout=float(get_setting("CLIENT_SOCKET_TIMEOUT")),
-        body_read_timeout=float(get_setting("BODY_READ_TIMEOUT")),
-        upstream_timeout=float(get_setting("UPSTREAM_TIMEOUT")),
-        upstream_sse_timeout=float(get_setting("UPSTREAM_SSE_TIMEOUT")),
-    )
+    mod = sys.modules[__name__]
+    values: Dict[str, Any] = {}
+    for name in CONFIG_NAMES:
+        val = get_setting(name)
+        default_val = getattr(mod, name)
+        if isinstance(default_val, (int, float)) and not isinstance(default_val, bool):
+            try:
+                (int if isinstance(default_val, int) else float)(val)
+            except (TypeError, ValueError):
+                val = default_val
+        values[name] = val
+    return ProxyConfig._from_values(values)
+
+
+def resolve_config(cfg: Optional[ProxyConfig] = None) -> ProxyConfig:
+    """Return ``cfg`` if provided, otherwise the active global ProxyConfig snapshot."""
+    return cfg if cfg is not None else get_config()
 
 
 def current_config() -> Dict[str, Any]:

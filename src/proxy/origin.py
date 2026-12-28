@@ -16,8 +16,9 @@ from common.net import (
     is_loopback_host as _is_loopback_bind,
     parse_host_header as _parse_host_header,
 )
+from common.types import ProxyHandlerProtocol
 
-from . import config, registry_loader, target_binding
+from . import config, registry_loader, runtime_state, target_binding
 
 _DNS_LABEL_RE: re.Pattern[str] = re.compile(r"\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
 
@@ -136,9 +137,13 @@ def resolve_bundle(
     return scopes, reason
 
 
-def is_aggregate_mode_active(snap: Any) -> bool:
+def is_aggregate_mode_active(
+    snap: Any,
+    *,
+    cfg: Optional[config.ProxyConfig] = None,
+) -> bool:
     """Return True when bare /mcp should route to aggregated mode (aligned with bridge)."""
-    raw_env_mode = str(config.get_setting("AGGREGATE_MODE") or "").strip()
+    raw_env_mode = config.resolve_config(cfg).aggregate_mode.strip()
     res = _resolve_aggregate_mode(
         getattr(snap, "aggregate_mode", None),
         enabled_count=len(snap.list_enabled_servers()),
@@ -202,7 +207,11 @@ def _parse_forwarded_host(raw_val: str) -> str:
     return host
 
 
-def _extract_effective_host(handler: Any) -> Tuple[str, bool]:
+def _extract_effective_host(
+    handler: ProxyHandlerProtocol,
+    *,
+    cfg: Optional[config.ProxyConfig] = None,
+) -> Tuple[str, bool]:
     """Return (effective_hostname, from_forwarded_host) or ('', False) if malformed."""
     hosts = handler.headers.get_all("Host") or []
     if len(hosts) != 1 or "," in hosts[0]:
@@ -213,7 +222,7 @@ def _extract_effective_host(handler: Any) -> Tuple[str, bool]:
     peer = ""
     if getattr(handler, "client_address", None):
         peer = str(handler.client_address[0] or "").strip()
-    trust_xfh = bool(config.get_setting("TRUST_FORWARDED_HOST"))
+    trust_xfh = runtime_state.config_for(handler, cfg).trust_forwarded_host
     xfh_vals = handler.headers.get_all("X-Forwarded-Host") or []
     if trust_xfh and _is_loopback_bind(peer) and xfh_vals:
         if len(xfh_vals) != 1:
@@ -225,9 +234,14 @@ def _extract_effective_host(handler: Any) -> Tuple[str, bool]:
     return req_host, False
 
 
-def resolve_subdomain_origin(hostname: str) -> Optional[_RequestOrigin]:
+def resolve_subdomain_origin(
+    hostname: str,
+    *,
+    cfg: Optional[config.ProxyConfig] = None,
+) -> Optional[_RequestOrigin]:
     """Resolve <label>.<PUBLIC_BASE_DOMAIN> (stripping optional :port) to _RequestOrigin."""
-    base_domain = str(config.get_setting("PUBLIC_BASE_DOMAIN") or "").strip().lower().rstrip(".")
+    active = config.resolve_config(cfg)
+    base_domain = active.public_base_domain.strip().lower().rstrip(".")
     if not base_domain:
         return None
     parsed_host, parsed_port = _parse_host_header(hostname)
@@ -240,14 +254,14 @@ def resolve_subdomain_origin(hostname: str) -> Optional[_RequestOrigin]:
     label = norm[: -len(suffix)]
     if not label or "." in label or not _DNS_LABEL_RE.match(label):
         return None
-    snap = registry_loader.load_registry_readonly()
+    snap = registry_loader.load_registry_readonly(cfg=active)
     matched = _match_subdomain_target(snap, label, registry_loader._RESERVED_SERVER_IDS)
     if matched is None:
         return None
     target_id, is_bundle, scopes, members = matched
     full_host = f"{label}.{base_domain}"
     base_url = f"https://{full_host}"
-    upstream_cfg = str(config.get_setting("UPSTREAM_PATH") or "/mcp")
+    upstream_cfg = active.upstream_path or "/mcp"
     return _RequestOrigin(
         host=full_host,
         base_url=base_url,
@@ -263,15 +277,16 @@ def resolve_subdomain_origin(hostname: str) -> Optional[_RequestOrigin]:
     )
 
 
-def _resolve_request_context(handler: Any) -> Optional[_RequestOrigin]:
+def _resolve_request_context(handler: ProxyHandlerProtocol) -> Optional[_RequestOrigin]:
     """Resolve canonical _RequestOrigin from Host (or trusted loopback X-Forwarded-Host)."""
-    eff_host, from_xfh = _extract_effective_host(handler)
+    cfg = runtime_state.config_for(handler)
+    eff_host, from_xfh = _extract_effective_host(handler, cfg=cfg)
     if not eff_host:
         return None
-    public_host = str(config.get_setting("PUBLIC_HOST"))
+    public_host = cfg.public_host
     pub_host = _host_header_hostname(public_host) or public_host.lower().rstrip(".")
-    pub_base = str(config.get_setting("PUBLIC_BASE"))
-    res_url = str(config.get_setting("RESOURCE_URL"))
+    pub_base = cfg.public_base
+    res_url = cfg.resource_url
     if eff_host == pub_host:
         return _RequestOrigin(
             host=pub_host,
@@ -280,7 +295,10 @@ def _resolve_request_context(handler: Any) -> Optional[_RequestOrigin]:
             is_subdomain=False,
             is_loopback=False,
         )
-    if not from_xfh and _is_loopback_bind(eff_host):
+    peer = ""
+    if getattr(handler, "client_address", None):
+        peer = str(handler.client_address[0] or "").strip()
+    if not from_xfh and _is_loopback_bind(eff_host) and _is_loopback_bind(peer):
         return _RequestOrigin(
             host=pub_host,
             base_url=pub_base,
@@ -288,4 +306,4 @@ def _resolve_request_context(handler: Any) -> Optional[_RequestOrigin]:
             is_subdomain=False,
             is_loopback=True,
         )
-    return resolve_subdomain_origin(eff_host)
+    return resolve_subdomain_origin(eff_host, cfg=cfg)

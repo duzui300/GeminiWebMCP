@@ -25,8 +25,9 @@ from common.net import (
     parse_host_header as _parse_host_header,
     validate_bind_host as _common_validate_bind_host,
 )
+from common.types import ProxyHandlerProtocol
 
-from . import config, errors, origin as origin_mod, rate_limit, store
+from . import config, errors, origin as origin_mod, rate_limit, runtime_state, store
 
 _rate_lock: threading.Lock = rate_limit._rate_lock
 _auth_fails_by_ip: Dict[str, List[float]] = rate_limit._auth_fails_by_ip
@@ -41,11 +42,10 @@ _record_auth_fail = rate_limit._record_auth_fail
 _clear_auth_fails = rate_limit._clear_auth_fails
 _check_dcr_rate = rate_limit._check_dcr_rate
 _check_authorize_rate = rate_limit._check_authorize_rate
+_check_status_rate = rate_limit._check_status_rate
 
 _LOG_BUFFER: LogRingBuffer = LogRingBuffer(
-    max_entries=config.LOG_RING_MAX_ENTRIES,
-    max_chars=config.LOG_RING_MAX_LINE_LEN,
-    service="proxy",
+    max_entries=config.LOG_RING_MAX_ENTRIES, max_chars=config.LOG_RING_MAX_LINE_LEN, service="proxy",
 )
 _log_ring_lock: threading.Lock = _LOG_BUFFER._lock
 _log_ring: Deque[Dict[str, Any]] = _LOG_BUFFER._entries
@@ -57,30 +57,21 @@ def reset_state() -> None:
     global _LOG_BUFFER, _log_ring_lock, _log_ring, _log_seq
     rate_limit.reset_rate_state()
     _LOG_BUFFER = LogRingBuffer(
-        max_entries=config.LOG_RING_MAX_ENTRIES,
-        max_chars=config.LOG_RING_MAX_LINE_LEN,
-        service="proxy",
+        max_entries=config.LOG_RING_MAX_ENTRIES, max_chars=config.LOG_RING_MAX_LINE_LEN, service="proxy",
     )
-    _log_ring_lock = _LOG_BUFFER._lock
-    _log_ring = _LOG_BUFFER._entries
-    _log_seq = 0
+    _log_ring_lock, _log_ring, _log_seq = _LOG_BUFFER._lock, _LOG_BUFFER._entries, 0
     config.sync_facade_attr("_LOG_BUFFER", _LOG_BUFFER)
     config.sync_facade_attr("_log_ring_lock", _log_ring_lock)
     config.sync_facade_attr("_log_ring", _log_ring)
     config.sync_facade_attr("_log_seq", 0)
 
 
-def _validate_bind_host(host: str, allow_remote: Optional[bool] = None) -> None:
-    allow = bool(config.get_setting("ALLOW_REMOTE")) if allow_remote is None else allow_remote
-    _common_validate_bind_host(
-        host,
-        allow_remote=allow,
-        service_name="proxy",
-        exc_cls=SystemExit,
-    )
+def _validate_bind_host(host: str, allow_remote: Optional[bool] = None, *, cfg: Optional[config.ProxyConfig] = None) -> None:
+    allow = config.resolve_config(cfg).allow_remote if allow_remote is None else allow_remote
+    _common_validate_bind_host(host, allow_remote=allow, service_name="proxy", exc_cls=SystemExit)
 
 
-def _valid_host(handler: Any) -> bool:
+def _valid_host(handler: ProxyHandlerProtocol) -> bool:
     return origin_mod._resolve_request_context(handler) is not None
 
 
@@ -104,7 +95,7 @@ def _matches_resolved_https_origin(
 
 
 def _log_authorize_origin_reject(
-    handler: Any,
+    handler: ProxyHandlerProtocol,
     reason: str,
     origin_hdr: str,
     resolved: Optional[origin_mod._RequestOrigin],
@@ -116,13 +107,14 @@ def _log_authorize_origin_reject(
     addr = str(addr_fn()) if callable(addr_fn) else "?"
     _log(
         f"{addr} authorize_origin_reject reason={reason} "
-        f"origin={origin_hdr[:160]!r} host={hosts[:120]!r} resolved_host={r_host!r} base={r_base!r}"
+        f"origin={origin_hdr[:160]!r} host={hosts[:120]!r} resolved_host={r_host!r} base={r_base!r}",
+        log_buffer=runtime_state.log_buffer_for(handler),
     )
     return False
 
 
 def _valid_authorize_origin(
-    handler: Any,
+    handler: ProxyHandlerProtocol,
     req_origin: Optional[origin_mod._RequestOrigin] = None,
 ) -> bool:
     resolved = req_origin if req_origin is not None else origin_mod._resolve_request_context(handler)
@@ -135,6 +127,10 @@ def _valid_authorize_origin(
     if not origin_hdr:
         return True
     if origin_hdr.lower() == "null":
+        # Some browsers/webviews submit same-origin forms from an opaque origin.
+        # POST approvals still require owner_code or cookie + per-request CSRF token below.
+        if str(getattr(handler, "command", "")).upper() == "POST":
+            return True
         return _log_authorize_origin_reject(handler, "null_origin", origin_hdr, resolved)
     try:
         u = urllib.parse.urlsplit(origin_hdr)
@@ -158,11 +154,11 @@ def _valid_authorize_origin(
     origin_port = u.port if u.port is not None else default_port
     if req_port is not None:
         return origin_port == req_port
-    return origin_port == int(config.get_setting("LISTEN_PORT"))
+    return origin_port == runtime_state.config_for(handler).listen_port
 
 
 def _valid_machine_origin(
-    handler: Any,
+    handler: ProxyHandlerProtocol,
     req_origin: Optional[origin_mod._RequestOrigin] = None,
 ) -> bool:
     """Return True for no Origin or exactly the resolved request origin's HTTPS base_url."""
@@ -200,12 +196,12 @@ def _rightmost_untrusted_ip(header_values: List[str]) -> Optional[str]:
     return parts[-1][:64]
 
 
-def _client_ip(handler: Any) -> str:
+def _client_ip(handler: ProxyHandlerProtocol) -> str:
     peer = ""
     if getattr(handler, "client_address", None):
         peer = str(handler.client_address[0] or "").strip()
     if _is_loopback_bind(peer):
-        client_ip_header = str(config.get_setting("CLIENT_IP_HEADER"))
+        client_ip_header = runtime_state.config_for(handler).client_ip_header
         if client_ip_header:
             hdr_vals = handler.headers.get_all(client_ip_header) or []
             picked = _rightmost_untrusted_ip(hdr_vals)
@@ -218,12 +214,12 @@ def _client_ip(handler: Any) -> str:
     return peer or "unknown"
 
 
-def _get_bridge_token() -> str:
+def _get_bridge_token(cfg: Optional[config.ProxyConfig] = None) -> str:
     env_tok = os.environ.get("MCP_BRIDGE_TOKEN", "").strip()
     if env_tok:
         return env_tok
     try:
-        return store._read_secret(str(config.get_setting("BRIDGE_TOKEN_FILE")))
+        return store._read_secret(config.resolve_config(cfg).bridge_token_file)
     except FileNotFoundError:
         return ""
 
@@ -242,9 +238,11 @@ def _csrf_payload(
     redirect_uri: str,
     resource: Optional[str],
     scope: str,
+    *,
+    cfg: Optional[config.ProxyConfig] = None,
 ) -> bytes:
     canon_resource = (
-        str(config.get_setting("RESOURCE_URL")) if resource is None else resource
+        config.resolve_config(cfg).resource_url if resource is None else resource
     )
     return json.dumps(
         [
@@ -262,11 +260,16 @@ def _csrf_token(
     redirect_uri: str,
     resource: Optional[str] = None,
     scope: str = "",
+    *,
+    cfg: Optional[config.ProxyConfig] = None,
 ) -> str:
+    active = config.resolve_config(cfg)
     exp = int(time.time()) + config.CSRF_TTL
     nonce = secrets.token_urlsafe(16)
-    key = store._read_secret(str(config.get_setting("COOKIE_SECRET_FILE"))).encode("utf-8")
-    payload = _csrf_payload(exp, nonce, cookie_val, client_id, redirect_uri, resource, scope)
+    key = store._read_secret(active.cookie_secret_file).encode("utf-8")
+    payload = _csrf_payload(
+        exp, nonce, cookie_val, client_id, redirect_uri, resource, scope, cfg=active
+    )
     sig = hmac.new(key, payload, hashlib.sha256).hexdigest()
     return f"{exp}.{nonce}.{sig}"
 
@@ -278,6 +281,8 @@ def _valid_csrf_token(
     redirect_uri: str,
     resource: Optional[str] = None,
     scope: str = "",
+    *,
+    cfg: Optional[config.ProxyConfig] = None,
 ) -> bool:
     if not token:
         return False
@@ -291,26 +296,30 @@ def _valid_csrf_token(
         return False
     if exp < time.time() or not nonce or not sig:
         return False
+    active = config.resolve_config(cfg)
     try:
-        key = store._read_secret(str(config.get_setting("COOKIE_SECRET_FILE"))).encode("utf-8")
+        key = store._read_secret(active.cookie_secret_file).encode("utf-8")
     except FileNotFoundError:
         return False
-    payload = _csrf_payload(exp, nonce, cookie_val, client_id, redirect_uri, resource, scope)
+    payload = _csrf_payload(
+        exp, nonce, cookie_val, client_id, redirect_uri, resource, scope, cfg=active
+    )
     expect = hmac.new(key, payload, hashlib.sha256).hexdigest()
     return _ct_eq(sig, expect)
 
 
-def _owner_cookie_value() -> str:
-    exp = int(time.time()) + int(config.get_setting("OWNER_COOKIE_TTL"))
-    key = store._read_secret(str(config.get_setting("COOKIE_SECRET_FILE"))).encode("utf-8")
+def _owner_cookie_value(cfg: Optional[config.ProxyConfig] = None) -> str:
+    active = config.resolve_config(cfg)
+    exp = int(time.time()) + active.owner_cookie_ttl
+    key = store._read_secret(active.cookie_secret_file).encode("utf-8")
     sig = hmac.new(key, f"owner:{exp}".encode("ascii"), hashlib.sha256).hexdigest()
     return f"{exp}.{sig}"
 
 
-def _get_valid_owner_cookie(handler: Any) -> Optional[str]:
+def _get_valid_owner_cookie(handler: ProxyHandlerProtocol) -> Optional[str]:
     headers = handler.headers.get_all("Cookie") or []
     try:
-        key = store._read_secret(str(config.get_setting("COOKIE_SECRET_FILE"))).encode("utf-8")
+        key = store._read_secret(runtime_state.config_for(handler).cookie_secret_file).encode("utf-8")
     except FileNotFoundError:
         return None
     if not key:
@@ -340,44 +349,41 @@ def _get_valid_owner_cookie(handler: Any) -> Optional[str]:
     return None
 
 
-def _valid_owner_cookie(handler: Any) -> bool:
+def _valid_owner_cookie(handler: ProxyHandlerProtocol) -> bool:
     return _get_valid_owner_cookie(handler) is not None
 
 
-def _sanitize_log_message(
-    raw_msg: Any,
-    max_len: int = config.LOG_RING_MAX_LINE_LEN,
-) -> str:
+def _sanitize_log_message(raw_msg: Any, max_len: int = config.LOG_RING_MAX_LINE_LEN) -> str:
     return _common_sanitize_log_message(
-        raw_msg,
-        max_chars=max_len,
-        whole_line_redact_tokens=(),
-        hex_whitespace=True,
-        truncate_suffix="",
+        raw_msg, max_chars=max_len, whole_line_redact_tokens=(), hex_whitespace=True, truncate_suffix="",
     )
 
 
-def _append_log_ring(message: str, level: str = "INFO") -> Dict[str, Any]:
+def _append_log_ring(message: str, level: str = "INFO", *, log_buffer: Optional[LogRingBuffer] = None) -> Dict[str, Any]:
     global _log_seq
+    if log_buffer is not None:
+        return log_buffer.append(message, level=level, service="proxy", sanitize=False)
     entry = _LOG_BUFFER.append(message, level=level, service="proxy", sanitize=False)
     _log_seq = entry["seq"]
     config.sync_facade_attr("_log_seq", _log_seq)
     return entry
 
 
-def _get_log_entries(after: int = 0, limit: int = 100) -> Dict[str, Any]:
-    return _LOG_BUFFER.query(after=after, limit=limit, max_limit=config.LOG_RING_MAX_ENTRIES)
+def _get_log_entries(after: int = 0, limit: int = 100, *, log_buffer: Optional[LogRingBuffer] = None) -> Dict[str, Any]:
+    buf = log_buffer if log_buffer is not None else _LOG_BUFFER
+    return buf.query(after=after, limit=limit, max_limit=config.LOG_RING_MAX_ENTRIES)
 
 
-def _log(msg: Any, level: str = "INFO", record_ring: bool = True) -> None:
+def _log(msg: Any, level: str = "INFO", record_ring: bool = True, *, log_buffer: Optional[LogRingBuffer] = None) -> None:
     sanitized = _sanitize_log_message(msg)
     if record_ring:
-        _append_log_ring(sanitized, level=level)
-    ts = time.strftime("%Y-%m-%d %H:%M:%S")
-    print(f"{ts} {sanitized}", flush=True)
+        _append_log_ring(sanitized, level=level, log_buffer=log_buffer)
+    print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {sanitized}", flush=True)
 
 
-def _check_internal_admin_request(handler: Any) -> Optional[Tuple[int, Dict[str, str]]]:
+def _check_internal_admin_request(
+    handler: ProxyHandlerProtocol,
+) -> Optional[Tuple[int, Dict[str, str]]]:
     """Enforce strict loopback-only + X-Bridge-Token guard for /internal/* routes."""
     if getattr(handler, "client_address", None):
         peer = str(handler.client_address[0] or "").strip()
@@ -392,12 +398,13 @@ def _check_internal_admin_request(handler: Any) -> Optional[Tuple[int, Dict[str,
     for hdr_name in config._TUNNEL_FORWARD_HEADERS:
         if handler.headers.get_all(hdr_name):
             return 404, {"error": "not_found"}
-    client_ip_header = str(config.get_setting("CLIENT_IP_HEADER"))
+    cfg = runtime_state.config_for(handler)
+    client_ip_header = cfg.client_ip_header
     if client_ip_header and handler.headers.get_all(client_ip_header):
         return 404, {"error": "not_found"}
     if handler.headers.get_all("Origin") or []:
         return 403, {"error": "forbidden_origin"}
-    expected = _get_bridge_token()
+    expected = _get_bridge_token(cfg=cfg)
     tok_vals = handler.headers.get_all("X-Bridge-Token") or []
     provided = tok_vals[0].strip() if len(tok_vals) == 1 else ""
     if not expected or not provided or not _ct_eq(provided, expected):
@@ -406,7 +413,7 @@ def _check_internal_admin_request(handler: Any) -> Optional[Tuple[int, Dict[str,
 
 
 def _send_json(
-    handler: Any,
+    handler: ProxyHandlerProtocol,
     status: int,
     obj: Any,
     extra_headers: Optional[Mapping[str, str]] = None,
@@ -427,14 +434,8 @@ def _send_json(
     handler.wfile.write(body)
 
 
-def _cors(handler: Any) -> None:
+def _cors(handler: ProxyHandlerProtocol) -> None:
     handler.send_header("Access-Control-Allow-Origin", "*")
     handler.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
-    handler.send_header(
-        "Access-Control-Allow-Headers",
-        "Content-Type, Authorization, Accept, Mcp-Session-Id, MCP-Protocol-Version",
-    )
-    handler.send_header(
-        "Access-Control-Expose-Headers",
-        "WWW-Authenticate, Mcp-Session-Id",
-    )
+    handler.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, Accept, Mcp-Session-Id, MCP-Protocol-Version")
+    handler.send_header("Access-Control-Expose-Headers", "WWW-Authenticate, Mcp-Session-Id")

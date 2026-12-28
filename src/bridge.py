@@ -150,13 +150,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.check_config:
         return _cli.emit_check_config(as_json=bool(args.json), conf_dir=args.conf_dir)
     _, effective_env, _ = _bootstrap_runtime_env(args.conf_dir)
+    stage = "configuring bridge"
+    srv: Optional[BridgeServer] = None
+    pool_registry: Optional[PoolRegistry] = None
     try:
         _cli.validate_startup_ports(effective_env)
         cfg = BridgeConfig.from_env(env=effective_env)
         _sync_facade_config(cfg)
         _validate_bind_host(cfg.listen_host, allow_remote=cfg.allow_remote, config=cfg)
+        stage = "initializing bridge secret"
         bridge_token = _ensure_bridge_token(config=cfg, env=effective_env)
+        stage = "loading server registry"
         pool_registry = PoolRegistry.from_registry(env=effective_env, config=cfg)
+        stage = "binding bridge server"
         srv = BridgeServer(
             (cfg.listen_host, cfg.listen_port),
             BridgeHandler,
@@ -164,21 +170,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             registry=pool_registry,
             config=cfg,
         )
-    except (ValueError, SystemExit) as exc:
-        _emit_startup_error("bridge", str(exc), as_json=bool(args.json), prog=parser.prog)
+        if cfg.log_file:
+            stage = "opening bridge log file"
+            log_fh = RotatingLogStream(cfg.log_file, max_bytes=cfg.log_max_bytes)
+            sys.stdout = log_fh
+            sys.stderr = log_fh
+    except (ValueError, SystemExit, OSError) as exc:
+        if srv is not None:
+            try:
+                srv.server_close()
+            except OSError:
+                pass
+        if pool_registry is not None:
+            pool_registry.stop_all()
+        msg = f"Error {stage}: {exc}" if isinstance(exc, OSError) else str(exc)
+        _emit_startup_error("bridge", msg, as_json=bool(args.json), prog=parser.prog)
         return 1
-    except OSError as exc:
-        _emit_startup_error(
-            "bridge",
-            f"Error binding bridge server: {exc}",
-            as_json=bool(args.json),
-            prog=parser.prog,
-        )
-        return 1
-    if cfg.log_file:
-        log_fh = RotatingLogStream(cfg.log_file, max_bytes=cfg.log_max_bytes)
-        sys.stdout = log_fh
-        sys.stderr = log_fh
     _run_server_loop(srv, pool_registry, cfg)
     return 0
 

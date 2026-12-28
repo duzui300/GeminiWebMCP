@@ -20,6 +20,7 @@ Supporting CLIs and modules:
 - `src/registry.py` — Shared multi-MCP server registry (`mcp_servers.json`), schema validation, Claude/Cursor import, and client snippet generation (`list`, `validate`, `import`, `snippets`).
 - Proxy OAuth internals are split across `proxy/oauth*.py` / `proxy/consent_guard.py` / `proxy/internal_api.py`; `proxy/oauth_approval.py` is the single authorization-code issuance path shared by browser and Admin GUI approvals, and `oauth_clients.py` handles DCR client eviction/auto-restore.
 - `src/doctor.py` — Read-only, secret-safe cross-OS diagnostics CLI across all three services and multi-MCP readiness.
+- `src/launch.py` — One-click cross-platform launcher: detects Tailscale/local host, persists the unified config, supervises Bridge + Proxy + Admin, and opens the Local Admin console (`--check` is read-only).
 - `src/approve_latest.py` / `src/approve_redirect.py` — Local CLI OAuth approval helpers.
 - `deploy/systemd/`, `deploy/launchd/`, `deploy/windows/` — OS service installers and launchers.
 
@@ -130,6 +131,7 @@ When testing live service changes (especially while connected over an active MCP
 | `GET`, `POST`, `DELETE`, `HEAD`, `OPTIONS` | `/mcp/<id>` | Bearer token + scope (`mcp:read` / `mcp:write`) | Named server or virtual bundle endpoint (rejected on subdomain origins). |
 | `GET` | `/internal/logs` | Loopback + `X-Bridge-Token`, no `Origin`/forwarding headers | Cursor-paginated sanitized proxy log ring (`?after=&limit=`). |
 | `GET` | `/internal/oauth/state` | Loopback + `X-Bridge-Token`, no `Origin`/forwarding headers | Sanitized OAuth pending requests, registered clients, and active token metadata. |
+| `POST` | `/internal/reload` | Loopback + `X-Bridge-Token`, no `Origin`/forwarding headers | Re-reads the unified `<conf>/env` file and hot-reloads proxy configuration (public host, timeouts, limits). |
 | `POST` | `/internal/oauth/pending/<id>/approve` | Loopback + `X-Bridge-Token`, no `Origin`/forwarding headers | Approves a pending OAuth authorization request from Admin GUI. |
 | `POST` | `/internal/oauth/pending/<id>/deny` | Loopback + `X-Bridge-Token`, no `Origin`/forwarding headers | Denies a pending OAuth authorization request from Admin GUI. |
 | `POST` | `/internal/oauth/clients/<id>/revoke` | Loopback + `X-Bridge-Token`, no `Origin`/forwarding headers | Revokes an OAuth client and cascades deletion of its tokens/codes/pending records. |
@@ -159,16 +161,21 @@ All Admin requests require a single loopback `Host` header and reject forwarding
 
 | Method(s) | Route | Auth / CSRF | Purpose |
 | --- | --- | --- | --- |
-| `GET`, `HEAD` | `/`, `/index.html`, `/static/app.css`, `/static/app.js`, `/static/js/*.js` | Loopback boundary | Serves the Astrolabe Local Admin GUI static assets. |
+| `GET`, `HEAD` | `/`, `/index.html`, `/static/css/*.css`, `/static/app.js`, `/static/js/*.js` | Loopback boundary | Serves the Astrolabe Local Admin GUI static assets. |
 | `GET`, `HEAD` | `/favicon.ico` | Loopback boundary | Returns `204 No Content` with security headers to prevent browser 404 console errors. |
 | `GET`, `HEAD` | `/api/health` | Loopback boundary | Unauthenticated loopback health check (`ok`, ports, `owner_code_configured`). |
 | `GET` | `/api/auth/session` | Loopback boundary | Returns `{"authenticated": false}` or `{"authenticated": true, "csrf_token", "expires_at"}`. |
 | `POST` | `/api/auth/login` | Same-origin `Origin` + `owner_code` body | Verifies `owner_code` and sets `HttpOnly; SameSite=Strict` `mcp_admin` cookie (`12h` TTL). |
 | `POST` | `/api/auth/logout` | Cookie + `X-CSRF-Token` | Clears the `mcp_admin` session cookie. |
 | `GET` | `/api/overview` | Cookie | Aggregated status of bridge, proxy, admin, registry, and OAuth counts. |
+| `GET` | `/api/home` | Cookie | Simple-mode summary: status, auto-selected Gemini URL, pending OAuth requests, human tool statuses, and service health. |
+| `GET`, `POST` | `/api/settings` | Cookie (+ CSRF on `POST`) | Reads or updates unified config (`public_host`, `public_base_domain`, `aggregate_mode`, safe env keys), writing `<conf>/env` plus legacy host files and hot-reloading Bridge and Proxy. |
+| `GET` | `/api/health-check` | Cookie | One-click check of local processes, public HTTPS reachability, OAuth state, and per-server MCP tool health with human-readable issues and repair actions. |
+| `POST` | `/api/health-check/repair` | Cookie + CSRF | Runs a safe one-click repair action (`detect_public_host` or `reload_stack`). |
 | `GET` | `/api/diagnostics` | Cookie | Runs cached read-only `src/doctor.py` diagnostics (`?refresh=1`, `?local_only=1`). |
 | `GET` | `/api/logs` | Cookie | Merged/filtered redacted logs from bridge and proxy (`?source=&after=&limit=`). |
 | `GET`, `POST` | `/api/servers` | Cookie (+ CSRF on `POST`) | Lists servers (with masked `env` values) or creates a new server entry. |
+| `POST` | `/api/servers/quick-add` | Cookie + CSRF | Simple-mode one-click add: accepts a pasted `npx ...` / `uvx ...` command or standard MCP JSON, validates, saves, and hot-reloads Bridge. |
 | `POST` | `/api/servers/validate` | Cookie + CSRF | Preflight-validates a candidate server or registry payload without saving. |
 | `POST` | `/api/servers/import` | Cookie + CSRF | Imports server definitions (e.g. Claude Desktop `mcpServers` JSON) into `mcp_servers.json`. |
 | `POST` | `/api/servers/reload` | Cookie + CSRF | Triggers bridge `POST /internal/reload` to apply registry changes. |

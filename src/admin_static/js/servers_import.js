@@ -1,5 +1,5 @@
 import { state, $, setState } from "./state.js";
-import { apiFetch } from "./api.js";
+import { apiFetch, formatApiError } from "./api.js";
 import { showToast } from "./ui_helpers.js";
 import { loadOverview } from "./overview.js";
 
@@ -40,78 +40,70 @@ function resetImportDiffPanel(message = "Enter valid mcpServers JSON or click Pr
   rows.appendChild(empty);
 }
 
-function renderImportDiffPreview(d) {
-  setState("importLastPreview", d);
-  $("import-error-list").classList.add("hidden");
-  $("import-error-list").textContent = "";
+function renderImportRenamedSection(renamed) {
+  const entries = Object.entries(renamed);
+  const sec = $("import-renamed-section");
+  const list = $("import-renamed-list");
+  list.textContent = "";
+  entries.forEach(([rawKey, slug]) => {
+    const div = document.createElement("div");
+    div.className = "import-renamed-item";
+    div.textContent = `${rawKey} -> ${slug}`;
+    list.appendChild(div);
+  });
+  sec.classList.toggle("hidden", entries.length === 0);
+}
 
-  const added = d.added || [];
-  const overwritten = d.overwritten || [];
-  const removed = d.removed || [];
-  const unchanged = d.unchanged || [];
-  const droppedBundles = d.dropped_bundles || [];
-  const renamed = d.renamed_ids || {};
-  const warnings = d.warnings || [];
+function appendImportDiffRow(rowsWrap, cls, label, badgeText) {
+  const row = document.createElement("div");
+  row.className = `import-diff-row ${cls}`;
+  const span = document.createElement("span");
+  span.textContent = label;
+  const b = document.createElement("span");
+  b.className = "import-diff-badge";
+  b.textContent = badgeText;
+  row.appendChild(span);
+  row.appendChild(b);
+  rowsWrap.appendChild(row);
+}
 
-  $("import-diff-summary").textContent = `+${added.length} / ~${overwritten.length} / -${removed.length}`;
-  const badge = $("import-dryrun-badge");
-  if (badge) badge.textContent = d.dry_run ? "DRY-RUN ACTIVE" : "IMPORTED";
-
-  // 1. Renamed IDs
-  const renamedEntries = Object.entries(renamed);
-  const renamedSec = $("import-renamed-section");
-  const renamedList = $("import-renamed-list");
-  renamedList.textContent = "";
-  if (renamedEntries.length > 0) {
-    renamedEntries.forEach(([rawKey, slug]) => {
-      const div = document.createElement("div");
-      div.className = "import-renamed-item";
-      div.textContent = `${rawKey} -> ${slug}`;
-      renamedList.appendChild(div);
-    });
-    renamedSec.classList.remove("hidden");
-  } else {
-    renamedSec.classList.add("hidden");
+function formatDefaultServerChange(chg) {
+  if (typeof chg === "string") return chg;
+  if (chg && typeof chg === "object") {
+    const fromVal = chg.from ?? chg.previous ?? chg.old ?? "none";
+    const toVal = chg.to ?? chg.next ?? chg.new ?? "none";
+    return `${fromVal} -> ${toVal}`;
   }
+  return "";
+}
 
-  // 2. Grouped Diff Rows
+function renderImportDiffRows(d) {
   const rowsWrap = $("import-diff-rows");
   rowsWrap.textContent = "";
-  const appendRow = (cls, label, badgeText) => {
-    const row = document.createElement("div");
-    row.className = `import-diff-row ${cls}`;
-    const span = document.createElement("span");
-    span.textContent = label;
-    const b = document.createElement("span");
-    b.className = "import-diff-badge";
-    b.textContent = badgeText;
-    row.appendChild(span);
-    row.appendChild(b);
-    rowsWrap.appendChild(row);
-  };
+  const added = d.added || [];
+  const overwritten = d.overwritten || [];
+  const unchanged = d.unchanged || [];
+  const removed = d.removed || [];
+  const droppedBundles = d.dropped_bundles || [];
 
-  if (added.length > 0) {
-    appendRow("is-added", `ADDED (${added.length}): ${added.join(", ")}`, `+${added.length}`);
-  }
+  if (added.length > 0) appendImportDiffRow(rowsWrap, "is-added", `ADDED (${added.length}): ${added.join(", ")}`, `+${added.length}`);
   if (overwritten.length > 0) {
     const owDesc = overwritten.map((item) => {
       if (typeof item === "string") return item;
       const fields = (item.changed_fields || []).join(", ");
       return fields ? `${item.id} (${fields})` : item.id;
     }).join(", ");
-    appendRow("is-overwritten", `OVERWRITTEN (${overwritten.length}): ${owDesc}`, `~${overwritten.length}`);
+    appendImportDiffRow(rowsWrap, "is-overwritten", `OVERWRITTEN (${overwritten.length}): ${owDesc}`, `~${overwritten.length}`);
   }
-  if (unchanged.length > 0) {
-    appendRow("is-overwritten", `UNCHANGED (${unchanged.length}): ${unchanged.join(", ")}`, `=${unchanged.length}`);
-  }
-  if (removed.length > 0) {
-    appendRow("is-removed", `REMOVED (${removed.length}): ${removed.join(", ")}`, `-${removed.length}`);
-  }
+  if (unchanged.length > 0) appendImportDiffRow(rowsWrap, "is-overwritten", `UNCHANGED (${unchanged.length}): ${unchanged.join(", ")}`, `=${unchanged.length}`);
+  if (removed.length > 0) appendImportDiffRow(rowsWrap, "is-removed", `REMOVED (${removed.length}): ${removed.join(", ")}`, `-${removed.length}`);
   if (droppedBundles.length > 0) {
-    const dbDesc = droppedBundles
-      .map((b) => (typeof b === "string" ? b : `${b.id}${b.reason ? ` (${b.reason})` : ""}`))
-      .join(", ");
-    appendRow("is-removed", `DROPPED BUNDLES (${droppedBundles.length}): ${dbDesc}`, `-${droppedBundles.length} BUNDLE${droppedBundles.length === 1 ? "" : "S"}`);
+    const dbDesc = droppedBundles.map((b) => (typeof b === "string" ? b : `${b.id}${b.reason ? ` (${b.reason})` : ""}`)).join(", ");
+    appendImportDiffRow(rowsWrap, "is-removed", `DROPPED BUNDLES (${droppedBundles.length}): ${dbDesc}`, `-${droppedBundles.length} BUNDLE${droppedBundles.length === 1 ? "" : "S"}`);
+  }
+  if (d.default_server_change) {
+    const desc = formatDefaultServerChange(d.default_server_change);
+    if (desc) appendImportDiffRow(rowsWrap, "is-overwritten", `DEFAULT SERVER CHANGE: ${desc}`, "DEFAULT");
   }
   if (rowsWrap.children.length === 0) {
     const empty = document.createElement("div");
@@ -119,33 +111,26 @@ function renderImportDiffPreview(d) {
     empty.textContent = "No changes detected.";
     rowsWrap.appendChild(empty);
   }
+}
 
-  // 3. Preflight Warnings
+function renderImportWarningsAndGuard(warnings, removed, droppedBundles) {
   const warnSec = $("import-warnings-section");
   const warnList = $("import-warnings-list");
   warnList.textContent = "";
-  if (warnings.length > 0) {
-    warnings.forEach((w) => {
-      const li = document.createElement("li");
-      li.className = "import-warning-item";
-      li.textContent = typeof w === "string" ? w : (w.message || "");
-      warnList.appendChild(li);
-    });
-    warnSec.classList.remove("hidden");
-  } else {
-    warnSec.classList.add("hidden");
-  }
+  warnings.forEach((w) => {
+    const li = document.createElement("li");
+    li.className = "import-warning-item";
+    li.textContent = typeof w === "string" ? w : (w.message || "");
+    warnList.appendChild(li);
+  });
+  warnSec.classList.toggle("hidden", warnings.length === 0);
 
-  // 4. Inline Eclipse-Red Confirmation Guard (replace removals or dropped virtual bundles)
   const guard = $("import-replace-guard");
-  const mode = $("import-mode").value;
-  const needsReplaceConfirm = mode === "replace" && removed.length > 0;
+  const needsReplaceConfirm = $("import-mode").value === "replace" && removed.length > 0;
   const needsBundleConfirm = droppedBundles.length > 0;
   if (needsReplaceConfirm || needsBundleConfirm) {
     const parts = [];
-    if (needsReplaceConfirm) {
-      parts.push(`removing ${removed.length} existing server${removed.length === 1 ? "" : "s"} (${removed.join(", ")})`);
-    }
+    if (needsReplaceConfirm) parts.push(`removing ${removed.length} existing server${removed.length === 1 ? "" : "s"} (${removed.join(", ")})`);
     if (needsBundleConfirm) {
       const bIds = droppedBundles.map((b) => (typeof b === "string" ? b : b.id)).join(", ");
       parts.push(`dropping ${droppedBundles.length} virtual bundle${droppedBundles.length === 1 ? "" : "s"} (${bIds})`);
@@ -158,6 +143,23 @@ function renderImportDiffPreview(d) {
     $("import-confirm-replace").checked = false;
     $("btn-import-confirm-apply").disabled = true;
   }
+}
+
+function renderImportDiffPreview(d) {
+  setState("importLastPreview", d);
+  $("import-error-list").classList.add("hidden");
+  $("import-error-list").textContent = "";
+
+  const added = d.added || [];
+  const overwritten = d.overwritten || [];
+  const removed = d.removed || [];
+  $("import-diff-summary").textContent = `+${added.length} / ~${overwritten.length} / -${removed.length}`;
+  const badge = $("import-dryrun-badge");
+  if (badge) badge.textContent = d.dry_run ? "DRY-RUN ACTIVE" : "IMPORTED";
+
+  renderImportRenamedSection(d.renamed_ids || {});
+  renderImportDiffRows(d);
+  renderImportWarningsAndGuard(d.warnings || [], removed, d.dropped_bundles || []);
 }
 
 function validateImportJsonLive() {
@@ -190,9 +192,15 @@ function validateImportJsonLive() {
     return null;
   }
 
-  const srvObj = parsed && typeof parsed === "object" && parsed.mcpServers && typeof parsed.mcpServers === "object"
-    ? parsed.mcpServers
-    : null;
+  const srvObj =
+    parsed &&
+    typeof parsed === "object" &&
+    !Array.isArray(parsed) &&
+    parsed.mcpServers &&
+    typeof parsed.mcpServers === "object" &&
+    !Array.isArray(parsed.mcpServers)
+      ? parsed.mcpServers
+      : null;
   const count = srvObj ? Object.keys(srvObj).length : 0;
 
   if (!srvObj || count === 0) {
@@ -276,16 +284,23 @@ export async function runImport(dryRun, { forceConfirmReplace = false } = {}) {
     $("import-replace-guard").classList.remove("hidden");
     $("import-confirm-replace").focus();
   } else {
+    resetImportDiffPanel("Fix validation errors above to preview diff.");
+    if (out) {
+      out.textContent = "";
+      out.classList.add("hidden");
+    }
+    const applyBtn = $("btn-import-apply");
+    if (applyBtn) applyBtn.disabled = true;
     const errs = (res.data && Array.isArray(res.data.errors)) ? res.data.errors : [];
     errBox.textContent = "";
     if (errs.length > 0) {
       errs.forEach((e) => {
         const div = document.createElement("div");
-        div.textContent = e.message || String(e);
+        div.textContent = (e && e.message) ? String(e.message) : String(e);
         errBox.appendChild(div);
       });
     } else {
-      errBox.textContent = (res.data && (res.data.detail || res.data.error)) || "Import failed";
+      errBox.textContent = formatApiError(res, "Import failed");
     }
     errBox.classList.remove("hidden");
   }

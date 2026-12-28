@@ -9,6 +9,8 @@ import queue
 import time
 from typing import Any, Dict, Optional, Tuple
 
+from common.types import BridgeHandlerProtocol
+
 from .config import _log, format_mcp_log_summary
 from .multiplex import RouteTarget
 from .sessions import SessionManager, _SSEStream
@@ -78,25 +80,42 @@ _JSONRPC_CODE_HINTS: Dict[int, Tuple[str, str, bool]] = {
 }
 
 
+def _enrich_jsonrpc_error(obj: Dict[str, Any]) -> Dict[str, Any]:
+    if obj.get("jsonrpc") != "2.0" or not isinstance(obj.get("error"), dict):
+        return obj
+    err = dict(obj["error"])
+    code = err.get("code")
+    reason, hint, retryable = _JSONRPC_CODE_HINTS.get(
+        int(code) if isinstance(code, int) and not isinstance(code, bool) else 0,
+        ("rpc_error", "Check the JSON-RPC request and bridge logs.", False),
+    )
+    raw_data = err.get("data")
+    if isinstance(raw_data, dict):
+        data: Dict[str, Any] = dict(raw_data)
+    elif raw_data is not None:
+        data = {"upstream_data": raw_data}
+    else:
+        data = {}
+    data.setdefault("reason", reason)
+    data.setdefault("category", reason)
+    data.setdefault("detail", str(err.get("message") or reason))
+    data.setdefault("hint", hint)
+    data.setdefault("retryable", retryable)
+    err["data"] = data
+    out = dict(obj)
+    out["error"] = err
+    return out
+
+
 def _enrich_bridge_error(status: int, obj: Any) -> Any:
-    if status < 400 or not isinstance(obj, dict):
+    if isinstance(obj, list):
+        return [_enrich_jsonrpc_error(item) if isinstance(item, dict) else item for item in obj]
+    if not isinstance(obj, dict):
         return obj
     if obj.get("jsonrpc") == "2.0" and isinstance(obj.get("error"), dict):
-        err = dict(obj["error"])
-        code = err.get("code")
-        reason, hint, retryable = _JSONRPC_CODE_HINTS.get(
-            int(code) if isinstance(code, int) else 0,
-            ("rpc_error", "Check the JSON-RPC request and bridge logs.", False),
-        )
-        data = dict(err["data"]) if isinstance(err.get("data"), dict) else {}
-        data.setdefault("reason", reason)
-        data.setdefault("detail", str(err.get("message") or reason))
-        data.setdefault("hint", hint)
-        data.setdefault("retryable", retryable)
-        err["data"] = data
-        out = dict(obj)
-        out["error"] = err
-        return out
+        return _enrich_jsonrpc_error(obj)
+    if status < 400:
+        return obj
     if isinstance(obj.get("error"), str):
         err_code = obj["error"]
         default_detail, default_hint, default_retry = _BRIDGE_HTTP_ERROR_META.get(
@@ -144,7 +163,7 @@ def accept_wants_sse(accept_header: str) -> bool:
     return best_json == 0.0 or q_sse > best_json
 
 
-def stream_sse_events(handler: Any, sid: str, q: _SSEStream) -> None:
+def stream_sse_events(handler: BridgeHandlerProtocol, sid: str, q: _SSEStream) -> None:
     handler.send_response(200)
     handler.send_header("Content-Type", "text/event-stream")
     handler.send_header("Cache-Control", "no-cache")
@@ -164,12 +183,13 @@ def stream_sse_events(handler: Any, sid: str, q: _SSEStream) -> None:
             continue
         if item is None:
             break
-        payload = f"event: message\ndata: {json.dumps(item, separators=(',', ':'), ensure_ascii=False)}\n\n"
+        enriched = _enrich_bridge_error(200, item)
+        payload = f"event: message\ndata: {json.dumps(enriched, separators=(',', ':'), ensure_ascii=False)}\n\n"
         handler.wfile.write(payload.encode("utf-8"))
         handler.wfile.flush()
 
 
-def handle_multiplex_sse(handler: Any, route: RouteTarget) -> None:
+def handle_multiplex_sse(handler: BridgeHandlerProtocol, route: RouteTarget) -> None:
     sid = (handler.headers.get("Mcp-Session-Id") or "").strip()
     if not sid:
         handler._send_json(400, {
@@ -201,7 +221,7 @@ def handle_multiplex_sse(handler: Any, route: RouteTarget) -> None:
             })
             return
         _log(format_mcp_log_summary(route.target_id, event="sse_open", worker="mux", sid=sid))
-        handler._stream_sse_events(sid, q)
+        stream_sse_events(handler, sid, q)
     except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
         pass
     finally:
@@ -213,7 +233,7 @@ def handle_multiplex_sse(handler: Any, route: RouteTarget) -> None:
         ))
 
 
-def handle_mcp_sse(handler: Any, route: RouteTarget) -> None:
+def handle_mcp_sse(handler: BridgeHandlerProtocol, route: RouteTarget) -> None:
     if route.kind == "bundle_empty":
         handler._send_json(503, {
             "jsonrpc": "2.0", "id": None,
@@ -221,7 +241,7 @@ def handle_mcp_sse(handler: Any, route: RouteTarget) -> None:
         })
         return
     if route.kind in ("aggregate", "bundle"):
-        handler._handle_multiplex_sse(route)
+        handle_multiplex_sse(handler, route)
         return
     target_id = route.target_id
     sid = (handler.headers.get("Mcp-Session-Id") or "").strip()
@@ -253,11 +273,11 @@ def handle_mcp_sse(handler: Any, route: RouteTarget) -> None:
             extra_headers={"Retry-After": "5"},
         )
         return
-    handler._run_direct_sse_stream(target_id, sid, pool.worker(worker_id), sessions)
+    run_direct_sse_stream(handler, target_id, sid, pool.worker(worker_id), sessions)
 
 
 def run_direct_sse_stream(
-    handler: Any,
+    handler: BridgeHandlerProtocol,
     target_id: str,
     sid: str,
     worker: MCPChildWorker,
@@ -276,7 +296,7 @@ def run_direct_sse_stream(
             })
             return
         _log(format_mcp_log_summary(target_id, event="sse_open", worker=worker.slot_id, sid=sid))
-        handler._stream_sse_events(sid, q)
+        stream_sse_events(handler, sid, q)
     except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
         pass
     finally:

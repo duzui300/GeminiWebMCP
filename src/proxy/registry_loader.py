@@ -86,21 +86,24 @@ def _is_valid_server_id(server_id: Any) -> bool:
     return bool(_SERVER_ID_RE.match(server_id))
 
 
-def _load_registry_readonly() -> Any:
+def _load_registry_readonly(cfg: Optional[config.ProxyConfig] = None) -> Any:
     reg_mod = config.resolve_attr("_registry_mod", _registry_mod)
     if reg_mod is not None:
-        return reg_mod.load_registry(path=str(config.get_setting("REGISTRY_FILE")))
+        return reg_mod.load_registry(path=config.resolve_config(cfg).registry_file)
     return _FallbackRegistrySnapshot()
 
 
-def load_registry_readonly() -> Any:
+def load_registry_readonly(cfg: Optional[config.ProxyConfig] = None) -> Any:
     """Load registry snapshot, honoring any test monkeypatch on proxy.routing without importing it."""
     routing_mod = sys.modules.get("proxy.routing")
     if routing_mod is not None:
         override = getattr(routing_mod, "_load_registry_readonly", None)
         if callable(override) and override is not _load_registry_readonly:
-            return override()
-    return _load_registry_readonly()
+            try:
+                return override(cfg=cfg)
+            except TypeError:
+                return override()
+    return _load_registry_readonly(cfg=cfg)
 
 
 __all__ = [

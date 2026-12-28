@@ -6,6 +6,7 @@ import threading
 from typing import Mapping, Any, Dict, List, Optional, Tuple
 
 import registry as mcp_registry
+from common.types import ApiErrorItem
 from common.aggregate import resolve_aggregate_mode as _resolve_aggregate_mode
 
 from .servers_serializers import (
@@ -26,10 +27,11 @@ def get_server_snippets(
     proxy_port: int,
     public_host: str,
     public_base_domain: str = "",
+    env: Optional[Mapping[str, str]] = None,
 ) -> Tuple[int, Dict[str, Any]]:
     """Return copy-ready client connection snippets for a registered server ID."""
     try:
-        snap = load_registry_snapshot(registry_path)
+        snap = load_registry_snapshot(registry_path, env=env)
     except mcp_registry.RegistryError as exc:
         return 500, {"error": "registry_error", "detail": str(exc)}
     spec = snap.get_server(server_id)
@@ -38,6 +40,7 @@ def get_server_snippets(
     agg = _resolve_aggregate_mode(
         snap.aggregate_mode,
         enabled_count=len(snap.list_enabled_servers()),
+        env=env,
     )
     snippets = mcp_registry.build_client_snippets(
         spec,
@@ -59,10 +62,11 @@ def get_aggregated_snippets(
     proxy_port: int,
     public_host: str,
     public_base_domain: str = "",
+    env: Optional[Mapping[str, str]] = None,
 ) -> Tuple[int, Dict[str, Any]]:
     """Return copy-ready client connection snippets for the aggregated /mcp endpoint."""
     try:
-        snap = load_registry_snapshot(registry_path)
+        snap = load_registry_snapshot(registry_path, env=env)
     except mcp_registry.RegistryError as exc:
         return 500, {"error": "registry_error", "detail": str(exc)}
     snippets = mcp_registry.build_aggregated_snippets(
@@ -70,6 +74,7 @@ def get_aggregated_snippets(
         public_host=public_host,
         proxy_port=proxy_port,
         public_base_domain=public_base_domain,
+        env=env,
     )
     return 200, snippets
 
@@ -81,10 +86,11 @@ def get_bundle_snippets(
     proxy_port: int,
     public_host: str,
     public_base_domain: str = "",
+    env: Optional[Mapping[str, str]] = None,
 ) -> Tuple[int, Dict[str, Any]]:
     """Return copy-ready client connection snippets for a configured virtual bundle ID."""
     try:
-        snap = load_registry_snapshot(registry_path)
+        snap = load_registry_snapshot(registry_path, env=env)
     except mcp_registry.RegistryError as exc:
         return 500, {"error": "registry_error", "detail": str(exc)}
     bundle = snap.get_bundle(bundle_id)
@@ -110,14 +116,15 @@ def list_bundles(
     proxy_port: int,
     public_host: str,
     public_base_domain: str = "",
+    env: Optional[Mapping[str, str]] = None,
 ) -> Tuple[int, Dict[str, Any]]:
     """List all configured virtual bundles."""
     try:
-        snap = load_registry_snapshot(registry_path)
+        snap = load_registry_snapshot(registry_path, env=env)
     except mcp_registry.RegistryError as exc:
         return 500, {"error": "registry_error", "detail": str(exc)}
     enabled_ids = [sp.id for sp in snap.list_enabled_servers()]
-    agg = _resolve_aggregate_mode(snap.aggregate_mode, enabled_count=len(enabled_ids))
+    agg = _resolve_aggregate_mode(snap.aggregate_mode, enabled_count=len(enabled_ids), env=env)
     bundles = [
         serialize_bundle_spec(
             b,
@@ -137,63 +144,65 @@ def list_bundles(
     }
 
 
-def _extract_bundle_payload(
+def _parse_bundle_members(
     body: Mapping[str, Any],
-    *,
+    existing_bundle: Optional[mcp_registry.BundleSpec],
     bundle_id: str,
-    existing_bundle: Optional[mcp_registry.BundleSpec] = None,
-) -> Tuple[Optional[Dict[str, Any]], List[Dict[str, Any]]]:
-    errors: List[Dict[str, Any]] = []
-    if "servers" in body or existing_bundle is None:
-        raw_servers = body.get("servers")
-        if not isinstance(raw_servers, list) or len(raw_servers) == 0:
-            errors.append(
-                _make_error_item("servers", "Select at least one member server", server_id=bundle_id)
-            )
-            members: List[str] = []
-        else:
-            members = [str(s).strip() for s in raw_servers if isinstance(s, str) and s.strip()]
-            if not members:
-                errors.append(
-                    _make_error_item("servers", "Select at least one member server", server_id=bundle_id)
-                )
-    else:
-        members = list(existing_bundle.servers)
+    errors: List[ApiErrorItem],
+) -> List[str]:
+    if "servers" not in body and existing_bundle is not None:
+        return list(existing_bundle.servers)
+    raw_servers = body.get("servers")
+    if not isinstance(raw_servers, list) or not raw_servers:
+        errors.append(_make_error_item("servers", "Select at least one member server", server_id=bundle_id))
+        return []
+    members = [str(s).strip() for s in raw_servers if isinstance(s, str) and s.strip()]
+    if not members:
+        errors.append(_make_error_item("servers", "Select at least one member server", server_id=bundle_id))
+    return members
 
-    if "description" in body:
-        desc = body.get("description", "")
-        if desc is None:
-            desc = ""
-        elif not isinstance(desc, str):
-            errors.append(_make_error_item("description", "description must be a string", server_id=bundle_id))
-            desc = ""
-    elif existing_bundle is not None:
-        desc = existing_bundle.description
-    else:
-        desc = ""
 
-    host_alias: Optional[str] = None
-    if "host_alias" in body:
-        raw_alias = body.get("host_alias")
-        if raw_alias is None:
-            host_alias = None
-        elif not isinstance(raw_alias, str):
-            errors.append(_make_error_item("host_alias", "host_alias must be a string", server_id=bundle_id))
-        else:
-            cleaned_alias = raw_alias.strip().lower()
-            host_alias = cleaned_alias if cleaned_alias else None
-    elif existing_bundle is not None:
-        host_alias = existing_bundle.host_alias
+def _parse_bundle_description(
+    body: Mapping[str, Any],
+    existing_bundle: Optional[mcp_registry.BundleSpec],
+    bundle_id: str,
+    errors: List[ApiErrorItem],
+) -> str:
+    if "description" not in body:
+        return existing_bundle.description if existing_bundle is not None else ""
+    desc = body.get("description", "")
+    if desc is None:
+        return ""
+    if not isinstance(desc, str):
+        errors.append(_make_error_item("description", "description must be a string", server_id=bundle_id))
+        return ""
+    return desc
 
-    if errors:
-        return None, errors
 
-    b_dict: Dict[str, Any] = {"servers": members}
-    if desc.strip():
-        b_dict["description"] = desc.strip()
-    if host_alias is not None:
-        b_dict["host_alias"] = host_alias
+def _parse_bundle_host_alias(
+    body: Mapping[str, Any],
+    existing_bundle: Optional[mcp_registry.BundleSpec],
+    bundle_id: str,
+    errors: List[ApiErrorItem],
+) -> Optional[str]:
+    if "host_alias" not in body:
+        return existing_bundle.host_alias if existing_bundle is not None else None
+    raw_alias = body.get("host_alias")
+    if raw_alias is None:
+        return None
+    if not isinstance(raw_alias, str):
+        errors.append(_make_error_item("host_alias", "host_alias must be a string", server_id=bundle_id))
+        return None
+    cleaned = raw_alias.strip().lower()
+    return cleaned if cleaned else None
 
+
+def _attach_bundle_auth_and_tools(
+    body: Mapping[str, Any],
+    existing_bundle: Optional[mcp_registry.BundleSpec],
+    members: List[str],
+    b_dict: Dict[str, Any],
+) -> None:
     if "scopes" in body or "auth" in body:
         if isinstance(body.get("scopes"), list) and body["scopes"]:
             b_dict["auth"] = {"scopes": body["scopes"]}
@@ -213,6 +222,27 @@ def _extract_bundle_payload(
         }
         if preserved_tools:
             b_dict["tools"] = preserved_tools
+
+
+def _extract_bundle_payload(
+    body: Mapping[str, Any],
+    *,
+    bundle_id: str,
+    existing_bundle: Optional[mcp_registry.BundleSpec] = None,
+) -> Tuple[Optional[Dict[str, Any]], List[ApiErrorItem]]:
+    errors: List[ApiErrorItem] = []
+    members = _parse_bundle_members(body, existing_bundle, bundle_id, errors)
+    desc = _parse_bundle_description(body, existing_bundle, bundle_id, errors)
+    host_alias = _parse_bundle_host_alias(body, existing_bundle, bundle_id, errors)
+    if errors:
+        return None, errors
+
+    b_dict: Dict[str, Any] = {"servers": members}
+    if desc.strip():
+        b_dict["description"] = desc.strip()
+    if host_alias is not None:
+        b_dict["host_alias"] = host_alias
+    _attach_bundle_auth_and_tools(body, existing_bundle, members, b_dict)
     return b_dict, []
 
 
@@ -225,6 +255,7 @@ def create_bundle(
     public_host: str,
     public_base_domain: str = "",
     bridge_caller: BridgeCaller,
+    env: Optional[Mapping[str, str]] = None,
 ) -> Tuple[int, Dict[str, Any]]:
     """Create a new virtual bundle in mcp_servers.json and trigger Bridge reload."""
     if not isinstance(body, dict):
@@ -241,7 +272,7 @@ def create_bundle(
 
     with registry_lock:
         try:
-            snap = load_registry_snapshot(registry_path)
+            snap = load_registry_snapshot(registry_path, env=env)
         except mcp_registry.RegistryError as exc:
             return _registry_error_response(exc)
         if bundle_id in snap.servers:
@@ -291,6 +322,7 @@ def update_bundle(
     public_host: str,
     public_base_domain: str = "",
     bridge_caller: BridgeCaller,
+    env: Optional[Mapping[str, str]] = None,
 ) -> Tuple[int, Dict[str, Any]]:
     """Update an existing virtual bundle in mcp_servers.json and trigger Bridge reload."""
     try:
@@ -303,7 +335,7 @@ def update_bundle(
 
     with registry_lock:
         try:
-            snap = load_registry_snapshot(registry_path)
+            snap = load_registry_snapshot(registry_path, env=env)
         except mcp_registry.RegistryError as exc:
             return _registry_error_response(exc)
         if bundle_id not in snap.bundles:
@@ -352,11 +384,12 @@ def delete_bundle(
     registry_path: str,
     registry_lock: threading.RLock,
     bridge_caller: BridgeCaller,
+    env: Optional[Mapping[str, str]] = None,
 ) -> Tuple[int, Dict[str, Any]]:
     """Delete a virtual bundle from mcp_servers.json and trigger Bridge reload."""
     with registry_lock:
         try:
-            snap = load_registry_snapshot(registry_path)
+            snap = load_registry_snapshot(registry_path, env=env)
         except mcp_registry.RegistryError as exc:
             return _registry_error_response(exc)
         if bundle_id not in snap.bundles:
@@ -387,12 +420,17 @@ def reload_servers(bridge_caller: BridgeCaller) -> Tuple[int, Dict[str, Any]]:
     """Trigger manual Bridge reload and return appropriate HTTP status."""
     reload_info = trigger_bridge_reload(bridge_caller)
     if reload_info.get("reloaded"):
-        status = 200
-    elif not reload_info.get("bridge_reachable"):
-        status = 503
-    else:
-        status = 502
-    return status, reload_info
+        return 200, reload_info
+    if not reload_info.get("bridge_reachable"):
+        return 503, {
+            "reloaded": False,
+            "bridge_reachable": False,
+            "error": "bridge_unreachable",
+            "detail": "Local MCP Bridge is unreachable.",
+            "hint": "Ensure src/bridge.py is running on the configured bridge port and retry.",
+            "retryable": True,
+        }
+    return 502, reload_info
 
 
 __all__ = [
