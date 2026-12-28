@@ -211,6 +211,161 @@ class Fix01RuntimeEnvAndAggregateModeTests(unittest.TestCase):
                 if old_env is not None:
                     os.environ["MCP_AGGREGATE_MODE"] = old_env
 
+    def test_update_settings_remerges_live_env_file_for_startup_snapshot(self) -> None:
+        from common.envfile import bootstrap_runtime_env
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td)
+            reg_path = cfg / "servers.json"
+            _write_registry(reg_path)
+            (cfg / "env").write_text(
+                "MCP_PUBLIC_HOST=old.tail.ts.net\nMCP_AGGREGATE_MODE=default\n",
+                encoding="utf-8",
+            )
+            old_host = os.environ.pop("MCP_PUBLIC_HOST", None)
+            old_mode = os.environ.pop("MCP_AGGREGATE_MODE", None)
+            try:
+                _, snapshot, _ = bootstrap_runtime_env(str(cfg), base_env={})
+                self.assertEqual(snapshot.get("MCP_PUBLIC_HOST"), "old.tail.ts.net")
+                self.assertEqual(snapshot.get("MCP_AGGREGATE_MODE"), "default")
+
+                st, payload = settings_service.update_settings(
+                    {"public_host": "new.tail.ts.net", "aggregate_mode": "aggregated"},
+                    conf_dir=str(cfg),
+                    registry_path=str(reg_path),
+                    registry_lock=threading.RLock(),
+                    bridge_port=8010,
+                    proxy_port=8020,
+                    bridge_caller=_noop_caller,
+                    proxy_caller=_noop_caller,
+                    env=snapshot,
+                )
+                self.assertEqual(st, 200, payload)
+                self.assertEqual(payload["public_host"], "new.tail.ts.net")
+                self.assertEqual(payload["public_host_source"], "env_file")
+                self.assertEqual(payload["aggregate_mode"], "aggregated")
+                self.assertEqual(payload["effective_aggregate_mode"], "aggregated")
+                self.assertEqual(payload["aggregate_mode_source"], "registry")
+                env_text = (cfg / "env").read_text(encoding="utf-8")
+                self.assertIn("MCP_PUBLIC_HOST=new.tail.ts.net", env_text)
+                self.assertNotIn("MCP_AGGREGATE_MODE", env_text)
+            finally:
+                if old_host is not None:
+                    os.environ["MCP_PUBLIC_HOST"] = old_host
+                if old_mode is not None:
+                    os.environ["MCP_AGGREGATE_MODE"] = old_mode
+
+    def test_live_admin_server_settings_update_overrides_env_file_startup_snapshot(self) -> None:
+        from common.envfile import bootstrap_runtime_env
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td)
+            reg_path = cfg / "servers.json"
+            _write_registry(reg_path)
+            (cfg / "owner_code").write_text("secret-owner-code\n", encoding="utf-8")
+            (cfg / "env").write_text(
+                "MCP_PUBLIC_HOST=old.tail.ts.net\nMCP_AGGREGATE_MODE=default\n",
+                encoding="utf-8",
+            )
+
+            old_host = os.environ.pop("MCP_PUBLIC_HOST", None)
+            old_mode = os.environ.pop("MCP_AGGREGATE_MODE", None)
+            _, snapshot, _ = bootstrap_runtime_env(
+                str(cfg),
+                base_env={},
+                env_keys=("MCP_CONF_DIR", "MCP_PROXY_CONF"),
+                bind_admin_key=True,
+            )
+            srv = AdminServer(
+                ("127.0.0.1", 0),
+                conf_dir=str(cfg),
+                registry_path=str(reg_path),
+                bridge_port=1,
+                proxy_port=1,
+                env=snapshot,
+            )
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                origin = f"http://127.0.0.1:{port}"
+                conn.request(
+                    "POST",
+                    "/api/auth/login",
+                    body=json.dumps({"owner_code": "secret-owner-code"}),
+                    headers={"Content-Type": "application/json", "Origin": origin},
+                )
+                login_resp = conn.getresponse()
+                login_data = json.loads(login_resp.read().decode("utf-8"))
+                self.assertEqual(login_resp.status, 200, login_data)
+                cookie = login_resp.getheader("Set-Cookie", "").split(";", 1)[0]
+                csrf = login_data["csrf_token"]
+
+                # Before update: startup env-file values are active.
+                conn.request("GET", "/api/settings", headers={"Cookie": cookie})
+                pre_resp = conn.getresponse()
+                pre_data = json.loads(pre_resp.read().decode("utf-8"))
+                self.assertEqual(pre_resp.status, 200)
+                self.assertEqual(pre_data["public_host"], "old.tail.ts.net")
+                self.assertEqual(pre_data["public_host_source"], "env_file")
+                self.assertEqual(pre_data["effective_aggregate_mode"], "default")
+                self.assertEqual(pre_data["aggregate_mode_source"], "env")
+
+                # Update host and aggregate_mode via API.
+                conn.request(
+                    "POST",
+                    "/api/settings",
+                    body=json.dumps({
+                        "public_host": "new.tail.ts.net",
+                        "aggregate_mode": "aggregated",
+                    }),
+                    headers={
+                        "Content-Type": "application/json",
+                        "Cookie": cookie,
+                        "Origin": origin,
+                        "X-CSRF-Token": csrf,
+                    },
+                )
+                upd_resp = conn.getresponse()
+                upd_data = json.loads(upd_resp.read().decode("utf-8"))
+                self.assertEqual(upd_resp.status, 200, upd_data)
+                self.assertEqual(upd_data["public_host"], "new.tail.ts.net")
+                self.assertEqual(upd_data["public_host_source"], "env_file")
+                self.assertEqual(upd_data["aggregate_mode"], "aggregated")
+                self.assertEqual(upd_data["effective_aggregate_mode"], "aggregated")
+                self.assertEqual(upd_data["aggregate_mode_source"], "registry")
+
+                # Subsequent /api/settings immediately reflects the live values.
+                conn.request("GET", "/api/settings", headers={"Cookie": cookie})
+                post_resp = conn.getresponse()
+                post_data = json.loads(post_resp.read().decode("utf-8"))
+                self.assertEqual(post_resp.status, 200)
+                self.assertEqual(post_data["public_host"], "new.tail.ts.net")
+                self.assertEqual(post_data["public_host_source"], "env_file")
+                self.assertEqual(post_data["aggregate_mode"], "aggregated")
+                self.assertEqual(post_data["effective_aggregate_mode"], "aggregated")
+                self.assertEqual(post_data["aggregate_mode_source"], "registry")
+
+                # Subsequent /api/overview immediately reflects the live values too.
+                conn.request("GET", "/api/overview", headers={"Cookie": cookie})
+                ov_resp = conn.getresponse()
+                ov_data = json.loads(ov_resp.read().decode("utf-8"))
+                self.assertEqual(ov_resp.status, 200, ov_data)
+                self.assertEqual(ov_data["isolation"]["public_host"], "new.tail.ts.net")
+                self.assertEqual(ov_data["aggregated_url"], "https://new.tail.ts.net/mcp")
+                self.assertEqual(ov_data["effective_aggregate_mode"], "aggregated")
+                self.assertEqual(ov_data["aggregate_mode_source"], "registry")
+                self.assertTrue(ov_data["aggregate_active"])
+                conn.close()
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                if old_host is not None:
+                    os.environ["MCP_PUBLIC_HOST"] = old_host
+                if old_mode is not None:
+                    os.environ["MCP_AGGREGATE_MODE"] = old_mode
+
 
 class Fix02NonAsciiCsrfTests(unittest.TestCase):
     """Fix 2 (75d60f07): non-ASCII CSRF token and session cookie fail closed without 500."""

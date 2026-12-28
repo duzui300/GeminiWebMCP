@@ -218,6 +218,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             (effective_host, effective_port),
             conf_dir=resolved_conf,
             env=effective_env,
+            process_env=os.environ,
         )
     except ValueError as exc:
         _emit_startup_error(str(exc), as_json=bool(args.json), prog=parser.prog)

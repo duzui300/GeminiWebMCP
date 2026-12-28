@@ -18,7 +18,7 @@ from common.config_source import (
     write_env_updates,
     write_public_host_settings,
 )
-from common.envfile import SAFE_ENV_FILE_KEYS, parse_env_file
+from common.envfile import SAFE_ENV_FILE_KEYS, load_merged_env, parse_env_file
 from common.files import read_single_line_file
 
 from .servers_serializers import BridgeCaller, _build_registry_payload, load_registry_snapshot
@@ -34,6 +34,27 @@ _EDITABLE_ENV_KEYS = (
     "MCP_UPSTREAM_TIMEOUT",
     "MCP_UPSTREAM_SSE_TIMEOUT",
 )
+
+
+def _strip_env_file_defaults(
+    env: Optional[Mapping[str, str]],
+    conf_dir: str,
+    *,
+    process_env: Optional[Mapping[str, str]] = None,
+) -> Optional[Mapping[str, str]]:
+    """Separate explicit process-env overrides from values loaded from <conf_dir>/env."""
+    if process_env is not None:
+        return process_env
+    if env is None:
+        return None
+    parsed = parse_env_file(os.path.join(conf_dir, "env"))
+    if not parsed.values:
+        return env
+    return {
+        k: v
+        for k, v in env.items()
+        if not (k in parsed.values and parsed.values[k] == v and os.environ.get(k) != v)
+    }
 
 
 def _aggregate_state(
@@ -83,13 +104,15 @@ def get_settings(
     detect_fn: Optional[Callable[..., str]] = None,
     include_detect: bool = False,
     env: Optional[Mapping[str, str]] = None,
+    process_env: Optional[Mapping[str, str]] = None,
 ) -> Tuple[int, Dict[str, Any]]:
     """Return sanitized effective settings from the unified config source."""
+    effective_process_env = _strip_env_file_defaults(env, conf_dir, process_env=process_env)
     public_host, host_source = _resolve_with_fallback(
-        conf_dir, "host", public_host_fallback, env=env
+        conf_dir, "host", public_host_fallback, env=effective_process_env
     )
     base_domain, base_source = _resolve_with_fallback(
-        conf_dir, "domain", public_base_domain_fallback, env=env
+        conf_dir, "domain", public_base_domain_fallback, env=effective_process_env
     )
     configured_mode, effective_mode, mode_source, enabled_count = _aggregate_state(
         registry_path, env=env
@@ -202,10 +225,12 @@ def update_settings(
     proxy_caller: ProxyCaller,
     detect_fn: Optional[Callable[..., str]] = None,
     env: Optional[Mapping[str, str]] = None,
+    process_env: Optional[Mapping[str, str]] = None,
 ) -> Tuple[int, Dict[str, Any]]:
     """Validate and apply settings changes from the GUI, then hot-reload services."""
     if not isinstance(body, dict):
         return 400, {"error": "invalid_request", "detail": "Request body must be a JSON object"}
+    effective_process_env = _strip_env_file_defaults(env, conf_dir, process_env=process_env)
     allowed = {"public_host", "public_base_domain", "aggregate_mode", "auto_detect_host", "env"}
     unknown = sorted(set(body.keys()) - allowed)
     if unknown:
@@ -278,6 +303,11 @@ def update_settings(
             pass
 
     reload_info = trigger_stack_reload(bridge_caller, proxy_caller)
+    post_env: Optional[Mapping[str, str]]
+    if env is None and process_env is None:
+        post_env = None
+    else:
+        post_env, _ = load_merged_env(conf_dir, base_env=effective_process_env)
     status, payload = get_settings(
         conf_dir=conf_dir,
         registry_path=registry_path,
@@ -286,7 +316,8 @@ def update_settings(
         admin_port=admin_port,
         detect_fn=detect_fn,
         include_detect=False,
-        env=env,
+        env=post_env,
+        process_env=effective_process_env,
     )
     payload["reload"] = reload_info
     payload["updated_at"] = int(time.time())
@@ -305,6 +336,7 @@ def auto_configure_public_host(
     proxy_caller: ProxyCaller,
     detect_fn: Optional[Callable[..., str]] = None,
     env: Optional[Mapping[str, str]] = None,
+    process_env: Optional[Mapping[str, str]] = None,
 ) -> Tuple[int, Dict[str, Any]]:
     """Detect the Tailscale hostname, persist it, and hot-reload services."""
     runner = detect_fn or detect_tailscale_host
@@ -326,6 +358,7 @@ def auto_configure_public_host(
         proxy_caller=proxy_caller,
         detect_fn=detect_fn,
         env=env,
+        process_env=process_env,
     )
 
 

@@ -282,6 +282,7 @@ def repair_health(
     proxy_caller: ProxyCaller,
     detect_fn: Optional[Callable[..., str]] = None,
     env: Optional[Mapping[str, str]] = None,
+    process_env: Optional[Mapping[str, str]] = None,
 ) -> Tuple[int, Dict[str, Any]]:
     """Run one safe one-click repair action requested by the health check UI."""
     if not isinstance(body, dict):
@@ -299,6 +300,7 @@ def repair_health(
             proxy_caller=proxy_caller,
             detect_fn=detect_fn,
             env=env,
+            process_env=process_env,
         )
         payload["action"] = action
         return status, payload

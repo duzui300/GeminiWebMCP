@@ -54,6 +54,7 @@ def handle_settings(
         detect_fn=server.detect_public_host_cached,
         include_detect=detect,
         env=server._runtime_env(),
+        process_env=server._process_env(),
     )
 
 
@@ -73,6 +74,7 @@ def handle_settings_update(
         proxy_caller=kwargs["proxy_caller"],
         detect_fn=server.detect_public_host_cached,
         env=server._runtime_env(),
+        process_env=server._process_env(),
     )
     if result[0] < 300:
         server._probe_cache.clear()
@@ -116,6 +118,7 @@ def handle_health_repair(
         proxy_caller=kwargs["proxy_caller"],
         detect_fn=lambda: server.detect_public_host_cached(force=True),
         env=server._runtime_env(),
+        process_env=server._process_env(),
     )
     if result[0] < 300:
         server._probe_cache.clear()
