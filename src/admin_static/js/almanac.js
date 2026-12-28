@@ -40,15 +40,13 @@ export function computeLunarPhase(epochSeconds) {
   return { phase, illumPct, name, pathD };
 }
 
-export function renderCelestialAlmanac(ov) {
-  if (!ov || !$("almanac-panel")) return;
-  const iso = ov.isolation || {};
-  const oauth = ov.oauth || {};
-  const epochSec = typeof ov.epoch === "number" && ov.epoch > 0
-    ? ov.epoch
-    : Math.floor(Date.now() / 1000);
+function toggleBrassEclipse(el, isBrass) {
+  if (!el) return;
+  el.classList.toggle("is-brass", Boolean(isBrass));
+  el.classList.toggle("is-eclipse", !isBrass);
+}
 
-  // 1. Live Lunar Phase Medallion & UTC Stamp
+function renderAlmanacLunar(epochSec) {
   const lunar = computeLunarPhase(epochSec);
   const litEl = $("almanac-lunar-lit");
   if (litEl) {
@@ -56,9 +54,7 @@ export function renderCelestialAlmanac(ov) {
     litEl.setAttribute("fill", lunar.illumPct > 2 ? "#D4AF37" : "none");
   }
   const phaseLabel = $("almanac-phase-label");
-  if (phaseLabel) {
-    phaseLabel.textContent = `${lunar.name} · ${lunar.illumPct}%`;
-  }
+  if (phaseLabel) phaseLabel.textContent = `${lunar.name} · ${lunar.illumPct}%`;
   const siderealBadge = $("almanac-sidereal-badge");
   if (siderealBadge) {
     const dt = new Date(epochSec * 1000);
@@ -66,88 +62,76 @@ export function renderCelestialAlmanac(ov) {
     const mm = String(dt.getUTCMinutes()).padStart(2, "0");
     siderealBadge.textContent = `UTC ${hh}:${mm}`;
   }
+}
 
-  // 2. Row 1: Active Route & Isolation Sigil
-  const routeVal = $("almanac-route-value");
-  const isoBadge = $("almanac-isolation-badge");
-  const routeSigil = $("almanac-route-sigil");
+function resolveAlmanacRouteMode(ov) {
   const isAgg = state.selectedServerId === "__aggregate__";
-  const matchedBundle = (ov.bundles || []).find((b) => b.id === state.selectedServerId);
+  if (isAgg) return { routeText: "/mcp (agg)", modeLabel: "AGGREGATED" };
+  const routeText = `/mcp/${state.selectedServerId}`;
+  if ((ov.bundles || []).some((b) => b.id === state.selectedServerId)) {
+    return { routeText, modeLabel: "BUNDLE" };
+  }
   const configuredSrv = (ov.servers || []).find((s) => s.id === state.selectedServerId);
   const fullSrv = state.serversData && Array.isArray(state.serversData.servers)
     ? state.serversData.servers.find((s) => s.id === state.selectedServerId)
     : null;
+  const rawIso = (configuredSrv && configuredSrv.session_isolation)
+    || (fullSrv && (fullSrv.session_isolation || fullSrv.isolation))
+    || "shared";
+  return { routeText, modeLabel: String(rawIso).toUpperCase() };
+}
 
-  if (routeVal) {
-    routeVal.textContent = isAgg ? "/mcp (agg)" : `/mcp/${state.selectedServerId}`;
-  }
-  let modeLabel = "SHARED";
-  if (isAgg) {
-    modeLabel = "AGGREGATED";
-  } else if (matchedBundle) {
-    modeLabel = "BUNDLE";
-  } else {
-    const rawIso = (configuredSrv && configuredSrv.session_isolation)
-      || (fullSrv && (fullSrv.session_isolation || fullSrv.isolation))
-      || "shared";
-    modeLabel = String(rawIso).toUpperCase();
-  }
-  if (isoBadge) {
-    isoBadge.textContent = modeLabel;
-    isoBadge.classList.toggle("is-brass", Boolean(iso.bridge_reachable));
-    isoBadge.classList.toggle("is-eclipse", !iso.bridge_reachable);
-  }
-  if (routeSigil) {
-    routeSigil.classList.toggle("is-brass", Boolean(iso.bridge_reachable));
-    routeSigil.classList.toggle("is-eclipse", !iso.bridge_reachable);
-  }
+function renderAlmanacRouteAndOAuth(ov, iso, oauth) {
+  const { routeText, modeLabel } = resolveAlmanacRouteMode(ov);
+  const routeVal = $("almanac-route-value");
+  if (routeVal) routeVal.textContent = routeText;
+  const isoBadge = $("almanac-isolation-badge");
+  if (isoBadge) isoBadge.textContent = modeLabel;
+  toggleBrassEclipse(isoBadge, iso.bridge_reachable);
+  toggleBrassEclipse($("almanac-route-sigil"), iso.bridge_reachable);
 
-  // 3. Row 2: OAuth Covenant Posture & Pure SVG Meter Bar
   const clients = Number(oauth.clients_count || 0);
   const tokens = Number(oauth.tokens_count || 0);
   const pending = Number(oauth.pending_count || 0);
   const oauthSummary = $("almanac-oauth-summary");
-  if (oauthSummary) {
-    oauthSummary.textContent = `${clients} CLIENTS · ${tokens} TOKENS · ${pending} PENDING`;
-  }
-  const covenantSigil = $("almanac-covenant-sigil");
-  if (covenantSigil) {
-    covenantSigil.classList.toggle("is-brass", Boolean(iso.proxy_reachable));
-    covenantSigil.classList.toggle("is-eclipse", !iso.proxy_reachable);
-  }
-  const meterFill = $("almanac-meter-fill");
-  if (meterFill) {
-    const maxMeterW = 219;
-    if (!iso.proxy_reachable) {
-      meterFill.setAttribute("width", String(maxMeterW));
-      meterFill.setAttribute("fill", "#DC2626");
-    } else {
-      const activityScore = clients * 18 + tokens * 22 + pending * 40;
-      const fillW = Math.min(maxMeterW, Math.max(18, activityScore));
-      meterFill.setAttribute("width", String(fillW));
-      meterFill.setAttribute("fill", pending > 0 ? "#F2CA50" : "#D4AF37");
-    }
-  }
+  if (oauthSummary) oauthSummary.textContent = `${clients} CLIENTS · ${tokens} TOKENS · ${pending} PENDING`;
+  toggleBrassEclipse($("almanac-covenant-sigil"), iso.proxy_reachable);
 
-  // 4. Row 3: Loopback Seal & Gateway Conduit
+  const meterFill = $("almanac-meter-fill");
+  if (!meterFill) return;
+  const maxMeterW = 219;
+  if (!iso.proxy_reachable) {
+    meterFill.setAttribute("width", String(maxMeterW));
+    meterFill.setAttribute("fill", "#DC2626");
+  } else {
+    const fillW = Math.min(maxMeterW, Math.max(18, clients * 18 + tokens * 22 + pending * 40));
+    meterFill.setAttribute("width", String(fillW));
+    meterFill.setAttribute("fill", pending > 0 ? "#F2CA50" : "#D4AF37");
+  }
+}
+
+function renderAlmanacConduit(iso) {
   const proxyPort = (iso.proxy_bind || "127.0.0.1:8020").split(":").pop();
   const bridgePort = (iso.bridge_bind || "127.0.0.1:8010").split(":").pop();
   const conduitPorts = $("almanac-conduit-ports");
-  if (conduitPorts) {
-    conduitPorts.textContent = `${proxyPort} → ${bridgePort}`;
-  }
+  if (conduitPorts) conduitPorts.textContent = `${proxyPort} → ${bridgePort}`;
   const bothOk = Boolean(iso.proxy_reachable && iso.bridge_reachable);
   const bothDown = Boolean(!iso.proxy_reachable && !iso.bridge_reachable);
   const conduitState = $("almanac-conduit-state");
-  if (conduitState) {
-    conduitState.textContent = bothOk ? "SEALED" : (bothDown ? "ECLIPSE" : "DEGRADED");
-    conduitState.classList.toggle("is-brass", bothOk);
-    conduitState.classList.toggle("is-eclipse", !bothOk);
-  }
-  const conduitSigil = $("almanac-conduit-sigil");
-  if (conduitSigil) {
-    conduitSigil.classList.toggle("is-brass", bothOk);
-    conduitSigil.classList.toggle("is-eclipse", !bothOk);
-  }
+  if (conduitState) conduitState.textContent = bothOk ? "SEALED" : (bothDown ? "ECLIPSE" : "DEGRADED");
+  toggleBrassEclipse(conduitState, bothOk);
+  toggleBrassEclipse($("almanac-conduit-sigil"), bothOk);
+}
+
+export function renderCelestialAlmanac(ov) {
+  if (!ov || !$("almanac-panel")) return;
+  const iso = ov.isolation || {};
+  const oauth = ov.oauth || {};
+  const epochSec = typeof ov.epoch === "number" && ov.epoch > 0
+    ? ov.epoch
+    : Math.floor(Date.now() / 1000);
+  renderAlmanacLunar(epochSec);
+  renderAlmanacRouteAndOAuth(ov, iso, oauth);
+  renderAlmanacConduit(iso);
 }
 

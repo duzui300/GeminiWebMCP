@@ -23,7 +23,10 @@ class SimpleModeStaticContracts(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.html = (STATIC / "index.html").read_text(encoding="utf-8")
-        cls.css = (STATIC / "app.css").read_text(encoding="utf-8")
+        cls.css = "\n".join(
+            (STATIC / "css" / mod).read_text(encoding="utf-8")
+            for mod in admin_mod._CSS_MODULES
+        )
         cls.app_js = (STATIC / "app.js").read_text(encoding="utf-8")
         cls.auth_js = (JS / "auth.js").read_text(encoding="utf-8")
 

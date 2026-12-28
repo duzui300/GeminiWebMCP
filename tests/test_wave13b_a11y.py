@@ -43,17 +43,49 @@ def _parse_root_vars(css_text: str) -> dict[str, str]:
     }
 
 
+import sys
+if str(ROOT_DIR / "src") not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR / "src"))
+
+import admin as admin_mod  # noqa: E402
+
+CSS_DIR = STATIC_DIR / "css"
+
+
 class TestWave13BContrastAndA11y(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
-        cls.css = (STATIC_DIR / "app.css").read_text(encoding="utf-8")
+        cls.css_files = {
+            mod: (CSS_DIR / mod).read_text(encoding="utf-8")
+            for mod in admin_mod._CSS_MODULES
+        }
+        cls.css = "\n".join(cls.css_files[mod] for mod in admin_mod._CSS_MODULES)
         cls.app_js = (STATIC_DIR / "app.js").read_text(encoding="utf-8")
         cls.js_files = {
             p.name: p.read_text(encoding="utf-8")
             for p in sorted(JS_DIR.glob("*.js"))
         }
-        cls.root_vars = _parse_root_vars(cls.css)
+        cls.root_vars = _parse_root_vars(cls.css_files["tokens.css"])
+
+    def test_modular_css_manifest_parity_and_hygiene(self) -> None:
+        disk_css = sorted(p.name for p in CSS_DIR.glob("*.css"))
+        self.assertEqual(set(disk_css), set(admin_mod._CSS_MODULES))
+        self.assertEqual(admin_mod._CSS_MODULES[0], "tokens.css")
+        self.assertEqual(admin_mod._CSS_MODULES[-1], "responsive.css")
+        links = re.findall(r'<link\s+rel="stylesheet"\s+href="/static/css/([^"]+)"\s*/?>', self.html)
+        self.assertEqual(tuple(links), tuple(admin_mod._CSS_MODULES))
+        for mod, content in self.css_files.items():
+            self.assertNotIn("https://", content, f"External URL in css/{mod}")
+            self.assertNotIn("data:", content.lower(), f"data: URI in css/{mod}")
+            self.assertNotIn("@import", content.lower(), f"@import chain in css/{mod}")
+        self.assertEqual(
+            len(re.findall(r"@media\s*\(max-width:\s*720px\)", self.css)),
+            1,
+            "Expected consolidated single @media (max-width: 720px) block",
+        )
+        self.assertNotIn(".almanac-sigil.is-muted", self.css)
+        self.assertNotIn(".log-lvl-err", self.css)
 
     def test_wcag_aa_eclipse_text_contrast(self) -> None:
         eclipse_text = self.root_vars.get("--eclipse-text", "")

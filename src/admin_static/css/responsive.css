@@ -1,0 +1,332 @@
+/* Astrolabe Admin — Consolidated Responsive Breakpoints & Reduced Motion */
+
+/* ---- Responsive ---- */
+@media (max-width: 1080px) {
+  .workspace {
+    grid-template-columns: 1fr;
+  }
+
+  .pane-left {
+    position: relative;
+    top: auto;
+    max-height: none;
+    overflow: visible;
+  }
+
+  .pane-left-scroll {
+    overflow-y: visible;
+  }
+
+  .tester-results-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (min-width: 801px) and (max-width: 1080px) {
+  .topbar {
+    flex-wrap: nowrap;
+    gap: 6px;
+    padding: 6px 12px;
+    min-height: 44px;
+  }
+
+  .topbar-left,
+  .topbar-center,
+  .topbar-right {
+    gap: 6px;
+  }
+
+  .brand-title {
+    font-size: 14px;
+    letter-spacing: 0.12em;
+  }
+
+  .server-switcher-wrap {
+    max-width: 150px;
+  }
+
+  .status-badge {
+    padding: 3px 7px;
+    font-size: 10px;
+  }
+
+  .topbar-right .btn {
+    padding: 4px 8px;
+    font-size: 10px;
+  }
+}
+
+@media (max-width: 800px) {
+  .topbar {
+    display: grid;
+    grid-template-columns: 1fr auto auto;
+    gap: 6px;
+    padding: 8px 12px;
+    align-items: center;
+  }
+
+  .topbar-left,
+  .topbar-right {
+    display: contents;
+  }
+
+  .brand {
+    grid-column: 1;
+    grid-row: 1;
+    min-width: 0;
+  }
+
+  .brand-title {
+    font-size: 15px;
+    letter-spacing: 0.14em;
+  }
+
+  .topbar-divider {
+    display: none;
+  }
+
+  .status-drawer-toggle {
+    display: inline-flex;
+    grid-column: 2;
+    grid-row: 1;
+    padding: 4px 8px;
+    font-size: 10px;
+  }
+
+  #logout-btn {
+    grid-column: 3;
+    grid-row: 1;
+    padding: 4px 8px;
+    font-size: 10px;
+  }
+
+  .server-switcher-wrap {
+    grid-column: 1 / 3;
+    grid-row: 2;
+    max-width: none;
+    width: 100%;
+  }
+
+  #widget-view-btn {
+    grid-column: 3;
+    grid-row: 2;
+    padding: 5px 8px;
+    font-size: 10px;
+  }
+
+  #topbar-status-drawer {
+    display: none;
+    grid-column: 1 / -1;
+    grid-row: 3;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+    padding-top: 6px;
+    border-top: 1px solid var(--border-hairline);
+  }
+
+  #topbar-status-drawer.is-open {
+    display: flex;
+  }
+
+  #topbar-status-drawer .status-badge {
+    width: 100%;
+    justify-content: flex-start;
+  }
+
+  .app-shell.widget-mode .topbar {
+    display: flex;
+    flex-wrap: nowrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 10px;
+  }
+
+  .app-shell.widget-mode .topbar-left,
+  .app-shell.widget-mode .topbar-right {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .app-shell.widget-mode .brand,
+  .app-shell.widget-mode .status-drawer-toggle,
+  .app-shell.widget-mode .server-switcher-wrap,
+  .app-shell.widget-mode #widget-view-btn {
+    grid-column: auto;
+    grid-row: auto;
+  }
+}
+
+@media (max-width: 640px) {
+  .workspace {
+    padding: 12px;
+    gap: 12px;
+  }
+
+  .pane-left-scroll {
+    padding: 14px 12px;
+  }
+
+  .covenant-grid {
+    justify-content: center;
+  }
+
+  .covenant-card {
+    width: 100%;
+    max-width: 320px;
+  }
+
+  .almanac-panel {
+    padding: 9px 9px;
+  }
+
+  .almanac-row-val {
+    font-size: 10px;
+  }
+
+  .kpi-label {
+    font-size: 9px;
+    letter-spacing: 0.02em;
+  }
+
+  .tab-bar {
+    padding: 10px 36px 0 12px;
+    gap: 16px;
+  }
+
+  .tab-panel {
+    padding: 14px 12px;
+  }
+
+  .form-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .form-span-2 {
+    grid-column: span 1;
+  }
+
+  .env-row {
+    grid-template-columns: 1fr;
+  }
+
+  .import-split-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .connect-drawer {
+    width: 100vw;
+  }
+}
+
+@media (max-width: 720px) {
+  .diag-remediation-box {
+    margin-left: 0;
+  }
+
+  .diag-check-msg {
+    text-align: left;
+  }
+
+  .bundle-tool-fields {
+    grid-template-columns: 1fr;
+  }
+
+  .simple-title {
+    font-size: 20px;
+  }
+
+  .simple-pending-item {
+    align-items: stretch;
+  }
+
+  .simple-pending-actions {
+    width: 100%;
+  }
+
+  .simple-pending-actions .btn {
+    flex: 1 1 auto;
+  }
+
+  .simple-url-row .btn {
+    width: 100%;
+  }
+
+  .simple-tool-side {
+    width: 100%;
+  }
+}
+
+/* ---- Reduced Motion ---- */
+@media (prefers-reduced-motion: reduce) {
+  #ring-outer-filigree.is-online,
+  #ring-inner-guide.is-online,
+  #ring-sacred-reticle.is-online,
+  #ring-core-pulse.is-online,
+  #ring-core-pulse.is-offline,
+  #ring-outer-arc.is-offline,
+  #ring-inner-base.is-offline,
+  #svg-handshake-nodes circle.is-active,
+  #svg-handshake-nodes circle.is-offline,
+  .worker-rune.is-selected .worker-rune-ring,
+  .worker-rune.is-busy .worker-rune-poly,
+  .worker-rune.is-busy .worker-rune-filament,
+  .worker-rune.is-fault .worker-rune-poly,
+  .btn-seal-approve.is-sealing,
+  .celestial-star,
+  .celestial-star-slow,
+  .celestial-star-alt,
+  .horizon-star,
+  .horizon-star-alt,
+  .horizon-transit-pip,
+  .horizon-transit-pip-alt,
+  .simple-pending {
+    animation: none !important;
+  }
+
+  #ring-outer-arc,
+  #svg-handshake-nodes circle,
+  .btn,
+  .tab-btn,
+  .seg-btn,
+  .input-field,
+  .select-field,
+  .textarea-field,
+  .input-sm,
+  .select-sm,
+  .toast,
+  .toast-close,
+  .data-table tbody tr,
+  .almanac-sigil,
+  .astrolabe-rune-popover,
+  .covenant-card,
+  .btn-seal-approve,
+  .worker-rune-filament,
+  .worker-rune-socket,
+  .worker-rune-core,
+  .worker-rune-ring,
+  .worker-rune-poly,
+  .tab-bar-wrap::before,
+  .tab-bar-wrap::after,
+  .simple-tool-card,
+  .simple-switch,
+  .simple-status-pill {
+    transition: none !important;
+  }
+
+  .btn:active:not(:disabled),
+  .covenant-card:hover,
+  .covenant-card.is-denying,
+  .covenant-card.is-sealed,
+  .covenant-card.is-denied,
+  .btn-seal-approve:hover:not(:disabled),
+  .btn-seal-approve:active:not(:disabled) {
+    transform: none;
+  }
+
+  .toast {
+    transform: none;
+  }
+}

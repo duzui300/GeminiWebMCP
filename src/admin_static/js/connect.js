@@ -266,10 +266,115 @@ function createSubdomainWarningRow(kindLabel, targetObj, onSetAlias) {
   return row;
 }
 
+function renderConnectAggregatedPane(data) {
+  const aggEl = $("connect-aggregated-url");
+  if (aggEl) aggEl.textContent = getAggregatedUrl(data);
+  const enabledCount = data.enabled_count !== undefined
+    ? data.enabled_count
+    : (data.servers || []).filter((s) => s.enabled !== false).length;
+  const effectiveMode = String(data.effective_aggregate_mode || data.aggregate_mode || "auto").toLowerCase();
+  const aggActive = isAggregateModeActive(data, enabledCount);
+  const aggMeta = $("connect-aggregated-meta");
+  if (aggMeta) {
+    const hostNote = data.public_host ? `Public host: ${data.public_host}` : "MCP_PUBLIC_HOST unset (local loopback URL shown)";
+    const statusNote = aggActive ? "" : " · INACTIVE (routes to default server)";
+    aggMeta.textContent = `${enabledCount} enabled server(s) · aggregate_mode=${effectiveMode}${statusNote} · ${hostNote}`;
+  }
+  const banner = $("connect-aggregated-inactive-banner");
+  if (!banner) return;
+  banner.textContent = aggActive
+    ? ""
+    : `Aggregated /mcp is currently inactive (aggregate_mode=${effectiveMode}). Requests to /mcp route to the default server — use Virtual Bundles or Subdomains for multi-server access.`;
+  banner.classList.toggle("hidden", aggActive);
+}
+
+function renderConnectBundlesPane(data) {
+  const bundlesWrap = $("connect-bundles-urls");
+  if (!bundlesWrap) return;
+  bundlesWrap.textContent = "";
+  const bundles = data.bundles || [];
+  if (bundles.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "empty-cell mono";
+    empty.textContent = "No virtual bundles configured yet. Create one in the Virtual Bundles editor below.";
+    bundlesWrap.appendChild(empty);
+    return;
+  }
+  bundles.forEach((b) => {
+    const isDisabled = b.has_enabled_member === false;
+    const subText = isDisabled
+      ? (b.description ? `${b.description} · ` : "") + "Disabled: no member servers are enabled."
+      : (b.description || "");
+    const connectBtn = document.createElement("button");
+    connectBtn.type = "button";
+    connectBtn.className = "btn btn-brass-outline-sm mono";
+    connectBtn.textContent = "Connect";
+    connectBtn.dataset.connectBundle = b.id;
+    connectBtn.addEventListener("click", () => openConnectDrawer(b.id, connectBtn, "bundle"));
+    bundlesWrap.appendChild(createCopyUrlRow(`BUNDLE: ${b.id} (${(b.servers || []).join(", ")})`, getPrimaryEndpointUrl(b), subText, connectBtn, isDisabled ? "DISABLED" : ""));
+  });
+}
+
+function resolveSubdomainTargetUrl(target, baseDomain, hasCustomOverride) {
+  if (!hasCustomOverride && target.subdomain_url) return target.subdomain_url;
+  const label = (target.host_alias || target.id || "").trim().toLowerCase();
+  const scheme = "https:" + "//";
+  return isValidDnsLabel(label) ? `${scheme}${label}.${baseDomain}/mcp` : "";
+}
+
+function renderConnectSubdomainsPane(data, baseDomain) {
+  const subWrap = $("connect-subdomains-urls");
+  if (!subWrap) return;
+  subWrap.textContent = "";
+  const servers = (data.servers || []).filter((s) => s.enabled !== false);
+  const activeBundles = (data.bundles || []).filter((b) => b.has_enabled_member !== false);
+  if (!baseDomain || (servers.length === 0 && activeBundles.length === 0)) {
+    const empty = document.createElement("div");
+    empty.className = "empty-cell mono";
+    empty.textContent = !baseDomain
+      ? "Enter a Base Domain (or set MCP_PUBLIC_BASE_DOMAIN) to compute per-server and per-bundle <label>.<base_domain>/mcp subdomain URLs."
+      : "No enabled servers or active virtual bundles available.";
+    subWrap.appendChild(empty);
+    return;
+  }
+  const hasCustomOverride = Boolean((state.customBaseDomain || "").trim());
+  servers.forEach((srv) => {
+    const url = resolveSubdomainTargetUrl(srv, baseDomain, hasCustomOverride);
+    if (url) subWrap.appendChild(createCopyUrlRow(srv.host_alias ? `SERVER: ${srv.id} (alias: ${srv.host_alias})` : `SERVER: ${srv.id}`, url));
+    else subWrap.appendChild(createSubdomainWarningRow("SERVER", srv, serverEditCallback ? () => serverEditCallback(srv) : null));
+  });
+  activeBundles.forEach((bundle) => {
+    const url = resolveSubdomainTargetUrl(bundle, baseDomain, hasCustomOverride);
+    if (url) {
+      const tag = bundle.host_alias ? `BUNDLE: ${bundle.id} (alias: ${bundle.host_alias})` : `BUNDLE: ${bundle.id}`;
+      subWrap.appendChild(createCopyUrlRow(tag, url, `members: ${(bundle.servers || []).join(", ")}`));
+    } else {
+      subWrap.appendChild(createSubdomainWarningRow("BUNDLE", bundle, () => {
+        populateBundleForm(bundle);
+        const aliasEl = $("bundle-host-alias");
+        if (aliasEl) { aliasEl.focus(); aliasEl.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "center" }); }
+      }));
+    }
+  });
+}
+
+function renderReverseProxySnippetPane(data, baseDomain) {
+  document.querySelectorAll("[data-proxy-tab]").forEach((btn) => {
+    const isAct = btn.dataset.proxyTab === state.proxySnippetTab;
+    btn.classList.toggle("active", isAct);
+    btn.setAttribute("aria-selected", isAct ? "true" : "false");
+    btn.setAttribute("tabindex", isAct ? "0" : "-1");
+  });
+  const snippetPre = $("proxy-snippet-code");
+  if (!snippetPre) return;
+  snippetPre.setAttribute("aria-labelledby", `proxy-tab-${state.proxySnippetTab}`);
+  const iso = (state.overview && state.overview.isolation) || {};
+  const proxyPort = (iso.proxy_bind || "127.0.0.1:8020").split(":").pop();
+  snippetPre.textContent = buildReverseProxySnippet(state.proxySnippetTab, baseDomain, data.servers || [], proxyPort, data.bundles || []);
+}
+
 export function renderGeminiConnectPanel(data = state.serversData) {
   if (!data) return;
-
-  // Update 3-mode tab active state
   document.querySelectorAll("[data-connect-mode]").forEach((btn) => {
     const isAct = btn.dataset.connectMode === state.connectMode;
     btn.classList.toggle("active", isAct);
@@ -281,160 +386,13 @@ export function renderGeminiConnectPanel(data = state.serversData) {
     if (pane) pane.classList.toggle("hidden", state.connectMode !== mode);
   });
 
-  // 1. Aggregated /mcp pane
-  const aggUrl = getAggregatedUrl(data);
-  const aggEl = $("connect-aggregated-url");
-  if (aggEl) aggEl.textContent = aggUrl;
-  const enabledCount = data.enabled_count !== undefined
-    ? data.enabled_count
-    : (data.servers || []).filter((s) => s.enabled !== false).length;
-  const effectiveMode = String(data.effective_aggregate_mode || data.aggregate_mode || "auto").toLowerCase();
-  const aggActive = isAggregateModeActive(data, enabledCount);
-  const aggMeta = $("connect-aggregated-meta");
-  if (aggMeta) {
-    const hostNote = data.public_host
-      ? `Public host: ${data.public_host}`
-      : "MCP_PUBLIC_HOST unset (local loopback URL shown)";
-    const statusNote = aggActive ? "" : " · INACTIVE (routes to default server)";
-    aggMeta.textContent = `${enabledCount} enabled server(s) · aggregate_mode=${effectiveMode}${statusNote} · ${hostNote}`;
-  }
-  const aggInactiveBanner = $("connect-aggregated-inactive-banner");
-  if (aggInactiveBanner) {
-    if (!aggActive) {
-      aggInactiveBanner.textContent =
-        `Aggregated /mcp is currently inactive (aggregate_mode=${effectiveMode}). ` +
-        "Requests to /mcp route to the default server — use Virtual Bundles or Subdomains for multi-server access.";
-      aggInactiveBanner.classList.remove("hidden");
-    } else {
-      aggInactiveBanner.textContent = "";
-      aggInactiveBanner.classList.add("hidden");
-    }
-  }
-
-  // 2. Virtual Bundles pane
-  const bundlesWrap = $("connect-bundles-urls");
-  if (bundlesWrap) {
-    bundlesWrap.textContent = "";
-    const bundles = data.bundles || [];
-    if (bundles.length === 0) {
-      const empty = document.createElement("div");
-      empty.className = "empty-cell mono";
-      empty.textContent = "No virtual bundles configured yet. Create one in the Virtual Bundles editor below.";
-      bundlesWrap.appendChild(empty);
-    } else {
-      bundles.forEach((b) => {
-        const url = getPrimaryEndpointUrl(b);
-        const members = (b.servers || []).join(", ");
-        const isDisabled = b.has_enabled_member === false;
-        const subText = isDisabled
-          ? (b.description ? `${b.description} · ` : "") + "Disabled: no member servers are enabled."
-          : (b.description || "");
-        const connectBtn = document.createElement("button");
-        connectBtn.type = "button";
-        connectBtn.className = "btn btn-brass-outline-sm mono";
-        connectBtn.textContent = "Connect";
-        connectBtn.dataset.connectBundle = b.id;
-        connectBtn.addEventListener("click", () => openConnectDrawer(b.id, connectBtn, "bundle"));
-        bundlesWrap.appendChild(
-          createCopyUrlRow(
-            `BUNDLE: ${b.id} (${members})`,
-            url,
-            subText,
-            connectBtn,
-            isDisabled ? "DISABLED" : ""
-          )
-        );
-      });
-    }
-  }
-
-  // 3. Subdomains pane
+  renderConnectAggregatedPane(data);
+  renderConnectBundlesPane(data);
   const baseInput = $("connect-base-domain");
-  if (baseInput && !state.customBaseDomain && data.public_base_domain) {
-    baseInput.value = data.public_base_domain;
-  }
+  if (baseInput && !state.customBaseDomain && data.public_base_domain) baseInput.value = data.public_base_domain;
   const baseDomain = getEffectiveBaseDomain(data);
-  const hasCustomOverride = Boolean((state.customBaseDomain || "").trim());
-  const subWrap = $("connect-subdomains-urls");
-  if (subWrap) {
-    subWrap.textContent = "";
-    const servers = (data.servers || []).filter((s) => s.enabled !== false);
-    const activeBundles = (data.bundles || []).filter((b) => b.has_enabled_member !== false);
-    if (!baseDomain) {
-      const empty = document.createElement("div");
-      empty.className = "empty-cell mono";
-      empty.textContent = "Enter a Base Domain (or set MCP_PUBLIC_BASE_DOMAIN) to compute per-server and per-bundle <label>.<base_domain>/mcp subdomain URLs.";
-      subWrap.appendChild(empty);
-    } else if (servers.length === 0 && activeBundles.length === 0) {
-      const empty = document.createElement("div");
-      empty.className = "empty-cell mono";
-      empty.textContent = "No enabled servers or active virtual bundles available.";
-      subWrap.appendChild(empty);
-    } else {
-      const scheme = "https:" + "//";
-      const resolveUrl = (target) => {
-        if (!hasCustomOverride && target.subdomain_url) {
-          return target.subdomain_url;
-        }
-        const label = (target.host_alias || target.id || "").trim().toLowerCase();
-        return isValidDnsLabel(label) ? `${scheme}${label}.${baseDomain}/mcp` : "";
-      };
-
-      servers.forEach((srv) => {
-        const url = resolveUrl(srv);
-        if (url) {
-          const tag = srv.host_alias ? `SERVER: ${srv.id} (alias: ${srv.host_alias})` : `SERVER: ${srv.id}`;
-          subWrap.appendChild(createCopyUrlRow(tag, url));
-        } else {
-          subWrap.appendChild(
-            createSubdomainWarningRow("SERVER", srv, serverEditCallback ? () => serverEditCallback(srv) : null)
-          );
-        }
-      });
-
-      activeBundles.forEach((bundle) => {
-        const url = resolveUrl(bundle);
-        if (url) {
-          const tag = bundle.host_alias
-            ? `BUNDLE: ${bundle.id} (alias: ${bundle.host_alias})`
-            : `BUNDLE: ${bundle.id}`;
-          subWrap.appendChild(createCopyUrlRow(tag, url, `members: ${(bundle.servers || []).join(", ")}`));
-        } else {
-          subWrap.appendChild(
-            createSubdomainWarningRow("BUNDLE", bundle, () => {
-              populateBundleForm(bundle);
-              const aliasEl = $("bundle-host-alias");
-              if (aliasEl) {
-                aliasEl.focus();
-                aliasEl.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "center" });
-              }
-            })
-          );
-        }
-      });
-    }
-  }
-
-  // Reverse-proxy snippet generator
-  document.querySelectorAll("[data-proxy-tab]").forEach((btn) => {
-    const isAct = btn.dataset.proxyTab === state.proxySnippetTab;
-    btn.classList.toggle("active", isAct);
-    btn.setAttribute("aria-selected", isAct ? "true" : "false");
-    btn.setAttribute("tabindex", isAct ? "0" : "-1");
-  });
-  const snippetPre = $("proxy-snippet-code");
-  if (snippetPre) {
-    snippetPre.setAttribute("aria-labelledby", `proxy-tab-${state.proxySnippetTab}`);
-    const iso = (state.overview && state.overview.isolation) || {};
-    const proxyPort = (iso.proxy_bind || "127.0.0.1:8020").split(":").pop();
-    snippetPre.textContent = buildReverseProxySnippet(
-      state.proxySnippetTab,
-      baseDomain,
-      data.servers || [],
-      proxyPort,
-      data.bundles || []
-    );
-  }
+  renderConnectSubdomainsPane(data, baseDomain);
+  renderReverseProxySnippetPane(data, baseDomain);
 }
 
 

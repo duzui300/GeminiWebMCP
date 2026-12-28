@@ -258,6 +258,34 @@ def _parse_args(argv=None):
         default=(os.environ.get("MCP_REFRESH_ROTATE", "0") == "1"),
         help="Verify REFRESH_ROTATE=1 refresh token rotation semantics",
     )
+    parser.add_argument(
+        "--check-aggregate",
+        action="store_true",
+        default=(os.environ.get("MCP_FLOW_CHECK_AGGREGATE", "0") == "1"),
+        help="Verify /mcp/__aggregate__ OAuth + MCP initialize/tools/list/DELETE",
+    )
+    parser.add_argument(
+        "--bundle-path",
+        default=os.environ.get("MCP_FLOW_BUNDLE_PATH", ""),
+        help="Optional virtual bundle MCP path to verify (e.g. /mcp/dev-bundle)",
+    )
+    parser.add_argument(
+        "--subdomain-host",
+        default=os.environ.get("MCP_FLOW_SUBDOMAIN_HOST", ""),
+        help="Optional Host header value to verify subdomain routing (e.g. alpha.mcp.example.test)",
+    )
+    parser.add_argument(
+        "--check-admin-auth",
+        action="store_true",
+        default=(os.environ.get("MCP_FLOW_CHECK_ADMIN_AUTH", "0") == "1"),
+        help="Verify Admin API login + CSRF-protected mutations (requires --admin-url)",
+    )
+    parser.add_argument(
+        "--check-unified-oauth",
+        action="store_true",
+        default=(os.environ.get("MCP_FLOW_CHECK_UNIFIED_OAUTH", "0") == "1"),
+        help="Verify unified OAuth pending approval via /oauth/authorize/status + Admin approve (requires --admin-url)",
+    )
     return parser.parse_args(argv)
 
 
@@ -305,6 +333,11 @@ def main(argv=None):
     bridge_url = args.bridge_url.rstrip("/")
     admin_url = args.admin_url.rstrip("/")
     refresh_rotate = bool(args.refresh_rotate)
+    check_aggregate = bool(args.check_aggregate)
+    bundle_path = _norm_mcp_path(args.bundle_path) if args.bundle_path.strip() else ""
+    subdomain_host = args.subdomain_host.strip()
+    check_admin_auth = bool(args.check_admin_auth)
+    check_unified_oauth = bool(args.check_unified_oauth)
 
     with open(os.path.join(conf_dir, "owner_code"), "r", encoding="utf-8") as f:
         owner = f.read().strip()
@@ -978,6 +1011,320 @@ def main(argv=None):
         runner.run("Admin UI health check", _step_admin_check)
     else:
         runner.skip("Admin UI health check", "no --admin-url specified")
+
+    # Helper to establish an authenticated Admin API session (cookie + CSRF token)
+    def _admin_login():
+        st_l, hdrs_l, body_l = req(
+            "POST",
+            admin_url + "/api/auth/login",
+            data=json.dumps({"owner_code": owner}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Origin": admin_url},
+            raw=True,
+            timeout=10,
+        )
+        assert st_l == 200, f"POST /api/auth/login -> {st_l}: {body_l[:200]}"
+        login_data = json.loads(body_l)
+        csrf_tok = login_data.get("csrf_token", "")
+        assert csrf_tok, f"missing csrf_token in login response: {login_data!r}"
+        set_cookies = hdrs_l.get_all("Set-Cookie") or []
+        cookie_pairs = [sc.split(";", 1)[0].strip() for sc in set_cookies if "=" in sc]
+        assert cookie_pairs, "missing Set-Cookie on /api/auth/login"
+        return "; ".join(cookie_pairs), csrf_tok
+
+    # 16) Optional Admin API authenticated login + CSRF-protected mutations
+    if admin_url and check_admin_auth:
+        def _step_admin_auth_csrf():
+            cookie_val, csrf_tok = _admin_login()
+            auth_hdrs = {"Cookie": cookie_val, "Content-Type": "application/json", "Origin": admin_url}
+            # Session check
+            st_s, _, body_s = req("GET", admin_url + "/api/auth/session", headers={"Cookie": cookie_val}, timeout=10)
+            assert st_s == 200 and json.loads(body_s).get("authenticated") is True, (
+                f"GET /api/auth/session failed: {st_s} {body_s[:200]}"
+            )
+            # Mutation without CSRF header must be rejected with 403
+            st_no_csrf, _, body_nc = req(
+                "POST",
+                admin_url + "/api/servers/reload",
+                data=b"{}",
+                headers=auth_hdrs,
+                raw=True,
+                timeout=10,
+            )
+            assert st_no_csrf == 403, f"POST /api/servers/reload without CSRF expected 403, got {st_no_csrf}: {body_nc[:200]}"
+            # Mutation with valid CSRF token succeeds
+            csrf_hdrs = dict(auth_hdrs, **{"X-CSRF-Token": csrf_tok})
+            st_val, _, body_val = req(
+                "POST",
+                admin_url + "/api/servers/validate",
+                data=json.dumps({
+                    "id": "flow-probe",
+                    "command": sys.executable,
+                    "args": ["-c", "pass"],
+                    "enabled": True,
+                }).encode("utf-8"),
+                headers=csrf_hdrs,
+                raw=True,
+                timeout=10,
+            )
+            assert st_val == 200 and json.loads(body_val).get("valid") is True, (
+                f"POST /api/servers/validate with CSRF failed: {st_val} {body_val[:200]}"
+            )
+            st_rel, _, body_rel = req(
+                "POST",
+                admin_url + "/api/servers/reload",
+                data=b"{}",
+                headers=csrf_hdrs,
+                raw=True,
+                timeout=15,
+            )
+            assert st_rel == 200, f"POST /api/servers/reload with CSRF failed: {st_rel} {body_rel[:200]}"
+            # Clean logout
+            st_out, _, _ = req("POST", admin_url + "/api/auth/logout", data=b"{}", headers=csrf_hdrs, raw=True, timeout=10)
+            assert st_out == 200, f"POST /api/auth/logout failed: {st_out}"
+            return "login, 403 missing-CSRF guard, /api/servers/validate, /api/servers/reload, logout ok"
+
+        runner.run("Admin API login & CSRF-protected mutations", _step_admin_auth_csrf)
+    else:
+        runner.skip("Admin API login & CSRF-protected mutations", "pass --admin-url and --check-admin-auth to enable")
+
+    # 17) Optional aggregated /mcp (__aggregate__ route) E2E flow
+    if check_aggregate:
+        def _step_aggregate_mcp():
+            agg_path = "/mcp"
+            res_url, _ = _discover_resource(base, agg_path)
+            tok = _obtain_token(base, state["cid"], state["csec"], owner, scope="mcp:read mcp:write", resource=res_url)
+            agg_auth, _, _ = _mcp_initialize(base, agg_path, tok["access_token"], client_name="flow-aggregate")
+            try:
+                st, _, body = req(
+                    "POST",
+                    base + agg_path,
+                    data=json.dumps({"jsonrpc": "2.0", "id": 30, "method": "tools/list", "params": {}}).encode("utf-8"),
+                    headers=agg_auth,
+                    raw=True,
+                    timeout=60,
+                )
+                assert st == 200, f"tools/list on aggregated {agg_path} -> {st}: {body[:200]}"
+                tools = parse_rpc(body, want_id=30)["result"]["tools"]
+                tool_names = [t.get("name", "") for t in tools if isinstance(t, dict)]
+                assert len(tool_names) >= 2 and any("__" in n for n in tool_names), (
+                    f"expected aggregated multi-server namespaced tools on /mcp, got {tool_names!r}"
+                )
+                return f"aggregated /mcp (__aggregate__) listed {len(tool_names)} namespaced tools"
+            finally:
+                if "Mcp-Session-Id" in agg_auth:
+                    st_d, _, _ = req("DELETE", base + agg_path, headers=agg_auth, timeout=15)
+                    assert st_d == 200, f"DELETE {agg_path} failed ({st_d})"
+
+        runner.run("Aggregate /mcp (__aggregate__) OAuth & MCP flow", _step_aggregate_mcp)
+    else:
+        runner.skip("Aggregate /mcp (__aggregate__) OAuth & MCP flow", "pass --check-aggregate to enable")
+
+    # 18) Optional virtual bundle E2E flow
+    if bundle_path:
+        def _step_bundle_mcp():
+            res_url, _ = _discover_resource(base, bundle_path)
+            tok = _obtain_token(base, state["cid"], state["csec"], owner, scope="mcp:read mcp:write", resource=res_url)
+            b_auth, _, _ = _mcp_initialize(base, bundle_path, tok["access_token"], client_name="flow-bundle")
+            try:
+                st, _, body = req(
+                    "POST",
+                    base + bundle_path,
+                    data=json.dumps({"jsonrpc": "2.0", "id": 31, "method": "tools/list", "params": {}}).encode("utf-8"),
+                    headers=b_auth,
+                    raw=True,
+                    timeout=60,
+                )
+                assert st == 200, f"tools/list on {bundle_path} -> {st}: {body[:200]}"
+                tools = parse_rpc(body, want_id=31)["result"]["tools"]
+                assert isinstance(tools, list) and len(tools) >= 1, f"expected bundle tools, got {tools!r}"
+                return f"{bundle_path} initialized and listed {len(tools)} tools"
+            finally:
+                if "Mcp-Session-Id" in b_auth:
+                    st_d, _, _ = req("DELETE", base + bundle_path, headers=b_auth, timeout=15)
+                    assert st_d == 200, f"DELETE {bundle_path} failed ({st_d})"
+
+        runner.run("Virtual bundle OAuth & MCP flow", _step_bundle_mcp)
+    else:
+        runner.skip("Virtual bundle OAuth & MCP flow", "pass --bundle-path to enable")
+
+    # 19) Optional Host-based subdomain routing E2E flow
+    if subdomain_host:
+        def _step_subdomain_routing():
+            host_hdr = {"Host": subdomain_host}
+            st_m, _, body_m = req("GET", base + "/.well-known/oauth-protected-resource", headers=host_hdr, timeout=10)
+            assert st_m == 200, f"subdomain metadata GET -> {st_m}: {body_m[:200]}"
+            meta = json.loads(body_m)
+            res_url = meta.get("resource", "")
+            assert subdomain_host in res_url, f"expected {subdomain_host} in resource {res_url!r}"
+            # Authorize & exchange token using Host header so subdomain route resolves cleanly
+            ver_s, chal_s = _pkce_pair()
+            st_a, hdrs_a, body_a = req(
+                "POST",
+                base + "/oauth/authorize",
+                data={
+                    "client_id": state["cid"],
+                    "redirect_uri": REDIRECT,
+                    "state": "sub-st",
+                    "scope": "mcp:read mcp:write",
+                    "code_challenge": chal_s,
+                    "code_challenge_method": "S256",
+                    "owner_code": owner,
+                    "resource": res_url,
+                },
+                headers=host_hdr,
+            )
+            assert st_a == 302, f"subdomain authorize -> {st_a}: {body_a[:200]}"
+            code_s = urllib.parse.parse_qs(urllib.parse.urlparse(hdrs_a.get("Location", "")).query)["code"][0]
+            st_t, _, body_t = req(
+                "POST",
+                base + "/oauth/token",
+                data={
+                    "grant_type": "authorization_code",
+                    "code": code_s,
+                    "redirect_uri": REDIRECT,
+                    "client_id": state["cid"],
+                    "client_secret": state["csec"],
+                    "code_verifier": ver_s,
+                    "resource": res_url,
+                },
+                headers=host_hdr,
+            )
+            assert st_t == 200, f"subdomain token exchange -> {st_t}: {body_t[:200]}"
+            sub_at = json.loads(body_t)["access_token"]
+            sub_hdrs = {
+                "Host": subdomain_host,
+                "Authorization": f"Bearer {sub_at}",
+                "Accept": "application/json, text/event-stream",
+                "Content-Type": "application/json",
+            }
+            st_i, hdrs_i, body_i = req(
+                "POST",
+                base + "/mcp",
+                data=json.dumps({
+                    "jsonrpc": "2.0",
+                    "id": 40,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {},
+                        "clientInfo": {"name": "flow-subdomain", "version": "1.0"},
+                    },
+                }).encode("utf-8"),
+                headers=sub_hdrs,
+                raw=True,
+                timeout=60,
+            )
+            assert st_i == 200, f"subdomain initialize -> {st_i}: {body_i[:200]}"
+            if hdrs_i.get("Mcp-Session-Id"):
+                sub_hdrs["Mcp-Session-Id"] = hdrs_i["Mcp-Session-Id"]
+            try:
+                st_l, _, body_l = req(
+                    "POST",
+                    base + "/mcp",
+                    data=json.dumps({"jsonrpc": "2.0", "id": 41, "method": "tools/list", "params": {}}).encode("utf-8"),
+                    headers=sub_hdrs,
+                    raw=True,
+                    timeout=60,
+                )
+                assert st_l == 200, f"subdomain tools/list -> {st_l}: {body_l[:200]}"
+                tools = parse_rpc(body_l, want_id=41)["result"]["tools"]
+                assert isinstance(tools, list), f"subdomain tools/list invalid: {tools!r}"
+                return f"Host={subdomain_host} -> {res_url} ({len(tools)} tools)"
+            finally:
+                if "Mcp-Session-Id" in sub_hdrs:
+                    st_d, _, _ = req("DELETE", base + "/mcp", headers=sub_hdrs, timeout=15)
+                    assert st_d == 200, f"subdomain DELETE /mcp failed ({st_d})"
+
+        runner.run("Host-based subdomain routing", _step_subdomain_routing)
+    else:
+        runner.skip("Host-based subdomain routing", "pass --subdomain-host to enable")
+
+    # 20) Optional unified OAuth pending approval via /oauth/authorize/status + Admin approve
+    if admin_url and check_unified_oauth:
+        def _step_unified_oauth_approval():
+            ver_u, chal_u = _pkce_pair()
+            st_u = secrets.token_urlsafe(8)
+            q_u = urllib.parse.urlencode({
+                "response_type": "code",
+                "client_id": state["cid"],
+                "redirect_uri": REDIRECT,
+                "state": st_u,
+                "code_challenge": chal_u,
+                "code_challenge_method": "S256",
+                "scope": "mcp:read",
+            })
+            st_g, _, body_g = req("GET", base + "/oauth/authorize?" + q_u, timeout=15)
+            assert st_g == 200, f"GET /oauth/authorize -> {st_g}: {body_g[:200]}"
+            m_req = re.search(r'name="request_id"\s+value="([^"]+)"', body_g)
+            assert m_req, "request_id hidden input missing on consent page"
+            req_id = m_req.group(1)
+
+            # Poll /oauth/authorize/status -> must be pending
+            st_p1, _, body_p1 = req(
+                "GET",
+                base + "/oauth/authorize/status?id=" + urllib.parse.quote(req_id),
+                timeout=10,
+            )
+            assert st_p1 == 200 and json.loads(body_p1).get("status") == "pending", (
+                f"expected pending status, got {st_p1}: {body_p1[:200]}"
+            )
+
+            # Approve via Admin API with CSRF token
+            cookie_val, csrf_tok = _admin_login()
+            admin_hdrs = {
+                "Cookie": cookie_val,
+                "Content-Type": "application/json",
+                "Origin": admin_url,
+                "X-CSRF-Token": csrf_tok,
+            }
+            st_ap, _, body_ap = req(
+                "POST",
+                f"{admin_url}/api/oauth/pending/{urllib.parse.quote(req_id)}/approve",
+                data=b"{}",
+                headers=admin_hdrs,
+                raw=True,
+                timeout=15,
+            )
+            assert st_ap == 200, f"Admin approve pending {req_id} -> {st_ap}: {body_ap[:200]}"
+            ap_data = json.loads(body_ap)
+            assert ap_data.get("redirect_url"), f"missing redirect_url in admin approve response: {ap_data!r}"
+
+            # Poll /oauth/authorize/status -> must now be approved with matching redirect_url
+            st_p2, _, body_p2 = req(
+                "GET",
+                base + "/oauth/authorize/status?id=" + urllib.parse.quote(req_id),
+                timeout=10,
+            )
+            assert st_p2 == 200, f"status poll after approve -> {st_p2}: {body_p2[:200]}"
+            p2_data = json.loads(body_p2)
+            assert p2_data.get("status") == "approved" and p2_data.get("redirect_url") == ap_data["redirect_url"], (
+                f"unexpected approved status payload: {p2_data!r}"
+            )
+
+            # Exchange issued authorization code at /oauth/token
+            code_u = urllib.parse.parse_qs(urllib.parse.urlparse(p2_data["redirect_url"]).query)["code"][0]
+            st_tk, _, body_tk = req(
+                "POST",
+                base + "/oauth/token",
+                data={
+                    "grant_type": "authorization_code",
+                    "code": code_u,
+                    "redirect_uri": REDIRECT,
+                    "client_id": state["cid"],
+                    "client_secret": state["csec"],
+                    "code_verifier": ver_u,
+                },
+                timeout=15,
+            )
+            assert st_tk == 200 and json.loads(body_tk).get("access_token"), (
+                f"unified OAuth token exchange failed ({st_tk}): {body_tk[:200]}"
+            )
+            req("POST", admin_url + "/api/auth/logout", data=b"{}", headers=admin_hdrs, raw=True, timeout=10)
+            return f"pending {req_id} approved via Admin API, status polled, token exchanged"
+
+        runner.run("Unified OAuth pending approval (/oauth/authorize/status + Admin)", _step_unified_oauth_approval)
+    else:
+        runner.skip("Unified OAuth pending approval (/oauth/authorize/status + Admin)", "pass --admin-url and --check-unified-oauth to enable")
 
     ok = runner.summary()
     if not ok:

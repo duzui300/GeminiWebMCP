@@ -458,11 +458,23 @@ class TestAdminServer(unittest.TestCase):
 
     # ---- 2. Security headers & static asset CSP hygiene ----
 
+    def _read_combined_admin_css(self) -> str:
+        css_dir = os.path.join(_SRC_DIR, "admin_static", "css")
+        parts = []
+        for mod in admin_mod._CSS_MODULES:
+            with open(os.path.join(css_dir, mod), "r", encoding="utf-8") as fh:
+                parts.append(fh.read())
+        return "\n".join(parts)
+
     def test_security_headers_and_zero_external_static_assets(self):
         js_modules = tuple(admin_mod._JS_MODULES)
+        css_modules = tuple(admin_mod._CSS_MODULES)
+        self.assertEqual(css_modules[0], "tokens.css")
+        self.assertEqual(css_modules[-1], "responsive.css")
         static_js_paths = ("/static/app.js",) + tuple(f"/static/js/{m}" for m in js_modules)
+        static_css_paths = tuple(f"/static/css/{m}" for m in css_modules)
 
-        for path in ("/", "/static/app.css", "/api/auth/session") + static_js_paths:
+        for path in ("/", "/api/auth/session") + static_css_paths + static_js_paths:
             status, hdrs, _ = self._req("GET", path)
             self.assertEqual(status, 200, f"GET {path} failed")
             self.assertEqual(hdrs.get("content-security-policy"), "default-src 'self'")
@@ -470,6 +482,22 @@ class TestAdminServer(unittest.TestCase):
             self.assertEqual(hdrs.get("x-content-type-options"), "nosniff")
             self.assertEqual(hdrs.get("referrer-policy"), "no-referrer")
             self.assertEqual(hdrs.get("cache-control"), "no-store")
+
+        for path in static_css_paths:
+            for method in ("GET", "HEAD"):
+                status, hdrs, body = self._req(method, path)
+                self.assertEqual(status, 200, f"{method} {path} failed")
+                self.assertEqual(
+                    hdrs.get("content-type"),
+                    "text/css; charset=utf-8",
+                    f"{method} {path} wrong MIME type",
+                )
+                if method == "HEAD":
+                    self.assertEqual(body, b"")
+
+        # Legacy monolithic /static/app.css must return 404 after modular split
+        legacy_status, _, _ = self._req("GET", "/static/app.css")
+        self.assertEqual(legacy_status, 404)
 
         for path in static_js_paths:
             for method in ("GET", "HEAD"):
@@ -485,10 +513,16 @@ class TestAdminServer(unittest.TestCase):
 
         static_dir = os.path.join(_SRC_DIR, "admin_static")
         js_dir = os.path.join(static_dir, "js")
+        css_dir = os.path.join(static_dir, "css")
         disk_js_files = sorted(f for f in os.listdir(js_dir) if f.endswith(".js"))
+        disk_css_files = sorted(f for f in os.listdir(css_dir) if f.endswith(".css"))
         self.assertEqual(set(disk_js_files), set(js_modules))
+        self.assertEqual(set(disk_css_files), set(css_modules))
+        self.assertFalse(os.path.exists(os.path.join(static_dir, "app.css")))
 
-        scan_files = ["index.html", "app.css", "app.js"] + [
+        scan_files = ["index.html", "app.js"] + [
+            os.path.join("css", fname) for fname in disk_css_files
+        ] + [
             os.path.join("js", fname) for fname in disk_js_files
         ]
         for fname in scan_files:
@@ -498,6 +532,9 @@ class TestAdminServer(unittest.TestCase):
             self.assertNotIn("fonts.gstatic.com", content)
             self.assertNotIn("cdn.", content)
             self.assertNotIn("https://", content)
+            if fname.startswith(f"css{os.sep}"):
+                self.assertNotIn("data:", content.lower())
+                self.assertNotIn("@import", content.lower())
             if fname == "index.html":
                 # Zero inline <script> blocks (only external type="module" src="/static/app.js")
                 inline_scripts = re.findall(r"<script(?![^>]*\bsrc=)[^>]*>", content, re.I)
@@ -505,13 +542,18 @@ class TestAdminServer(unittest.TestCase):
                 self.assertIn('<script type="module" src="/static/app.js"></script>', content)
                 # Zero inline style= attributes
                 self.assertIsNone(re.search(r'\bstyle\s*=', content, re.I))
+                # Exact CSS manifest parity in deterministic cascade order
+                css_links = re.findall(
+                    r'<link\s+rel="stylesheet"\s+href="(/static/css/[^"]+)"\s*/?>',
+                    content,
+                )
+                self.assertEqual(tuple(css_links), static_css_paths)
 
     def test_wave8a_static_accessibility_and_animation_contracts(self):
         static_dir = os.path.join(_SRC_DIR, "admin_static")
         with open(os.path.join(static_dir, "index.html"), "r", encoding="utf-8") as f:
             html = f.read()
-        with open(os.path.join(static_dir, "app.css"), "r", encoding="utf-8") as f:
-            css = f.read()
+        css = self._read_combined_admin_css()
 
         # CSS focus rings, animations, and reduced-motion guards
         self.assertIn(":focus-visible", css)
@@ -545,8 +587,7 @@ class TestAdminServer(unittest.TestCase):
         static_dir = os.path.join(_SRC_DIR, "admin_static")
         with open(os.path.join(static_dir, "index.html"), "r", encoding="utf-8") as f:
             html = f.read()
-        with open(os.path.join(static_dir, "app.css"), "r", encoding="utf-8") as f:
-            css = f.read()
+        css = self._read_combined_admin_css()
         with open(os.path.join(static_dir, "js", "astrolabe.js"), "r", encoding="utf-8") as f:
             astrolabe_js = f.read()
         with open(os.path.join(static_dir, "js", "astrolabe_runes.js"), "r", encoding="utf-8") as f:
@@ -598,8 +639,7 @@ class TestAdminServer(unittest.TestCase):
         static_dir = os.path.join(_SRC_DIR, "admin_static")
         with open(os.path.join(static_dir, "index.html"), "r", encoding="utf-8") as f:
             html = f.read()
-        with open(os.path.join(static_dir, "app.css"), "r", encoding="utf-8") as f:
-            css = f.read()
+        css = self._read_combined_admin_css()
         with open(os.path.join(static_dir, "js", "almanac.js"), "r", encoding="utf-8") as f:
             almanac_js = f.read()
 
