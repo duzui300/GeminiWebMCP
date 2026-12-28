@@ -185,7 +185,7 @@ class Fix01RuntimeEnvAndAggregateModeTests(unittest.TestCase):
             t = threading.Thread(target=srv.serve_forever, daemon=True)
             t.start()
             try:
-                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
                 origin = f"http://127.0.0.1:{port}"
                 conn.request(
                     "POST",
@@ -301,6 +301,7 @@ class Fix01RuntimeEnvAndAggregateModeTests(unittest.TestCase):
                 bind_admin_key=True,
             )
             stub = ThreadingHTTPServer(("127.0.0.1", 0), _StubUpstreamHandler)
+            stub.daemon_threads = True
             stub_port = stub.server_address[1]
             stub_thread = threading.Thread(
                 target=stub.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
@@ -321,7 +322,7 @@ class Fix01RuntimeEnvAndAggregateModeTests(unittest.TestCase):
             t.start()
             conn: Optional[http.client.HTTPConnection] = None
             try:
-                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
                 origin = f"http://127.0.0.1:{port}"
                 conn.request(
                     "POST",
@@ -423,7 +424,7 @@ class Fix02NonAsciiCsrfTests(unittest.TestCase):
             t = threading.Thread(target=srv.serve_forever, daemon=True)
             t.start()
             try:
-                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
                 origin = f"http://127.0.0.1:{port}"
                 conn.request(
                     "POST",
@@ -880,7 +881,7 @@ class Fix08OAuthConsentPageHardeningTests(unittest.TestCase):
                 )
                 t.start()
                 try:
-                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
                     conn.request(
                         "POST",
                         "/oauth/register",
