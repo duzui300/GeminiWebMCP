@@ -263,6 +263,102 @@ class TestSrcTypingCoverage(unittest.TestCase):
             f"Unused dead export(s) in src/common/types.py:__all__: {unreferenced}",
         )
 
+    def test_no_cross_package_private_imports_in_src(self) -> None:
+        """Non-shim modules under src/ must not import underscore-prefixed names from another package."""
+        exempt_shims = {
+            "admin.py",
+            "approve_latest.py",
+            "approve_redirect.py",
+            "bridge.py",
+            "doctor.py",
+            "launch.py",
+            "registry.py",
+            "server.py",
+        }
+        local_pkgs = {
+            entry.name
+            for entry in SRC_ROOT.iterdir()
+            if entry.is_dir() and not entry.name.startswith(".") and entry.name != "__pycache__"
+        }
+        local_mods = {
+            entry.stem
+            for entry in SRC_ROOT.iterdir()
+            if entry.is_file() and entry.suffix == ".py"
+        }
+        local_roots = local_pkgs | local_mods
+
+        violations: List[str] = []
+        for path in _iter_src_python_files():
+            rel = path.relative_to(SRC_ROOT)
+            if len(rel.parts) == 1 and rel.name in exempt_shims:
+                continue
+            current_pkg = rel.parts[0] if len(rel.parts) > 1 else rel.stem
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                    target_pkg = node.module.split(".")[0]
+                    if target_pkg in local_roots and target_pkg != current_pkg:
+                        for alias in node.names:
+                            if alias.name.startswith("_"):
+                                violations.append(
+                                    f"src/{rel.as_posix()}:{node.lineno}: "
+                                    f"from {node.module} import {alias.name}"
+                                )
+
+        self.assertEqual(
+            violations,
+            [],
+            "Cross-package private import(s) found in non-shim src/ modules:\n"
+            + "\n".join(violations),
+        )
+
+    def test_no_handler_any_annotations_in_src(self) -> None:
+        """No function parameter named 'handler' in src/**/*.py may be annotated as Any."""
+        violations: List[str] = []
+        for path in _iter_src_python_files():
+            rel = path.relative_to(SRC_ROOT).as_posix()
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    all_args = list(node.args.posonlyargs) + list(node.args.args) + list(node.args.kwonlyargs)
+                    for arg in all_args:
+                        if arg.arg == "handler" and isinstance(arg.annotation, ast.Name) and arg.annotation.id == "Any":
+                            violations.append(f"src/{rel}:{node.lineno} {node.name}(handler: Any)")
+        self.assertEqual(
+            violations,
+            [],
+            "Found forbidden 'handler: Any' annotations in src/:\n" + "\n".join(violations),
+        )
+
+    def test_proxy_config_replaces_get_setting_outside_config(self) -> None:
+        """Proxy submodules outside src/proxy/config.py must use ProxyConfig instead of get_setting()."""
+        from dataclasses import fields
+        from proxy import config as proxy_config
+
+        cfg_fields = {f.name.upper() for f in fields(proxy_config.ProxyConfig)}
+        self.assertGreaterEqual(len(cfg_fields), 55)
+        self.assertIn("LISTEN_HOST", cfg_fields)
+        self.assertIn("UPSTREAM_TIMEOUT", cfg_fields)
+        self.assertIn("DCR_MAX_CLIENTS", cfg_fields)
+
+        violations: List[str] = []
+        for path in sorted((SRC_ROOT / "proxy").glob("*.py")):
+            if path.name == "config.py":
+                continue
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Call):
+                    fn = node.func
+                    if (isinstance(fn, ast.Attribute) and fn.attr == "get_setting") or (
+                        isinstance(fn, ast.Name) and fn.id == "get_setting"
+                    ):
+                        violations.append(f"src/proxy/{path.name}:{node.lineno}")
+        self.assertEqual(
+            violations,
+            [],
+            "Found direct get_setting() calls outside src/proxy/config.py:\n" + "\n".join(violations),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

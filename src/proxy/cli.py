@@ -13,7 +13,7 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple
 from common.cli import JsonArgumentParser
 from common.envfile import bootstrap_runtime_env as _bootstrap_runtime_env
 
-from . import config as _config, routing as _routing, security as _security
+from . import config as _config, registry_loader as _registry_loader, security as _security
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -68,10 +68,10 @@ def _validate_files(
         errors.append(f"conf_dir exists but is not a directory: {conf_dir}")
     reg_path = str(values["REGISTRY_FILE"])
     registry_exists = os.path.exists(reg_path)
-    if registry_exists and _routing._registry_mod is not None:
+    if registry_exists and _registry_loader._registry_mod is not None:
         try:
-            _routing._registry_mod.ServerRegistry(path=reg_path, env=env).load()
-        except _routing._registry_mod.RegistryError as exc:
+            _registry_loader._registry_mod.ServerRegistry(path=reg_path, env=env).load()
+        except _registry_loader._registry_mod.RegistryError as exc:
             errors.append(f"registry invalid ({reg_path}): {exc}")
     store_path = str(values["STORE_FILE"])
     store_exists = os.path.exists(store_path)

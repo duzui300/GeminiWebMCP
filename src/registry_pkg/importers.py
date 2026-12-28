@@ -11,6 +11,8 @@ import shutil
 from types import MappingProxyType
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
+from common.child_cmd import which_executable as _which_executable
+
 from .models import (
     SCHEMA_VERSION,
     ImportResult,
@@ -20,7 +22,6 @@ from .models import (
     RegistryValidationError,
 )
 from .persistence import (
-    _which_executable,
     get_registry_path,
     load_registry,
     save_registry,

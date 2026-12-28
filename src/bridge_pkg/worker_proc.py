@@ -12,6 +12,7 @@ import threading
 from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple
 
 from common.logging import redact_cli_argv as _redact_cli_argv
+from common.types import WorkerStatsDict
 
 from .config import BridgeConfig, _log
 from .stdio_transport import (
@@ -342,7 +343,7 @@ def format_worker_stats(
     total_requests: int,
     restarts: int,
     reaps: int,
-) -> Dict[str, Any]:
+) -> WorkerStatsDict:
     """Build the JSON-serializable stats dictionary for a worker slot."""
     alive = proc is not None and proc.poll() is None
     initialized = alive and (init_result is not None)

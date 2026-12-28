@@ -163,6 +163,102 @@ class Wave15AModularityInvariantsTests(unittest.TestCase):
         self.assertNotIn("pool_registry", pool_source)
         self.assertNotIn("PoolRegistry", pool_source)
 
+    def test_wave21a_proxy_and_approve_facade_boundaries(self):
+        """src/server.py & src/approve_latest.py are thin static shims (< 200 lines, 0 globals()); oauth_service has no server import."""
+        server_src = (SRC_DIR / "server.py").read_text(encoding="utf-8")
+        self.assertLess(len(server_src.splitlines()), 200, "src/server.py must be < 200 lines")
+        self.assertNotIn("globals()", server_src)
+        server_tree = ast.parse(server_src, filename="src/server.py")
+        top_defs = [
+            n.name for n in server_tree.body
+            if isinstance(n, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+        ]
+        self.assertEqual(top_defs, [], f"src/server.py must not define top-level classes/functions: {top_defs}")
+
+        approve_src = (SRC_DIR / "approve_latest.py").read_text(encoding="utf-8")
+        self.assertLess(len(approve_src.splitlines()), 200, "src/approve_latest.py must be < 200 lines")
+        self.assertNotIn("globals()", approve_src)
+
+        oauth_svc_src = (SRC_DIR / "admin_pkg" / "oauth_service.py").read_text(encoding="utf-8")
+        oauth_svc_tree = ast.parse(oauth_svc_src, filename="src/admin_pkg/oauth_service.py")
+        imported_server = False
+        for node in ast.walk(oauth_svc_tree):
+            if isinstance(node, ast.Import):
+                if any(a.name == "server" for a in node.names):
+                    imported_server = True
+            elif isinstance(node, ast.ImportFrom) and node.module == "server":
+                imported_server = True
+        self.assertFalse(imported_server, "src/admin_pkg/oauth_service.py must not import server facade")
+
+    def test_wave21a_cyclomatic_complexity_guardrails(self):
+        """Refactored target functions & helper modules stay CC <= 20; no function in target packages exceeds CC 50."""
+        def _mccabe_cc(func_node: ast.AST) -> int:
+            score = 1
+
+            def _walk(node: ast.AST) -> None:
+                nonlocal score
+                for child in ast.iter_child_nodes(node):
+                    if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                        continue
+                    if isinstance(child, (ast.If, ast.For, ast.AsyncFor, ast.While, ast.ExceptHandler, ast.IfExp)):
+                        score += 1
+                    elif isinstance(child, ast.BoolOp):
+                        score += len(child.values) - 1
+                    elif isinstance(child, ast.comprehension):
+                        score += 1 + len(child.ifs)
+                    _walk(child)
+
+            _walk(func_node)
+            return score
+
+        targets = [
+            ("doctor_pkg/checks_services.py", "check_service_manager_status"),
+            ("doctor_pkg/checks_multimcp.py", "check_subdomain_oauth_metadata"),
+            ("doctor_pkg/checks_runtime.py", "check_registry_validity"),
+            ("admin_pkg/servers_payload.py", "_parse_pool_config"),
+            ("admin_pkg/servers_payload.py", "_parse_tools_config"),
+            ("admin_pkg/servers_payload.py", "_merge_env_entries"),
+            ("admin_pkg/servers_payload.py", "extract_server_payload_detailed"),
+            ("admin_pkg/servers_import.py", "import_servers"),
+            ("admin_pkg/servers_service.py", "validate_server"),
+            ("admin_pkg/bundles_service.py", "_extract_bundle_payload"),
+            ("registry_pkg/validation.py", "validate_registry_data"),
+        ]
+        target_violations = []
+        for rel_path, func_name in targets:
+            tree = ast.parse((SRC_DIR / rel_path).read_text(encoding="utf-8"), filename=rel_path)
+            matched = [
+                n for n in ast.walk(tree)
+                if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == func_name
+            ]
+            self.assertTrue(matched, f"Expected function {rel_path}:{func_name} not found")
+            for fn in matched:
+                score = _mccabe_cc(fn)
+                if score > 20:
+                    target_violations.append(f"{rel_path}:{func_name} CC={score}")
+        self.assertEqual(target_violations, [], f"Target functions exceeded CC <= 20: {target_violations}")
+
+        helper_violations = []
+        for rel_path in ("doctor_pkg/service_managers.py", "registry_pkg/validation_helpers.py"):
+            tree = ast.parse((SRC_DIR / rel_path).read_text(encoding="utf-8"), filename=rel_path)
+            for fn in ast.walk(tree):
+                if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    score = _mccabe_cc(fn)
+                    if score > 20:
+                        helper_violations.append(f"{rel_path}:{fn.name} CC={score}")
+        self.assertEqual(helper_violations, [], f"Helper module functions exceeded CC <= 20: {helper_violations}")
+
+        package_violations = []
+        for pkg in ("doctor_pkg", "admin_pkg", "registry_pkg"):
+            for py_path in sorted((SRC_DIR / pkg).glob("*.py")):
+                tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
+                for fn in ast.walk(tree):
+                    if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        score = _mccabe_cc(fn)
+                        if score > 50:
+                            package_violations.append(f"{pkg}/{py_path.name}:{fn.name} CC={score}")
+        self.assertEqual(package_violations, [], f"Package functions exceeded CC <= 50 ceiling: {package_violations}")
+
 
 class Wave15ADoctorAndDiagnosticsBoundaryTests(unittest.TestCase):
     def test_doctor_public_api_and_metadata_canonical(self):

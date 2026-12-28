@@ -12,7 +12,7 @@ import time
 from typing import Any, Callable, Dict, Optional, Tuple, Type
 
 
-def _drain_overload_socket(
+def drain_overload_socket(
     request: Any,
     *,
     drain_timeout: float = 0.2,
@@ -37,6 +37,9 @@ def _drain_overload_socket(
         if not chunk:
             break
         drained += len(chunk)
+
+
+_drain_overload_socket = drain_overload_socket
 
 
 def send_overload_503(
@@ -75,7 +78,7 @@ def send_overload_503(
         request.sendall(raw_resp)
     except (AttributeError, OSError):
         return
-    drainer = _drain_overload_socket if drain_fn is None else drain_fn
+    drainer = drain_overload_socket if drain_fn is None else drain_fn
     drainer(request, drain_timeout=drain_timeout)
 
 
@@ -132,4 +135,4 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
             self._conn_sem.release()
 
 
-__all__ = ["BoundedThreadingHTTPServer", "_drain_overload_socket", "send_overload_503"]
+__all__ = ["BoundedThreadingHTTPServer", "drain_overload_socket", "send_overload_503"]

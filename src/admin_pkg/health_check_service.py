@@ -14,7 +14,7 @@ from . import home_service, mcp_tester, settings_service
 from .servers_serializers import BridgeCaller
 
 ProxyCaller = BridgeCaller
-ProbeFn = Callable[[str], Tuple[int, Dict[str, Any]]]
+ProbeFn = Callable[[str], Tuple[int, Mapping[str, Any]]]
 HttpsProbeFn = Callable[[str, float], Tuple[bool, str]]
 
 
@@ -40,7 +40,7 @@ def _default_probe_factory(
     master_bearer: str,
     known_secrets: Sequence[str],
 ) -> ProbeFn:
-    def _probe(server_id: str) -> Tuple[int, Dict[str, Any]]:
+    def _probe(server_id: str) -> Tuple[int, Mapping[str, Any]]:
         return mcp_tester.run_mcp_test(
             {"target": "bridge", "server_id": server_id},
             bridge_port=bridge_port,

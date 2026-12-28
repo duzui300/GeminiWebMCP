@@ -9,7 +9,7 @@ import json
 import os
 import socket
 import urllib.parse
-from typing import Any, Dict, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Optional, Sequence, Tuple
 
 from common.net import format_http_host
 
@@ -353,7 +353,7 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
             return self._route_with_body(self._handle_mcp_test)
         self._send_json(404, {"error": "not_found"})
 
-    def _route_method(self, expected: str, handler: Any) -> None:
+    def _route_method(self, expected: str, handler: Callable[[], Tuple[int, Any]]) -> None:
         if self.command != expected:
             return self._send_json(405, {"error": "method_not_allowed"})
         if self.command in ("POST", "PUT", "PATCH", "DELETE"):
@@ -363,7 +363,7 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
         status, payload = handler()
         self._send_json(status, payload)
 
-    def _route_with_body(self, handler: Any) -> None:
+    def _route_with_body(self, handler: Callable[[Any], Tuple[int, Any]]) -> None:
         body, err = self._read_json_body()
         if err is not None:
             return self._send_json(err[0], {"error": err[1]})
@@ -430,7 +430,7 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
     def _handle_quick_add(self, body: Any) -> Tuple[int, Dict[str, Any]]:
         return simple_api.handle_quick_add(self.server, body, self._bridge_call, self._proxy_call)
 
-    def _handle_mcp_test(self, body: Any) -> Tuple[int, Dict[str, Any]]:
+    def _handle_mcp_test(self, body: Any) -> Tuple[int, Any]:
         return mcp_tester.run_mcp_test(
             body,
             bridge_port=self.server.bridge_port,

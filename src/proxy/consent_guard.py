@@ -42,11 +42,13 @@ def find_authorize_length_violation(
     rtype: str = "",
     resource: str = "",
     request_id: str = "",
+    cfg: Optional[config.ProxyConfig] = None,
 ) -> Optional[Tuple[str, int, int]]:
     """Return (field_name, actual_len, max_cap) for the first cap exceeded, else None."""
-    max_redir = int(config.get_setting("DCR_MAX_REDIRECT_URI_LEN"))
-    max_query = int(config.get_setting("AUTHORIZE_MAX_QUERY_LEN", _MAX_QUERY_LEN))
-    max_state = int(config.get_setting("AUTHORIZE_MAX_STATE_LEN", _MAX_STATE_LEN))
+    active = config.resolve_config(cfg)
+    max_redir = active.dcr_max_redirect_uri_len
+    max_query = active.authorize_max_query_len
+    max_state = active.authorize_max_state_len
     if raw_query and len(raw_query) > max_query:
         return "query", len(raw_query), max_query
     checks = (

@@ -10,7 +10,10 @@ import urllib.error
 import urllib.request
 from typing import Any, Callable, Dict, Iterable, Mapping, Optional, Set, Tuple
 
-from common.env import resolve_conf_dir as _common_resolve_conf_dir
+from common.env import (
+    DEFAULT_CONF_DIR as DEFAULT_CONF_DIR,
+    resolve_conf_dir as _common_resolve_conf_dir,
+)
 from common.envfile import (
     parse_env_file as _common_parse_env_file,
     read_env_file_secret_value as _common_read_env_file_secret_value,
@@ -22,7 +25,6 @@ from common.logging import redact_text as _common_redact_text
 from common.net import format_http_host as _common_format_http_host, is_loopback_host
 
 from .metadata import (
-    DEFAULT_CONF_DIR,
     DEFAULT_LOCAL_TIMEOUT,
     DEFAULT_REMOTE_TIMEOUT,
 )
@@ -178,7 +180,7 @@ def http_get_local(
         return None, b"", str(reason)
 
 
-def _call_local_http_get(
+def call_local_http_get(
     getter: Callable[..., Tuple[Optional[int], bytes, Optional[str]]],
     url: str,
     timeout: float,
@@ -204,6 +206,9 @@ def _call_local_http_get(
         except TypeError:
             return getter(url, timeout, headers)
     return getter(url, timeout)
+
+
+_call_local_http_get = call_local_http_get
 
 
 def http_get_remote(

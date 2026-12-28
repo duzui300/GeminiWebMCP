@@ -5,7 +5,7 @@ Python 3.9+ standard library only.
 from __future__ import annotations
 
 import json
-from typing import Any, Dict, List, Mapping, Optional, Set, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from common.aggregate import resolve_aggregate_mode as _resolve_aggregate_mode
 
@@ -268,6 +268,145 @@ def check_virtual_bundles(snapshot: Optional[Any]) -> CheckResult:
     )
 
 
+def _is_active_bundle(bundle_obj: Any, enabled_server_ids: Set[str]) -> bool:
+    if _spec_attr(bundle_obj, "enabled", True) is False:
+        return False
+    members = _spec_attr(bundle_obj, "servers", None)
+    if isinstance(members, (list, tuple)) and not any(str(m) in enabled_server_ids for m in members):
+        return False
+    return True
+
+
+def _collect_active_aliases(
+    enabled_srvs: Sequence[Any],
+    bundles: Mapping[str, Any],
+    enabled_server_ids: Set[str],
+) -> Tuple[List[Tuple[str, str]], List[Tuple[str, str]]]:
+    aliased_servers: List[Tuple[str, str]] = []
+    for s in enabled_srvs:
+        alias = _spec_attr(s, "host_alias", None)
+        if isinstance(alias, str) and alias.strip():
+            aliased_servers.append((str(_spec_attr(s, "id", "")), alias.strip().lower()))
+    aliased_bundles: List[Tuple[str, str]] = []
+    for bid in sorted(str(b) for b in bundles):
+        bundle_obj = bundles[bid]
+        if not _is_active_bundle(bundle_obj, enabled_server_ids):
+            continue
+        alias = _spec_attr(bundle_obj, "host_alias", None)
+        if isinstance(alias, str) and alias.strip():
+            aliased_bundles.append((bid, alias.strip().lower()))
+    return aliased_servers, aliased_bundles
+
+
+def _collect_subdomain_labels(
+    enabled_srvs: Sequence[Any],
+    bundles: Mapping[str, Any],
+    enabled_server_ids: Set[str],
+) -> Tuple[List[str], List[str], List[str]]:
+    target_labels: List[str] = []
+    seen_labels: Set[str] = set()
+    invalid_servers: List[str] = []
+    for spec in enabled_srvs:
+        sid = str(_spec_attr(spec, "id", ""))
+        alias = _spec_attr(spec, "host_alias", None)
+        label = alias.strip().lower() if isinstance(alias, str) and alias.strip() else sid.lower()
+        if label and _DNS_LABEL_RE.match(label):
+            if label not in seen_labels:
+                seen_labels.add(label)
+                target_labels.append(label)
+        else:
+            invalid_servers.append(sid)
+    invalid_bundles: List[str] = []
+    for bid in sorted(str(b) for b in bundles):
+        bundle_obj = bundles[bid]
+        if not _is_active_bundle(bundle_obj, enabled_server_ids):
+            continue
+        alias = _spec_attr(bundle_obj, "host_alias", None)
+        label = alias.strip().lower() if isinstance(alias, str) and alias.strip() else bid.lower()
+        if label and _DNS_LABEL_RE.match(label):
+            if label not in seen_labels:
+                seen_labels.add(label)
+                target_labels.append(label)
+        else:
+            invalid_bundles.append(bid)
+    return target_labels, invalid_servers, invalid_bundles
+
+
+def _probe_subdomain_metadata(
+    label: str,
+    base_domain: str,
+    timeout: float,
+    getter: Any,
+) -> Optional[str]:
+    fqdn = f"{label}.{base_domain}"
+    expected_issuer = f"https://{fqdn}"
+    expected_resource = f"{expected_issuer}/mcp"
+    status, body, err = getter(f"{expected_issuer}/.well-known/oauth-protected-resource", timeout)
+    if status is None:
+        return f"{fqdn}: unreachable ({err})"
+    if status != 200:
+        return f"{fqdn}: HTTP {status}"
+    try:
+        data = json.loads(body.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return f"{fqdn}: invalid JSON"
+    if not isinstance(data, dict):
+        return f"{fqdn}: non-object JSON"
+    resource = data.get("resource")
+    if not isinstance(resource, str) or resource.lower() != expected_resource.lower():
+        return f"{fqdn}: resource={resource!r} (expected {expected_resource!r})"
+    auth_servers = data.get("authorization_servers")
+    has_issuer = isinstance(auth_servers, list) and any(
+        isinstance(a, str) and a.lower().rstrip("/") == expected_issuer.lower()
+        for a in auth_servers
+    )
+    if not has_issuer:
+        return f"{fqdn}: authorization_servers={auth_servers!r} missing issuer {expected_issuer!r}"
+    return None
+
+
+def _format_subdomain_metadata_result(
+    base_domain: str,
+    target_labels: Sequence[str],
+    failures: Sequence[str],
+    invalid_servers: Sequence[str],
+    invalid_bundles: Sequence[str],
+) -> CheckResult:
+    if failures:
+        return CheckResult(
+            id="subdomain_oauth_metadata",
+            status="fail",
+            message="Subdomain OAuth protected-resource metadata issues: " + "; ".join(failures) + ".",
+            remediation=(
+                f"Verify wildcard DNS/TLS for *.{base_domain}, ensure your reverse proxy forwards Host or X-Forwarded-Host, "
+                "and set MCP_PUBLIC_BASE_DOMAIN and MCP_TRUST_FORWARDED_HOST=1 on the auth proxy."
+            ),
+        )
+    if invalid_servers or invalid_bundles:
+        invalid_parts: List[str] = []
+        if invalid_servers:
+            invalid_parts.append(f"server(s): {', '.join(invalid_servers)}")
+        if invalid_bundles:
+            invalid_parts.append(f"bundle(s): {', '.join(invalid_bundles)}")
+        return CheckResult(
+            id="subdomain_oauth_metadata",
+            status="warn",
+            message=(
+                f"Subdomain OAuth metadata OK for {len(target_labels)} subdomain(s) under *.{base_domain}, "
+                f"but target(s) lack valid DNS-label host_alias ({'; '.join(invalid_parts)})."
+            ),
+            remediation="Set a valid RFC 1123 host_alias on servers and virtual bundles whose IDs contain underscores.",
+        )
+    return CheckResult(
+        id="subdomain_oauth_metadata",
+        status="pass",
+        message=(
+            f"Subdomain OAuth protected-resource metadata valid for all {len(target_labels)} "
+            f"subdomain(s) under *.{base_domain}."
+        ),
+    )
+
+
 def check_subdomain_oauth_metadata(
     snapshot: Optional[Any],
     conf_dir: str,
@@ -280,25 +419,8 @@ def check_subdomain_oauth_metadata(
     """Validate subdomain routing config and per-subdomain OAuth protected-resource metadata."""
     base_domain, base_src = _resolve_public_base_domain(conf_dir, effective_env)
     _all_srvs, enabled_srvs, bundles, _agg_mode = _snapshot_servers_and_bundles(snapshot)
-
     enabled_server_ids: Set[str] = {str(_spec_attr(s, "id", "")) for s in enabled_srvs}
-    aliased_servers = [
-        (str(_spec_attr(s, "id", "")), str(_spec_attr(s, "host_alias", "")).strip().lower())
-        for s in enabled_srvs
-        if isinstance(_spec_attr(s, "host_alias", None), str)
-        and str(_spec_attr(s, "host_alias", "")).strip()
-    ]
-    aliased_bundles: List[Tuple[str, str]] = []
-    for bid in sorted(str(b) for b in bundles):
-        bundle_obj = bundles[bid]
-        if _spec_attr(bundle_obj, "enabled", True) is False:
-            continue
-        members = _spec_attr(bundle_obj, "servers", None)
-        if isinstance(members, (list, tuple)) and not any(str(m) in enabled_server_ids for m in members):
-            continue
-        alias = _spec_attr(bundle_obj, "host_alias", None)
-        if isinstance(alias, str) and alias.strip():
-            aliased_bundles.append((bid, alias.strip().lower()))
+    aliased_servers, aliased_bundles = _collect_active_aliases(enabled_srvs, bundles, enabled_server_ids)
 
     if not base_domain and not aliased_servers and not aliased_bundles:
         return CheckResult(
@@ -306,24 +428,18 @@ def check_subdomain_oauth_metadata(
             status="skip",
             message="Subdomain routing not configured (MCP_PUBLIC_BASE_DOMAIN and host_alias unset).",
         )
-
-    if not base_domain and (aliased_servers or aliased_bundles):
-        parts: List[str] = [f"{sid}->{alias}" for sid, alias in aliased_servers]
+    if not base_domain:
+        parts = [f"{sid}->{alias}" for sid, alias in aliased_servers]
         parts.extend(f"bundle:{bid}->{alias}" for bid, alias in aliased_bundles)
-        names = ", ".join(parts)
         return CheckResult(
             id="subdomain_oauth_metadata",
             status="warn",
-            message=(
-                f"host_alias configured ({names}), but MCP_PUBLIC_BASE_DOMAIN is unset "
-                "so subdomain routing is inactive."
-            ),
+            message=f"host_alias configured ({', '.join(parts)}), but MCP_PUBLIC_BASE_DOMAIN is unset so subdomain routing is inactive.",
             remediation=(
                 "Set MCP_PUBLIC_BASE_DOMAIN (e.g. mcp.example.com) and MCP_TRUST_FORWARDED_HOST=1 "
                 "behind a wildcard TLS reverse proxy to activate subdomain URLs."
             ),
         )
-
     if any(ch.isspace() for ch in base_domain) or "://" in base_domain or "/" in base_domain:
         return CheckResult(
             id="subdomain_oauth_metadata",
@@ -331,51 +447,14 @@ def check_subdomain_oauth_metadata(
             message=f"MCP_PUBLIC_BASE_DOMAIN value {base_domain!r} (from {base_src}) is not a bare domain.",
             remediation="Set MCP_PUBLIC_BASE_DOMAIN to a bare domain without scheme, path, or whitespace (e.g. mcp.example.com).",
         )
-
-    # Collect target subdomain labels for enabled servers and bundles.
-    target_labels: List[str] = []
-    seen_labels: Set[str] = set()
-    invalid_label_servers: List[str] = []
-    for spec in enabled_srvs:
-        sid = str(_spec_attr(spec, "id", ""))
-        alias = _spec_attr(spec, "host_alias", None)
-        label = str(alias).strip().lower() if isinstance(alias, str) and alias.strip() else sid.lower()
-        if label and _DNS_LABEL_RE.match(label):
-            if label not in seen_labels:
-                seen_labels.add(label)
-                target_labels.append(label)
-        else:
-            invalid_label_servers.append(sid)
-
-    invalid_label_bundles: List[str] = []
-    for bid in sorted(str(b) for b in bundles):
-        bundle_obj = bundles[bid]
-        if _spec_attr(bundle_obj, "enabled", True) is False:
-            continue
-        members = _spec_attr(bundle_obj, "servers", None)
-        if isinstance(members, (list, tuple)):
-            if not any(str(m) in enabled_server_ids for m in members):
-                continue
-        alias = _spec_attr(bundle_obj, "host_alias", None)
-        label = str(alias).strip().lower() if isinstance(alias, str) and alias.strip() else bid.lower()
-        if label and _DNS_LABEL_RE.match(label):
-            if label not in seen_labels:
-                seen_labels.add(label)
-                target_labels.append(label)
-        else:
-            invalid_label_bundles.append(bid)
-
+    target_labels, invalid_servers, invalid_bundles = _collect_subdomain_labels(enabled_srvs, bundles, enabled_server_ids)
     if not target_labels:
         return CheckResult(
             id="subdomain_oauth_metadata",
             status="warn",
-            message=(
-                f"MCP_PUBLIC_BASE_DOMAIN={base_domain!r} is set, but no enabled servers have "
-                "valid RFC 1123 subdomain labels."
-            ),
+            message=f"MCP_PUBLIC_BASE_DOMAIN={base_domain!r} is set, but no enabled servers have valid RFC 1123 subdomain labels.",
             remediation="Configure a lowercase RFC 1123 host_alias on each enabled server.",
         )
-
     if local_only:
         preview = ", ".join(f"{lbl}.{base_domain}" for lbl in target_labels)
         return CheckResult(
@@ -386,81 +465,10 @@ def check_subdomain_oauth_metadata(
                 f"configured base domain {base_domain!r} ({len(target_labels)} subdomain(s): {preview})."
             ),
         )
-
     getter = http_get_fn or http_get_remote
-    failures: List[str] = []
-    for label in target_labels:
-        fqdn = f"{label}.{base_domain}"
-        expected_issuer = f"https://{fqdn}"
-        expected_resource = f"{expected_issuer}/mcp"
-        url = f"{expected_issuer}/.well-known/oauth-protected-resource"
-        status, body, err = getter(url, timeout)
-        if status is None:
-            failures.append(f"{fqdn}: unreachable ({err})")
-            continue
-        if status != 200:
-            failures.append(f"{fqdn}: HTTP {status}")
-            continue
-        try:
-            data = json.loads(body.decode("utf-8"))
-        except (ValueError, UnicodeDecodeError):
-            failures.append(f"{fqdn}: invalid JSON")
-            continue
-        if not isinstance(data, dict):
-            failures.append(f"{fqdn}: non-object JSON")
-            continue
-        resource = data.get("resource")
-        if not isinstance(resource, str) or resource.lower() != expected_resource.lower():
-            failures.append(
-                f"{fqdn}: resource={resource!r} (expected {expected_resource!r})"
-            )
-            continue
-        auth_servers = data.get("authorization_servers")
-        if (
-            not isinstance(auth_servers, list)
-            or not any(
-                isinstance(a, str) and a.lower().rstrip("/") == expected_issuer.lower()
-                for a in auth_servers
-            )
-        ):
-            failures.append(
-                f"{fqdn}: authorization_servers={auth_servers!r} missing issuer {expected_issuer!r}"
-            )
-
-    if failures:
-        return CheckResult(
-            id="subdomain_oauth_metadata",
-            status="fail",
-            message="Subdomain OAuth protected-resource metadata issues: " + "; ".join(failures) + ".",
-            remediation=(
-                "Verify wildcard DNS/TLS for *."
-                f"{base_domain}, ensure your reverse proxy forwards Host or X-Forwarded-Host, "
-                "and set MCP_PUBLIC_BASE_DOMAIN and MCP_TRUST_FORWARDED_HOST=1 on the auth proxy."
-            ),
-        )
-
-    if invalid_label_servers or invalid_label_bundles:
-        invalid_parts: List[str] = []
-        if invalid_label_servers:
-            invalid_parts.append(f"server(s): {', '.join(invalid_label_servers)}")
-        if invalid_label_bundles:
-            invalid_parts.append(f"bundle(s): {', '.join(invalid_label_bundles)}")
-        return CheckResult(
-            id="subdomain_oauth_metadata",
-            status="warn",
-            message=(
-                f"Subdomain OAuth metadata OK for {len(target_labels)} subdomain(s) under *.{base_domain}, "
-                f"but target(s) lack valid DNS-label host_alias ({'; '.join(invalid_parts)})."
-            ),
-            remediation="Set a valid RFC 1123 host_alias on servers and virtual bundles whose IDs contain underscores.",
-        )
-
-    return CheckResult(
-        id="subdomain_oauth_metadata",
-        status="pass",
-        message=(
-            f"Subdomain OAuth protected-resource metadata valid for all {len(target_labels)} "
-            f"subdomain(s) under *.{base_domain}."
-        ),
-    )
+    failures = [
+        err for err in (_probe_subdomain_metadata(lbl, base_domain, timeout, getter) for lbl in target_labels)
+        if err is not None
+    ]
+    return _format_subdomain_metadata_result(base_domain, target_labels, failures, invalid_servers, invalid_bundles)
 

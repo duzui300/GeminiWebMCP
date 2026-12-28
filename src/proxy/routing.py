@@ -8,12 +8,17 @@ import base64
 import hashlib
 import time
 import urllib.parse
-from typing import Any, List, Optional, Sequence, Set, Tuple
+from typing import Any, List, Optional, Sequence, Set, Tuple, cast
 
 from common.net import ct_eq as _ct_eq
-from common.types import AuthConfigLike, RegistrySnapshotLike, ServerSpecLike
+from common.types import (
+    AuthConfigLike,
+    ProxyHandlerProtocol,
+    RegistrySnapshotLike,
+    ServerSpecLike,
+)
 
-from . import config, origin as origin_mod, store, target_binding
+from . import config, origin as origin_mod, registry_loader, runtime_state, store, target_binding
 from .registry_loader import (
     _FallbackAuthConfig,
     _FallbackRegistrySnapshot,
@@ -59,15 +64,24 @@ class _McpRoute:
             self.target_members = ()
 
 
+def _call_load_registry(cfg: Optional[config.ProxyConfig]) -> RegistrySnapshotLike:
+    if _load_registry_readonly is registry_loader._load_registry_readonly:
+        return cast(RegistrySnapshotLike, _load_registry_readonly(cfg=cfg))
+    return cast(RegistrySnapshotLike, _load_registry_readonly())
+
+
 def _resolve_primary_mcp_route(
     path: str,
     base_url: str,
     res_url: str,
+    *,
+    cfg: Optional[config.ProxyConfig] = None,
 ) -> Tuple[Optional[_McpRoute], Optional[str]]:
-    upstream_cfg = str(config.get_setting("UPSTREAM_PATH") or "/mcp")
+    active = config.resolve_config(cfg)
+    upstream_cfg = active.upstream_path or "/mcp"
     if path == "/mcp":
-        snap: RegistrySnapshotLike = _load_registry_readonly()
-        if origin_mod.is_aggregate_mode_active(snap):
+        snap: RegistrySnapshotLike = _call_load_registry(active)
+        if origin_mod.is_aggregate_mode_active(snap, cfg=active):
             members = tuple(sorted(spec.id for spec in snap.list_enabled_servers()))
             return _McpRoute(
                 server_id="aggregate", is_default=True, resource=res_url,
@@ -93,7 +107,7 @@ def _resolve_primary_mcp_route(
         server_id = path[len("/mcp/"):]
         if not _is_valid_server_id(server_id):
             return None, "invalid_server_id"
-        snap = _load_registry_readonly()
+        snap = _call_load_registry(active)
         found_spec: Optional[ServerSpecLike] = snap.get_server(server_id, enabled_only=False)
         if found_spec is not None:
             if not found_spec.enabled:
@@ -119,6 +133,8 @@ def _resolve_primary_mcp_route(
 def _resolve_mcp_route_with_reason(
     path: str,
     origin: Optional[origin_mod._RequestOrigin] = None,
+    *,
+    cfg: Optional[config.ProxyConfig] = None,
 ) -> Tuple[Optional[_McpRoute], Optional[str]]:
     """Resolve /mcp or /mcp/<id> to (_McpRoute, None) or (None, failure_reason)."""
     if origin is not None and origin.is_subdomain:
@@ -136,25 +152,32 @@ def _resolve_mcp_route_with_reason(
         if path.startswith("/mcp/"):
             return None, "cross_server_not_allowed"
         return None, None
-    base_url = origin.base_url if origin is not None else str(config.get_setting("PUBLIC_BASE"))
-    res_url = origin.default_resource if origin is not None else str(config.get_setting("RESOURCE_URL"))
-    return _resolve_primary_mcp_route(path, base_url, res_url)
+    active = config.resolve_config(cfg)
+    base_url = origin.base_url if origin is not None else active.public_base
+    res_url = origin.default_resource if origin is not None else active.resource_url
+    return _resolve_primary_mcp_route(path, base_url, res_url, cfg=active)
 
 
 def _resolve_mcp_route(
     path: str,
     origin: Optional[origin_mod._RequestOrigin] = None,
+    *,
+    cfg: Optional[config.ProxyConfig] = None,
 ) -> Optional[_McpRoute]:
     """Resolve /mcp or /mcp/<id> to an _McpRoute, or None if invalid/unknown/disabled."""
-    route, _ = _resolve_mcp_route_with_reason(path, origin=origin)
+    route, _ = _resolve_mcp_route_with_reason(path, origin=origin, cfg=cfg)
     return route
 
 
 def _call_route_resolver(
     path: str,
     origin: Optional[origin_mod._RequestOrigin] = None,
+    *,
+    cfg: Optional[config.ProxyConfig] = None,
 ) -> Optional[_McpRoute]:
     resolver = config.resolve_attr("_resolve_mcp_route", _resolve_mcp_route)
+    if resolver is _resolve_mcp_route:
+        return _resolve_mcp_route(path, origin=origin, cfg=cfg)
     if origin is None:
         return resolver(path)
     try:
@@ -166,19 +189,21 @@ def _call_route_resolver(
 def _resolve_protected_resource_route(
     path: str,
     origin: Optional[origin_mod._RequestOrigin] = None,
+    *,
+    cfg: Optional[config.ProxyConfig] = None,
 ) -> Optional[_McpRoute]:
     """Resolve RFC 9728 protected-resource metadata paths to an _McpRoute, or None."""
     if path in (
         "/.well-known/oauth-protected-resource",
         "/.well-known/oauth-protected-resource/mcp",
     ):
-        return _call_route_resolver("/mcp", origin=origin)
+        return _call_route_resolver("/mcp", origin=origin, cfg=cfg)
     prefix = "/.well-known/oauth-protected-resource/mcp/"
     if path.startswith(prefix):
         if origin is not None and origin.is_subdomain:
             return None
         server_id = path[len(prefix):]
-        return _call_route_resolver(f"/mcp/{server_id}", origin=origin)
+        return _call_route_resolver(f"/mcp/{server_id}", origin=origin, cfg=cfg)
     return None
 
 
@@ -196,15 +221,17 @@ def _https_origin_matches(u: urllib.parse.SplitResult, base_url: str) -> bool:
 def _resolve_target_resource(
     raw_resource: Any,
     origin: Optional[origin_mod._RequestOrigin] = None,
+    *,
+    cfg: Optional[config.ProxyConfig] = None,
 ) -> Optional[_McpRoute]:
     """Validate and normalize an RFC 8707 resource indicator to an _McpRoute, or None."""
     if raw_resource is None or raw_resource == "":
-        return _call_route_resolver("/mcp", origin=origin)
+        return _call_route_resolver("/mcp", origin=origin, cfg=cfg)
     if not isinstance(raw_resource, str):
         return None
     cleaned = raw_resource.strip()
     if not cleaned:
-        return _call_route_resolver("/mcp", origin=origin)
+        return _call_route_resolver("/mcp", origin=origin, cfg=cfg)
     try:
         u = urllib.parse.urlsplit(cleaned)
         _ = u.port
@@ -219,23 +246,24 @@ def _resolve_target_resource(
     if origin is not None:
         if not _https_origin_matches(u, origin.base_url):
             return None
-        return _call_route_resolver(target_path, origin=origin)
-    if _https_origin_matches(u, str(config.get_setting("PUBLIC_BASE"))):
-        return _call_route_resolver(target_path)
+        return _call_route_resolver(target_path, origin=origin, cfg=cfg)
+    active = config.resolve_config(cfg)
+    if _https_origin_matches(u, active.public_base):
+        return _call_route_resolver(target_path, cfg=active)
     if (u.port is None or u.port == 443) and u.hostname and target_path == "/mcp":
         sub_host = u.hostname.lower().rstrip(".")
         if sub_host:
-            sub_origin = origin_mod.resolve_subdomain_origin(sub_host)
+            sub_origin = origin_mod.resolve_subdomain_origin(sub_host, cfg=active)
             if sub_origin is not None:
-                return _call_route_resolver("/mcp", origin=sub_origin)
+                return _call_route_resolver("/mcp", origin=sub_origin, cfg=active)
     return None
 
 
-def _all_supported_scopes() -> List[str]:
+def _all_supported_scopes(cfg: Optional[config.ProxyConfig] = None) -> List[str]:
     scopes = list(config.SCOPES)
     seen = set(scopes)
     try:
-        snap = _load_registry_readonly()
+        snap = _call_load_registry(cfg)
         for spec in snap.list_enabled_servers():
             for s in spec.auth.scopes:
                 if s not in seen:
@@ -254,8 +282,8 @@ def _all_supported_scopes() -> List[str]:
     return scopes
 
 
-def _valid_redirect(uri: Any) -> bool:
-    max_len = int(config.get_setting("DCR_MAX_REDIRECT_URI_LEN"))
+def _valid_redirect(uri: Any, *, cfg: Optional[config.ProxyConfig] = None) -> bool:
+    max_len = config.resolve_config(cfg).dcr_max_redirect_uri_len
     if not isinstance(uri, str) or not uri or len(uri) > max_len:
         return False
     if any(c in uri for c in ("#", "\\", ";", ",", "'", '"')):
@@ -314,9 +342,8 @@ def _redirect_host(uri: str) -> str:
         return ""
 
 
-def _redirect_trusted(uri: str) -> bool:
-    trusted: Set[str] = config.get_setting("TRUSTED_REDIRECT_HOSTS")
-    return _redirect_host(uri) in trusted
+def _redirect_trusted(uri: str, *, cfg: Optional[config.ProxyConfig] = None) -> bool:
+    return _redirect_host(uri) in config.resolve_config(cfg).trusted_redirect_hosts
 
 
 def _s256(verifier: str) -> str:
@@ -342,7 +369,7 @@ def _parse_scopes(
 
 
 def _check_mcp_auth(
-    handler: Any,
+    handler: ProxyHandlerProtocol,
     expected_resource: Optional[str] = None,
     allowed_scopes: Optional[Sequence[str]] = None,
     expected_route: Optional[_McpRoute] = None,
@@ -351,26 +378,28 @@ def _check_mcp_auth(
     token = _bearer_from_headers(handler.headers)
     if not token:
         return False, None, set(), "missing_token"
+    cfg = runtime_state.config_for(handler)
+    oauth_store = runtime_state.store_for(handler)
     target_resource = (
-        str(config.get_setting("RESOURCE_URL"))
+        cfg.resource_url
         if expected_resource is None
         else expected_resource.rstrip("/")
     )
     try:
-        master = store._read_secret(str(config.get_setting("MASTER_BEARER_FILE")))
+        master = store._read_secret(cfg.master_bearer_file)
     except FileNotFoundError:
         master = ""
     if master and _ct_eq(token, master):
         master_scopes = set(config.SCOPES) | (set(allowed_scopes) if allowed_scopes else set())
         return True, "master", master_scopes, None
-    with store._lock:
-        data = store._load_store_readonly()
+    with oauth_store.lock:
+        data = oauth_store.load_readonly()
         rec = data["access"].get(token)
         if rec is None:
             return False, None, set(), "invalid_token"
         if rec.get("exp", 0) < time.time():
             return False, None, set(), "token_expired"
-        if store._record_resource(rec) != target_resource:
+        if store._record_resource(rec, default_resource=cfg.resource_url) != target_resource:
             return False, None, set(), "wrong_resource"
         if expected_route is not None and not target_binding.record_matches_route(rec, expected_route):
             return False, None, set(), "wrong_resource"

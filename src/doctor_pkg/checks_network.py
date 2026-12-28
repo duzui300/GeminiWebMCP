@@ -9,7 +9,7 @@ import subprocess
 from typing import Any, List, Mapping, Optional
 
 from common.child_cmd import which_executable as _which_executable
-from common.win_acl import _decode_process_output
+from common.win_acl import decode_process_output as _decode_process_output
 
 from .metadata import (
     DEFAULT_ADMIN_PORT,

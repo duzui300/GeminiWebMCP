@@ -171,7 +171,7 @@ class PoolRegistry:
         env_sep = os.environ.get("MCP_TOOL_SEPARATOR", "").strip()
         if env_sep:
             return env_sep
-        return str(resolve_cfg_value(None, "TOOL_SEPARATOR", "tool_separator"))
+        return str(resolve_cfg_value(self._config, "TOOL_SEPARATOR", "tool_separator"))
 
     def is_aggregated_mcp(self) -> bool:
         """Return True iff bare /mcp should route through the aggregated multiplexer."""

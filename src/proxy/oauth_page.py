@@ -7,7 +7,9 @@ from __future__ import annotations
 import html as _htmlmod
 import json
 import urllib.parse
-from typing import Any, List, Optional, Tuple
+from typing import List, Optional, Tuple
+
+from common.types import ProxyHandlerProtocol
 
 from . import routing
 
@@ -385,7 +387,12 @@ def render_consent_page(
     ).encode("utf-8")
 
 
-def send_consent_html(handler: Any, page: bytes, redirect_uri: str, nonce: str) -> None:
+def send_consent_html(
+    handler: ProxyHandlerProtocol,
+    page: bytes,
+    redirect_uri: str,
+    nonce: str,
+) -> None:
     ru_parts = urllib.parse.urlsplit(redirect_uri)
     form_action = (
         f"'self' {ru_parts.scheme}://{ru_parts.netloc}"
