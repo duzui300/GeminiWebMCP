@@ -17,7 +17,10 @@ from common.envfile import bootstrap_runtime_env as _bootstrap_runtime_env
 from .importers import import_mcp_servers
 from .models import (
     DEFAULT_AGGREGATE_MODE,
+    DEFAULT_SCOPES,
+    BundleSpec,
     RegistryError,
+    RegistrySnapshot,
     RegistryValidationError,
     ServerSpec,
 )
@@ -242,7 +245,39 @@ def _serialize_spec_for_cli_json(spec: ServerSpec, *, default_server: str) -> Di
         "pool": spec.pool.to_dict(),
         "scopes": list(spec.auth.scopes),
         "tools": spec.tools.to_dict() if spec.tools is not None else None,
+        "include_tools": list(spec.tools.allow) if spec.tools is not None else [],
+        "exclude_tools": list(spec.tools.deny) if spec.tools is not None else [],
         "synthetic": bool(spec.synthetic),
+    }
+
+
+def _effective_bundle_scopes(bundle: BundleSpec, snapshot: RegistrySnapshot) -> List[str]:
+    """Compute effective OAuth scopes for a bundle (explicit or inherited from enabled members)."""
+    if bundle.auth is not None and bundle.auth.scopes:
+        return list(bundle.auth.scopes)
+    scopes: List[str] = []
+    seen: set[str] = set()
+    for sid in bundle.servers:
+        sp = snapshot.get_server(sid, enabled_only=True)
+        if sp is not None:
+            for sc in sp.auth.scopes:
+                if sc not in seen:
+                    seen.add(sc)
+                    scopes.append(sc)
+    return scopes if scopes else list(DEFAULT_SCOPES)
+
+
+def _serialize_bundle_for_cli_json(bundle: BundleSpec, snapshot: RegistrySnapshot) -> Dict[str, Any]:
+    """Serialize BundleSpec for CLI JSON with host_alias, tool filters, and effective scopes."""
+    return {
+        "id": bundle.id,
+        "servers": list(bundle.servers),
+        "description": bundle.description,
+        "host_alias": bundle.host_alias,
+        "scopes": _effective_bundle_scopes(bundle, snapshot),
+        "tools": {sid: cfg.to_dict() for sid, cfg in bundle.tools.items()},
+        "include_tools": {sid: list(cfg.allow) for sid, cfg in bundle.tools.items() if cfg.allow},
+        "exclude_tools": {sid: list(cfg.deny) for sid, cfg in bundle.tools.items() if cfg.deny},
     }
 
 
@@ -496,12 +531,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         for spec in specs
                     ],
                     "bundles": [
-                        {
-                            "id": b.id,
-                            "servers": list(b.servers),
-                            "description": b.description,
-                            "scopes": list(b.auth.scopes) if b.auth is not None else [],
-                        }
+                        _serialize_bundle_for_cli_json(b, snapshot)
                         for b in snapshot.list_bundles()
                     ],
                 }, indent=2))
@@ -517,6 +547,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     f"pool={spec.pool.pool_size}/{spec.pool.idle_ttl}s "
                     f"scopes={','.join(spec.auth.scopes)}"
                 )
+            bundles = snapshot.list_bundles()
+            if bundles:
+                print("Bundles:")
+                for b in bundles:
+                    eff_scopes = _effective_bundle_scopes(b, snapshot)
+                    alias_part = f" host_alias={b.host_alias}" if b.host_alias else ""
+                    print(
+                        f"   {b.id} [bundle] servers={','.join(b.servers)}"
+                        f"{alias_part} scopes={','.join(eff_scopes)}"
+                    )
             return 0
 
         if args.command == "snippets":

@@ -291,6 +291,15 @@ def build_client_snippets(
 
     primary_url = subdomain_url or public_url or local_url
     public_host_configured = bool(clean_host or subdomain_url)
+    warning: Optional[str] = (
+        None
+        if spec.enabled
+        else (
+            f"Server '{spec.id}' is currently disabled and will return "
+            "HTTP 404 or 503 until it is enabled."
+        )
+    )
+    extra_note = f"Warning: {warning}" if warning else ""
 
     clients = _filter_clients(
         _build_endpoint_clients(
@@ -301,6 +310,7 @@ def build_client_snippets(
             public_host_configured=public_host_configured,
             proxy_port=proxy_port,
             aggregated_public_url=aggregated_public_url,
+            extra_gemini_note=extra_note,
         ),
         client_filter=client,
     )
@@ -310,6 +320,7 @@ def build_client_snippets(
         "server_id": spec.id,
         "enabled": bool(spec.enabled),
         "is_default": bool(is_default),
+        "warning": warning,
         "public_host": clean_host,
         "public_base_domain": clean_base_domain,
         "public_host_configured": public_host_configured,

@@ -80,6 +80,7 @@ def import_servers(
     registry_path: str,
     registry_lock: threading.RLock,
     bridge_caller: BridgeCaller,
+    env: Optional[Mapping[str, str]] = None,
 ) -> Tuple[int, Dict[str, Any]]:
     """Bulk-import mcpServers JSON with preflight warnings, diffs, and replace guard."""
     if not isinstance(body, dict):
@@ -116,7 +117,7 @@ def import_servers(
 
         if os.path.exists(registry_path):
             try:
-                existing_snap = load_registry_snapshot(registry_path)
+                existing_snap = load_registry_snapshot(registry_path, env=env)
             except mcp_registry.RegistryError as exc:
                 if mode != "replace":
                     return _registry_error_response(exc)
@@ -156,6 +157,7 @@ def import_servers(
         if existing_snap is not None and existing_snap.bundles:
             for bid, bundle in existing_snap.bundles.items():
                 missing_members = [m for m in bundle.servers if m not in merged_servers]
+                bundle_alias = (bundle.host_alias or "").strip().lower()
                 if bid in merged_servers:
                     reason = f"Bundle '{bid}' collides with server ID '{bid}' and was dropped."
                     dropped_bundles.append({"id": bid, "reason": "id_collision", "message": reason})
@@ -164,6 +166,24 @@ def import_servers(
                     )
                 elif bid in used_aliases:
                     reason = f"Bundle '{bid}' collides with server host_alias '{bid}' and was dropped."
+                    dropped_bundles.append({"id": bid, "reason": "host_alias_collision", "message": reason})
+                    warnings.append(
+                        _make_error_item("bundles", reason, server_id=bid, code="bundle_collision")
+                    )
+                elif bundle_alias and bundle_alias in merged_servers:
+                    reason = (
+                        f"Bundle '{bid}' host_alias '{bundle_alias}' collides with server ID "
+                        f"'{bundle_alias}' and was dropped."
+                    )
+                    dropped_bundles.append({"id": bid, "reason": "host_alias_collision", "message": reason})
+                    warnings.append(
+                        _make_error_item("bundles", reason, server_id=bid, code="bundle_collision")
+                    )
+                elif bundle_alias and bundle_alias in used_aliases:
+                    reason = (
+                        f"Bundle '{bid}' host_alias '{bundle_alias}' collides with server host_alias "
+                        f"'{bundle_alias}' and was dropped."
+                    )
                     dropped_bundles.append({"id": bid, "reason": "host_alias_collision", "message": reason})
                     warnings.append(
                         _make_error_item("bundles", reason, server_id=bid, code="bundle_collision")
@@ -216,6 +236,7 @@ def import_servers(
                     f"This import will {' and '.join(detail_parts)}. "
                     "Pass confirm_replace: true to confirm."
                 ),
+                "hint": "Review the import diff and retry with confirm_replace: true.",
                 "removed": removed,
                 "added": added,
                 "overwritten": overwritten,

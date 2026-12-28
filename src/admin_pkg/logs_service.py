@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import time
 import urllib.parse
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from common.aggregate import resolve_aggregate_mode as _resolve_aggregate_mode
 from common.net import format_http_host as _format_http_host
@@ -109,16 +109,17 @@ def _build_servers_summary(
     proxy_port: int = 8020,
     public_host: str = "",
     public_base_domain: str = "",
-) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], str, str, Optional[str]]:
+    env: Optional[Mapping[str, str]] = None,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], str, Optional[str], Optional[str]]:
     servers_summary: List[Dict[str, Any]] = []
     bundles_summary: List[Dict[str, Any]] = []
     default_server = "default"
-    aggregate_mode = "auto"
+    aggregate_mode: Optional[str] = None
     registry_error: Optional[str] = None
     try:
-        snap = load_registry_snapshot(registry_path)
+        snap = load_registry_snapshot(registry_path, env=env)
         default_server = snap.default_server
-        aggregate_mode = snap.aggregate_mode or "auto"
+        aggregate_mode = snap.aggregate_mode
         for spec in snap.list_servers():
             servers_summary.append({
                 "id": spec.id,
@@ -160,6 +161,7 @@ def get_overview(
     bridge_caller: ServiceCaller,
     proxy_caller: ServiceCaller,
     http_request: LoopbackRequestFn = loopback_http_request,
+    env: Optional[Mapping[str, str]] = None,
 ) -> Tuple[int, Dict[str, Any]]:
     """Aggregate bridge health, OAuth summary counts, and configured server summaries."""
     b_status, b_data, b_err = bridge_caller("GET", "/healthz", require_token=False)
@@ -193,12 +195,13 @@ def get_overview(
         proxy_port=proxy_port,
         public_host=public_host,
         public_base_domain=public_base_domain,
+        env=env,
     )
     clean_host = str(public_host or "").strip().lower().rstrip(".")
     clean_base = str(public_base_domain or "").strip().lower().rstrip(".")
     aggregated_url = f"https://{clean_host}/mcp" if clean_host else f"http://127.0.0.1:{proxy_port}/mcp"
     enabled_count = sum(1 for item in servers_summary if item.get("enabled", True))
-    agg = _resolve_aggregate_mode(aggregate_mode, enabled_count=enabled_count)
+    agg = _resolve_aggregate_mode(aggregate_mode, enabled_count=enabled_count, env=env)
     formatted_bind = _format_http_host(bind_host)
 
     oauth_summary: Dict[str, Any] = {
@@ -228,7 +231,7 @@ def get_overview(
         "bridge_error": b_err if not bridge_reachable else None,
         "oauth": oauth_summary,
         "default_server": default_server,
-        "aggregate_mode": aggregate_mode,
+        "aggregate_mode": aggregate_mode or "auto",
         "effective_aggregate_mode": agg.effective_mode,
         "aggregate_mode_source": agg.source,
         "aggregate_active": agg.active,

@@ -106,6 +106,29 @@ def get_oauth_state(
     return 200, dict(offline)
 
 
+def _normalize_proxy_oauth_error(status: int, data: Any) -> Tuple[int, Dict[str, Any]]:
+    """Preserve Proxy OAuth error_description as detail and attach OAuth-appropriate hints."""
+    if not isinstance(data, dict):
+        return status, {"error": "upstream_error"}
+    payload = dict(data)
+    if status >= 400:
+        err_desc = payload.get("error_description")
+        if (
+            (not isinstance(payload.get("detail"), str) or not payload["detail"].strip())
+            and isinstance(err_desc, str)
+            and err_desc.strip()
+        ):
+            payload["detail"] = err_desc.strip()
+        if (
+            payload.get("error") == "invalid_target"
+            and (not isinstance(payload.get("hint"), str) or not payload["hint"].strip())
+        ):
+            payload["hint"] = (
+                "Verify the requested MCP server or virtual bundle exists and is enabled, then retry."
+            )
+    return status, payload
+
+
 def pending_action(
     request_id: str,
     action: str,
@@ -124,7 +147,7 @@ def pending_action(
         }
     if status in (401, 403):
         return _proxy_auth_error_response(status, data)
-    return status or 502, data if isinstance(data, dict) else {"error": "upstream_error"}
+    return _normalize_proxy_oauth_error(status or 502, data)
 
 
 def revoke_client(
@@ -142,6 +165,8 @@ def revoke_client(
     if err is None and status is not None:
         if status in (401, 403):
             return _proxy_auth_error_response(status, data)
+        if status >= 400:
+            return _normalize_proxy_oauth_error(status, data)
         payload = data if isinstance(data, dict) else {"ok": status == 200}
         if status == 200:
             payload["source"] = "proxy"
@@ -223,6 +248,8 @@ def revoke_tokens(
     if call_err is None and status is not None:
         if status in (401, 403):
             return _proxy_auth_error_response(status, data)
+        if status >= 400:
+            return _normalize_proxy_oauth_error(status, data)
         payload = data if isinstance(data, dict) else {"ok": status == 200}
         if status == 200:
             payload["source"] = "proxy"

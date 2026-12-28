@@ -18,7 +18,7 @@ from common.config_source import (
     write_env_updates,
     write_public_host_settings,
 )
-from common.envfile import SAFE_ENV_FILE_KEYS, parse_env_file
+from common.envfile import SAFE_ENV_FILE_KEYS, load_merged_env, parse_env_file
 from common.files import read_single_line_file
 
 from .servers_serializers import BridgeCaller, _build_registry_payload, load_registry_snapshot
@@ -36,17 +36,41 @@ _EDITABLE_ENV_KEYS = (
 )
 
 
-def _aggregate_state(registry_path: str) -> Tuple[str, str, str, int]:
+def _strip_env_file_defaults(
+    env: Optional[Mapping[str, str]],
+    conf_dir: str,
+    *,
+    process_env: Optional[Mapping[str, str]] = None,
+) -> Optional[Mapping[str, str]]:
+    """Separate explicit process-env overrides from values loaded from <conf_dir>/env."""
+    if process_env is not None:
+        return process_env
+    if env is None:
+        return None
+    parsed = parse_env_file(os.path.join(conf_dir, "env"))
+    if not parsed.values:
+        return env
+    return {
+        k: v
+        for k, v in env.items()
+        if not (k in parsed.values and parsed.values[k] == v and os.environ.get(k) != v)
+    }
+
+
+def _aggregate_state(
+    registry_path: str,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+) -> Tuple[str, str, str, int]:
     """Return configured mode, effective mode, source, and enabled count."""
     try:
-        snap = load_registry_snapshot(registry_path)
+        snap = load_registry_snapshot(registry_path, env=env)
     except Exception:
         return "auto", "auto", "default", 0
     enabled = len(snap.list_enabled_servers())
     configured = snap.aggregate_mode or "auto"
-    agg = _resolve_aggregate_mode(configured, enabled_count=enabled)
-    source = "registry" if snap.aggregate_mode else "default"
-    return configured, agg.effective_mode, source, enabled
+    agg = _resolve_aggregate_mode(snap.aggregate_mode, enabled_count=enabled, env=env)
+    return configured, agg.effective_mode, agg.source, enabled
 
 
 def _resolve_with_fallback(
@@ -79,15 +103,20 @@ def get_settings(
     public_base_domain_fallback: str = "",
     detect_fn: Optional[Callable[..., str]] = None,
     include_detect: bool = False,
+    env: Optional[Mapping[str, str]] = None,
+    process_env: Optional[Mapping[str, str]] = None,
 ) -> Tuple[int, Dict[str, Any]]:
     """Return sanitized effective settings from the unified config source."""
+    effective_process_env = _strip_env_file_defaults(env, conf_dir, process_env=process_env)
     public_host, host_source = _resolve_with_fallback(
-        conf_dir, "host", public_host_fallback
+        conf_dir, "host", public_host_fallback, env=effective_process_env
     )
     base_domain, base_source = _resolve_with_fallback(
-        conf_dir, "domain", public_base_domain_fallback
+        conf_dir, "domain", public_base_domain_fallback, env=effective_process_env
     )
-    configured_mode, effective_mode, mode_source, enabled_count = _aggregate_state(registry_path)
+    configured_mode, effective_mode, mode_source, enabled_count = _aggregate_state(
+        registry_path, env=env
+    )
     env_path = os.path.join(conf_dir, "env")
     parsed_env = parse_env_file(env_path)
     env_values = {
@@ -137,13 +166,14 @@ def _update_aggregate_mode(
     *,
     registry_path: str,
     registry_lock: threading.RLock,
+    env: Optional[Mapping[str, str]] = None,
 ) -> Optional[str]:
     """Persist aggregate_mode in mcp_servers.json; return error detail on failure."""
     if mode not in _VALID_AGGREGATE_MODES:
         return "aggregate_mode must be one of: auto, default, aggregated"
     with registry_lock:
         try:
-            snap = load_registry_snapshot(registry_path)
+            snap = load_registry_snapshot(registry_path, env=env)
         except mcp_registry.RegistryError as exc:
             return f"registry error: {exc}"
         if snap.synthetic:
@@ -194,10 +224,13 @@ def update_settings(
     bridge_caller: BridgeCaller,
     proxy_caller: ProxyCaller,
     detect_fn: Optional[Callable[..., str]] = None,
+    env: Optional[Mapping[str, str]] = None,
+    process_env: Optional[Mapping[str, str]] = None,
 ) -> Tuple[int, Dict[str, Any]]:
     """Validate and apply settings changes from the GUI, then hot-reload services."""
     if not isinstance(body, dict):
         return 400, {"error": "invalid_request", "detail": "Request body must be a JSON object"}
+    effective_process_env = _strip_env_file_defaults(env, conf_dir, process_env=process_env)
     allowed = {"public_host", "public_base_domain", "aggregate_mode", "auto_detect_host", "env"}
     unknown = sorted(set(body.keys()) - allowed)
     if unknown:
@@ -245,7 +278,7 @@ def update_settings(
 
     if mode is not None:
         err = _update_aggregate_mode(
-            mode, registry_path=registry_path, registry_lock=registry_lock
+            mode, registry_path=registry_path, registry_lock=registry_lock, env=env
         )
         if err:
             status = 400 if "must be one of" in err else 409
@@ -270,6 +303,11 @@ def update_settings(
             pass
 
     reload_info = trigger_stack_reload(bridge_caller, proxy_caller)
+    post_env: Optional[Mapping[str, str]]
+    if env is None and process_env is None:
+        post_env = None
+    else:
+        post_env, _ = load_merged_env(conf_dir, base_env=effective_process_env)
     status, payload = get_settings(
         conf_dir=conf_dir,
         registry_path=registry_path,
@@ -278,6 +316,8 @@ def update_settings(
         admin_port=admin_port,
         detect_fn=detect_fn,
         include_detect=False,
+        env=post_env,
+        process_env=effective_process_env,
     )
     payload["reload"] = reload_info
     payload["updated_at"] = int(time.time())
@@ -295,6 +335,8 @@ def auto_configure_public_host(
     bridge_caller: BridgeCaller,
     proxy_caller: ProxyCaller,
     detect_fn: Optional[Callable[..., str]] = None,
+    env: Optional[Mapping[str, str]] = None,
+    process_env: Optional[Mapping[str, str]] = None,
 ) -> Tuple[int, Dict[str, Any]]:
     """Detect the Tailscale hostname, persist it, and hot-reload services."""
     runner = detect_fn or detect_tailscale_host
@@ -315,6 +357,8 @@ def auto_configure_public_host(
         bridge_caller=bridge_caller,
         proxy_caller=proxy_caller,
         detect_fn=detect_fn,
+        env=env,
+        process_env=process_env,
     )
 
 

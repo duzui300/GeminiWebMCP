@@ -54,10 +54,11 @@ def list_servers(
     proxy_port: int,
     public_host: str,
     public_base_domain: str = "",
+    env: Optional[Mapping[str, str]] = None,
 ) -> Tuple[int, Dict[str, Any]]:
     """List all configured MCP servers, bundles, and Gemini Web connect metadata."""
     try:
-        snap = load_registry_snapshot(registry_path)
+        snap = load_registry_snapshot(registry_path, env=env)
     except mcp_registry.RegistryError as exc:
         return 500, {"error": "registry_error", "detail": str(exc)}
     servers = [
@@ -84,7 +85,7 @@ def list_servers(
     clean_host = str(public_host or "").strip().lower().rstrip(".")
     clean_base = str(public_base_domain or "").strip().lower().rstrip(".")
     enabled_count = len(snap.list_enabled_servers())
-    agg = _resolve_aggregate_mode(snap.aggregate_mode, enabled_count=enabled_count)
+    agg = _resolve_aggregate_mode(snap.aggregate_mode, enabled_count=enabled_count, env=env)
     return 200, {
         "default_server": snap.default_server,
         "synthetic": snap.synthetic,
@@ -109,6 +110,7 @@ def validate_server(
     *,
     registry_path: str,
     registry_lock: threading.RLock,
+    env: Optional[Mapping[str, str]] = None,
 ) -> Tuple[int, Dict[str, Any]]:
     """Run schema + preflight checks for a single server payload without writing to disk."""
     if not isinstance(body, dict):
@@ -126,7 +128,7 @@ def validate_server(
 
     with registry_lock:
         try:
-            snap = load_registry_snapshot(registry_path)
+            snap = load_registry_snapshot(registry_path, env=env)
         except mcp_registry.RegistryError:
             snap = None
 
@@ -212,6 +214,7 @@ def create_server(
     public_host: str,
     public_base_domain: str = "",
     bridge_caller: BridgeCaller,
+    env: Optional[Mapping[str, str]] = None,
 ) -> Tuple[int, Dict[str, Any]]:
     """Create a new MCP server entry and trigger Bridge reload."""
     if not isinstance(body, dict):
@@ -229,7 +232,7 @@ def create_server(
 
     with registry_lock:
         try:
-            snap = load_registry_snapshot(registry_path)
+            snap = load_registry_snapshot(registry_path, env=env)
         except mcp_registry.RegistryError as exc:
             return _registry_error_response(exc)
         servers_map: Dict[str, Mapping[str, Any]] = {sid: sp.to_dict() for sid, sp in snap.servers.items()}
@@ -288,6 +291,7 @@ def update_server(
     public_host: str,
     public_base_domain: str = "",
     bridge_caller: BridgeCaller,
+    env: Optional[Mapping[str, str]] = None,
 ) -> Tuple[int, Dict[str, Any]]:
     """Update an existing MCP server entry while preserving masked env vars."""
     try:
@@ -300,7 +304,7 @@ def update_server(
 
     with registry_lock:
         try:
-            snap = load_registry_snapshot(registry_path)
+            snap = load_registry_snapshot(registry_path, env=env)
         except mcp_registry.RegistryError as exc:
             return _registry_error_response(exc)
         if server_id not in snap.servers:
@@ -356,11 +360,12 @@ def delete_server(
     registry_path: str,
     registry_lock: threading.RLock,
     bridge_caller: BridgeCaller,
+    env: Optional[Mapping[str, str]] = None,
 ) -> Tuple[int, Dict[str, Any]]:
     """Delete an MCP server entry if at least one enabled server remains."""
     with registry_lock:
         try:
-            snap = load_registry_snapshot(registry_path)
+            snap = load_registry_snapshot(registry_path, env=env)
         except mcp_registry.RegistryError as exc:
             return _registry_error_response(exc)
         if server_id not in snap.servers:

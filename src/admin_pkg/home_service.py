@@ -163,6 +163,7 @@ def get_home(
     proxy_caller: ProxyCaller,
     probe_cache: Optional[Dict[str, Dict[str, Any]]] = None,
     detect_fn: Optional[Callable[..., str]] = None,
+    env: Optional[Mapping[str, str]] = None,
 ) -> Tuple[int, Dict[str, Any]]:
     """Return the Simple-mode home state: status, connect URL, pending OAuth, tools."""
     cache: Mapping[str, Mapping[str, Any]] = probe_cache or {}
@@ -190,7 +191,7 @@ def get_home(
     mode_source = "default"
     aggregate_active = False
     try:
-        snap = servers_service.load_registry_snapshot(registry_path)
+        snap = servers_service.load_registry_snapshot(registry_path, env=env)
         configured_mode = snap.aggregate_mode or "auto"
         bridge_servers = bridge_data.get("servers") if isinstance(bridge_data.get("servers"), dict) else {}
         for spec in snap.list_servers():
@@ -202,7 +203,7 @@ def get_home(
                 bridge_servers.get(spec.id) if isinstance(bridge_servers, dict) else None,
                 cache,
             ))
-        agg = _resolve_aggregate_mode(configured_mode, enabled_count=enabled_count)
+        agg = _resolve_aggregate_mode(snap.aggregate_mode, enabled_count=enabled_count, env=env)
         effective_mode, mode_source, aggregate_active = agg.effective_mode, agg.source, agg.active
     except Exception as exc:
         registry_error = str(exc)
@@ -324,6 +325,7 @@ def _quick_add_json(
     public_host: str,
     public_base_domain: str,
     bridge_caller: BridgeCaller,
+    env: Optional[Mapping[str, str]] = None,
 ) -> Tuple[int, Dict[str, Any]]:
     if isinstance(parsed, dict) and "mcpServers" in parsed:
         status, payload = servers_service.import_servers(
@@ -331,6 +333,7 @@ def _quick_add_json(
             registry_path=registry_path,
             registry_lock=registry_lock,
             bridge_caller=bridge_caller,
+            env=env,
         )
         if status < 300:
             payload["created_ids"] = list(payload.get("imported_ids") or [])
@@ -339,7 +342,7 @@ def _quick_add_json(
     if isinstance(parsed, dict) and isinstance(parsed.get("command"), str):
         with registry_lock:
             try:
-                snap = servers_service.load_registry_snapshot(registry_path)
+                snap = servers_service.load_registry_snapshot(registry_path, env=env)
                 existing = set(snap.servers.keys())
             except mcp_registry.RegistryError:
                 existing = set()
@@ -359,6 +362,7 @@ def _quick_add_json(
             public_host=public_host,
             public_base_domain=public_base_domain,
             bridge_caller=bridge_caller,
+            env=env,
         )
         if status < 300:
             payload["created_ids"] = [sid]
@@ -379,6 +383,7 @@ def quick_add_tool(
     public_host: str,
     public_base_domain: str,
     bridge_caller: BridgeCaller,
+    env: Optional[Mapping[str, str]] = None,
 ) -> Tuple[int, Dict[str, Any]]:
     """Accept either a pasted command (npx/uvx/...) or standard MCP JSON."""
     if not isinstance(body, dict):
@@ -402,7 +407,7 @@ def quick_add_tool(
                 return 400, {"error": "invalid_command", "detail": str(exc)}
             with registry_lock:
                 try:
-                    snap = servers_service.load_registry_snapshot(registry_path)
+                    snap = servers_service.load_registry_snapshot(registry_path, env=env)
                     existing = set(snap.servers.keys())
                 except mcp_registry.RegistryError:
                     existing = set()
@@ -415,6 +420,7 @@ def quick_add_tool(
                 public_host=public_host,
                 public_base_domain=public_base_domain,
                 bridge_caller=bridge_caller,
+                env=env,
             )
             if status < 300:
                 payload["created_ids"] = [sid]
@@ -428,6 +434,7 @@ def quick_add_tool(
         public_host=public_host,
         public_base_domain=public_base_domain,
         bridge_caller=bridge_caller,
+        env=env,
     )
 
 
