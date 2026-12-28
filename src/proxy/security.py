@@ -41,6 +41,7 @@ _record_auth_fail = rate_limit._record_auth_fail
 _clear_auth_fails = rate_limit._clear_auth_fails
 _check_dcr_rate = rate_limit._check_dcr_rate
 _check_authorize_rate = rate_limit._check_authorize_rate
+_check_status_rate = rate_limit._check_status_rate
 
 _LOG_BUFFER: LogRingBuffer = LogRingBuffer(
     max_entries=config.LOG_RING_MAX_ENTRIES,

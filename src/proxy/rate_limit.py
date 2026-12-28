@@ -17,6 +17,8 @@ _dcr_times_by_ip: Dict[str, List[float]] = {}
 _dcr_times_global: List[float] = []
 _authorize_times_by_ip: Dict[str, List[float]] = {}
 _authorize_times_global: List[float] = []
+_status_times_by_ip: Dict[str, List[float]] = {}
+_status_times_global: List[float] = []
 
 
 def reset_rate_state() -> None:
@@ -28,6 +30,8 @@ def reset_rate_state() -> None:
         _dcr_times_global.clear()
         _authorize_times_by_ip.clear()
         _authorize_times_global.clear()
+        _status_times_by_ip.clear()
+        _status_times_global.clear()
 
 
 def _prune_rate_buckets(buckets: Dict[str, List[float]], cutoff: float) -> None:
@@ -127,4 +131,15 @@ def _check_authorize_rate(source_ip: str = "default") -> Tuple[bool, int]:
         window=int(config.get_setting("AUTHORIZE_WINDOW")),
         max_per=int(config.get_setting("AUTHORIZE_MAX_PER_WINDOW")),
         max_global=int(config.get_setting("AUTHORIZE_GLOBAL_MAX_PER_WINDOW")),
+    )
+
+
+def _check_status_rate(source_ip: str = "default") -> Tuple[bool, int]:
+    return _check_windowed_rate(
+        source_ip,
+        _status_times_by_ip,
+        _status_times_global,
+        window=int(config.get_setting("AUTHORIZE_STATUS_WINDOW", 60)),
+        max_per=int(config.get_setting("AUTHORIZE_STATUS_MAX_PER_WINDOW", 120)),
+        max_global=int(config.get_setting("AUTHORIZE_STATUS_GLOBAL_MAX_PER_WINDOW", 480)),
     )

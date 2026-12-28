@@ -89,10 +89,14 @@ def handle_dcr(
         data = store._load_store()
         store._purge_expired(data)
         if not _evict_idle_clients(data, max_clients):
-            return security._send_json(handler, 429, {
-                "error": "too_many_requests",
-                "error_description": "client registration limit reached",
-            })
+            limit_retry = max(1, min(60, int(config.get_setting("DCR_WINDOW"))))
+            return security._send_json(
+                handler, 429, {
+                    "error": "too_many_requests",
+                    "error_description": f"client registration limit reached; retry after {limit_retry} seconds",
+                },
+                {"Retry-After": str(limit_retry)},
+            )
         data["clients"][client_id] = {
             "secret": client_secret,
             "auth_method": auth_method,
@@ -278,6 +282,20 @@ def handle_token(
     return security._send_json(handler, 400, {"error": "unsupported_grant_type"})
 
 
+def _scrub_pending_code(data: Dict[str, Any], code: str) -> None:
+    """Clear plaintext authorization code from any matching pending record once consumed."""
+    for rec in data.get("pending", {}).values():
+        if not isinstance(rec, dict):
+            continue
+        redir = rec.get("redirect_url")
+        if not isinstance(redir, str) or not redir:
+            continue
+        q_code = urllib.parse.parse_qs(urllib.parse.urlsplit(redir).query).get("code", [""])[0]
+        if q_code == code:
+            rec["redirect_url"] = None
+            rec["status"] = "consumed"
+
+
 def handle_grant_code(
     handler: Any,
     form: Dict[str, List[str]],
@@ -322,20 +340,20 @@ def handle_grant_code(
                     pkce_ok = False
             if not pkce_ok:
                 del data["codes"][code]
+                _scrub_pending_code(data, code)
                 store._save_store(data)
                 return security._send_json(handler, 400, {"error": "invalid_grant"})
         del data["codes"][code]
+        _scrub_pending_code(data, code)
         scope = rec.get("scope", " ".join(config.SCOPES))
         binding = target_binding.target_binding_from_record(rec) or target_binding.target_binding_from_route(target_route)
         at = issue_access_token(data, cid, scope, resource=bound_resource, target=binding)
         rt = issue_refresh_token(data, cid, scope, resource=bound_resource, target=binding)
         store._save_store(data)
     return security._send_json(handler, 200, {
-        "access_token": at,
-        "token_type": "Bearer",
+        "access_token": at, "token_type": "Bearer",
         "expires_in": int(config.get_setting("ACCESS_TTL")),
-        "refresh_token": rt,
-        "scope": scope,
+        "refresh_token": rt, "scope": scope,
     })
 
 
@@ -352,6 +370,8 @@ def handle_grant_refresh(
     cid, authed = authenticate_client(handler, form)
     if not rt:
         return security._send_json(handler, 400, {"error": "invalid_request"})
+    if not authed:
+        return security._send_json(handler, 400, {"error": "invalid_client"})
     req_route = None
     if raw_resource:
         req_route = routing._resolve_target_resource(raw_resource, origin=resolved)
@@ -361,7 +381,7 @@ def handle_grant_refresh(
         data = store._load_store()
         store._purge_expired(data)
         rec = data["refresh"].get(rt)
-        if rec is None or rec["client_id"] != cid or not authed:
+        if rec is None or rec["client_id"] != cid:
             return security._send_json(handler, 400, {"error": "invalid_grant"})
         bound_resource = store._record_resource(rec)
         if req_route is not None and req_route.resource != bound_resource:

@@ -280,7 +280,10 @@ def _resolve_request_context(handler: Any) -> Optional[_RequestOrigin]:
             is_subdomain=False,
             is_loopback=False,
         )
-    if not from_xfh and _is_loopback_bind(eff_host):
+    peer = ""
+    if getattr(handler, "client_address", None):
+        peer = str(handler.client_address[0] or "").strip()
+    if not from_xfh and _is_loopback_bind(eff_host) and _is_loopback_bind(peer):
         return _RequestOrigin(
             host=pub_host,
             base_url=pub_base,

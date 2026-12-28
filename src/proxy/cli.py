@@ -83,6 +83,13 @@ def _validate_files(
                 errors.append(f"store.json root must be a JSON object ({store_path})")
         except (ValueError, OSError) as exc:
             errors.append(f"store.json unreadable or invalid JSON ({store_path}): {exc}")
+    log_file = str(values.get("LOG_FILE") or "").strip()
+    if log_file and os.path.isdir(log_file):
+        errors.append(f"MCP_LOG_FILE points to a directory: {log_file}")
+    for sec_key in ("MASTER_BEARER_FILE", "OWNER_CODE_FILE", "COOKIE_SECRET_FILE", "BRIDGE_TOKEN_FILE"):
+        sec_path = str(values.get(sec_key) or "").strip()
+        if sec_path and os.path.isdir(sec_path):
+            errors.append(f"secret file path points to a directory ({sec_key}): {sec_path}")
     return registry_exists, store_exists
 
 
@@ -91,12 +98,22 @@ def prepare_startup_env(
     *,
     env: Optional[Mapping[str, str]] = None,
 ) -> Dict[str, str]:
-    """Bootstrap runtime env for proxy startup and validate port bounds strictly."""
+    """Bootstrap runtime env for proxy startup and validate ports, paths, and files."""
     _, effective_env, _ = _bootstrap_runtime_env(conf_dir, base_env=env)
     errors: List[str] = []
     _validate_port_envs(errors, effective_env)
     if errors:
         raise ValueError(errors[0])
+    values = _config._parse_network_and_paths(effective_env)
+    values.update(_config._parse_oauth_and_limits(effective_env))
+    _validate_files(values, errors, effective_env)
+    if errors:
+        raise ValueError(errors[0])
+    log_file = str(values.get("LOG_FILE") or "").strip()
+    if log_file:
+        log_parent = os.path.dirname(os.path.abspath(log_file))
+        if log_parent and os.path.exists(log_parent) and not os.path.isdir(log_parent):
+            raise ValueError(f"MCP_LOG_FILE parent is not a directory: {log_parent}")
     return effective_env
 
 

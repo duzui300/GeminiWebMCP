@@ -32,6 +32,8 @@ from common.files import (
 )
 from common.oauth_store import (
     build_sanitized_oauth_state as _common_build_sanitized_oauth_state,
+    is_client_revoked,
+    record_client_revoked,
     record_resource as _common_record_resource,
     revoke_all_tokens_in_store,
     revoke_client_in_store,
@@ -237,6 +239,8 @@ def _load_store_readonly(store_file: Optional[str] = None) -> Dict[str, Any]:
         val = data.setdefault(bucket, {})
         if not isinstance(val, dict):
             raise StoreCorruptError(f"corrupt store.json: bucket '{bucket}' is not an object")
+    if "revoked_clients" in data and not isinstance(data["revoked_clients"], dict):
+        raise StoreCorruptError("corrupt store.json: bucket 'revoked_clients' is not an object")
     if use_cache:
         _set_store_cache(data, sig)
     return data
