@@ -30,6 +30,9 @@ _ALLOWED_SYSTEM_SIDS = frozenset({
     "s-1-3-4",       # OWNER RIGHTS
 })
 
+_BROAD_SDDL_TRUSTEES = frozenset({"lg"})    # Local Guest (RID 501)
+_ALLOWED_SDDL_TRUSTEES = frozenset({"la"})  # Local Administrator (RID 500)
+
 _SDDL_TRUSTEE_TO_SID: Dict[str, str] = {
     "WD": "S-1-1-0",
     "AN": "S-1-5-7",
@@ -311,7 +314,7 @@ def inspect_sddl_acl(
     if not aces:
         return False, [f"SDDL returned no parseable ACL entries for {path}"]
 
-    allowed_sids: Set[str] = set(_ALLOWED_SYSTEM_SIDS)
+    allowed_sids: Set[str] = set(_ALLOWED_SYSTEM_SIDS) | _ALLOWED_SDDL_TRUSTEES
     if current_sid:
         allowed_sids.add(current_sid.strip().lower())
 
@@ -324,7 +327,7 @@ def inspect_sddl_acl(
         if ace_type not in ("A", "OA", "XA"):
             continue
         sid_low = sid.strip().lower()
-        if sid_low in _BROAD_SIDS:
+        if sid_low in _BROAD_SIDS or sid_low in _BROAD_SDDL_TRUSTEES:
             issues.append(f"{label} grants {rights or 'access'} to broad principal {sid!r}")
         elif sid_low not in allowed_sids:
             issues.append(f"{label} grants {rights or 'access'} to unexpected account {sid!r}")

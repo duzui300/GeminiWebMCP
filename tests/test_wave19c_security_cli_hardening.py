@@ -235,6 +235,27 @@ class TestIssue2SecretFilesSymlinksAndWinAcl(unittest.TestCase):
             sddl_ok, sddl_issues = win_acl.inspect_windows_acl(os.path.join(self.tmp, "owner_code"))
             self.assertTrue(sddl_ok, sddl_issues)
 
+    def test_win_acl_sddl_accepts_local_admin_la_and_flags_local_guest_lg(self) -> None:
+        # Built-in Local Administrator (RID 500) is abbreviated as 'LA' in Win32 SDDL.
+        admin_sid = "S-1-5-21-111-222-333-500"
+        la_sddl = "D:PAI(A;OICI;FA;;;LA)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+        ok, issues = win_acl.inspect_sddl_acl(la_sddl, "owner_code", current_sid=admin_sid)
+        self.assertTrue(ok, issues)
+        self.assertEqual(issues, [])
+
+        # Built-in Local Guest (RID 501) is abbreviated as 'LG' and must be flagged as broad.
+        lg_sddl = "D:PAI(A;OICI;FA;;;LA)(A;OICI;FR;;;LG)"
+        bad_ok, bad_issues = win_acl.inspect_sddl_acl(lg_sddl, "owner_code", current_sid=admin_sid)
+        self.assertFalse(bad_ok)
+        self.assertEqual(len(bad_issues), 1)
+        self.assertIn("broad principal", bad_issues[0])
+        self.assertIn("LG", bad_issues[0])
+
+        # DENY ACE for Local Guest should not be flagged as a broad grant.
+        deny_lg_sddl = "D:PAI(D;;FA;;;LG)(A;;FA;;;LA)"
+        ok_deny, issues_deny = win_acl.inspect_sddl_acl(deny_lg_sddl, "owner_code", current_sid=admin_sid)
+        self.assertTrue(ok_deny, issues_deny)
+
     def test_win_acl_localized_icacls_german_and_french_no_false_positives(self) -> None:
         target = os.path.join(self.tmp, "conf")
         os.makedirs(target, exist_ok=True)
