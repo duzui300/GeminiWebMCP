@@ -150,7 +150,7 @@ _ADMIN_ERROR_META: Dict[str, Tuple[str, str, bool]] = {
     ),
     "confirmation_required": (
         "Explicit confirmation is required for this action.",
-        "Set confirm_tool_call to true and retry.",
+        "Confirm the action with the required confirmation flag and retry.",
         False,
     ),
     "invalid_mode": (
@@ -182,6 +182,26 @@ _ADMIN_ERROR_META: Dict[str, Tuple[str, str, bool]] = {
         "No enabled default server is available.",
         "Enable at least one server in the registry.",
         False,
+    ),
+    "bridge_unreachable": (
+        "Local MCP Bridge is unreachable.",
+        "Ensure src/bridge.py is running on the configured bridge port and retry.",
+        True,
+    ),
+    "bridge_auth_error": (
+        "Authentication to the local MCP Bridge failed.",
+        "Verify MCP_BRIDGE_TOKEN or bridge_token parity between Bridge and Admin (check Readiness & Doctor).",
+        False,
+    ),
+    "bridge_reload_config_error": (
+        "Local MCP Bridge rejected the registry configuration during reload.",
+        "Validate mcp_servers.json (e.g. python3 src/registry.py validate) and fix configuration errors before retrying.",
+        False,
+    ),
+    "bridge_reload_failed": (
+        "Local MCP Bridge failed to reload configuration.",
+        "Check Bridge logs in Workers & Wire Log and retry.",
+        True,
     ),
     "proxy_auth_error": (
         "Authentication to the local Auth Proxy failed.",
@@ -245,7 +265,11 @@ def _enrich_admin_error(status: int, payload: Any) -> Any:
         default_retryable = status >= 500 or status == 429
     out = dict(payload)
     if not isinstance(out.get("detail"), str) or not out["detail"].strip():
-        out["detail"] = default_detail
+        err_desc = out.get("error_description")
+        if isinstance(err_desc, str) and err_desc.strip():
+            out["detail"] = err_desc.strip()
+        else:
+            out["detail"] = default_detail
     if not isinstance(out.get("hint"), str) or not out["hint"].strip():
         out["hint"] = default_hint
     if "retryable" not in out or out["retryable"] is None:

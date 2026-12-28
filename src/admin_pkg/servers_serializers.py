@@ -19,9 +19,13 @@ _ERR_BUNDLE_FIELD_RE = re.compile(r"^bundles\.([^.:]+)\.?([^:]*):\s*(.*)$")
 _ERR_SIMPLE_FIELD_RE = re.compile(r"^([a-zA-Z0-9_.\[\]'-]+):\s*(.*)$")
 
 
-def load_registry_snapshot(registry_path: str) -> mcp_registry.RegistrySnapshot:
+def load_registry_snapshot(
+    registry_path: str,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+) -> mcp_registry.RegistrySnapshot:
     """Load the current MCP server registry snapshot from disk."""
-    return mcp_registry.load_registry(path=registry_path)
+    return mcp_registry.load_registry(path=registry_path, env=env)
 
 
 def parse_validation_errors(
@@ -263,11 +267,37 @@ def trigger_bridge_reload(bridge_caller: BridgeCaller) -> Dict[str, Any]:
             "servers": data.get("servers", []),
             "default_server": data.get("default_server"),
         }
+    if status in (401, 403):
+        return {
+            "reloaded": False,
+            "bridge_reachable": True,
+            "status": status,
+            "upstream_status": status,
+            "error": "bridge_auth_error",
+            "detail": f"Local Bridge rejected internal authentication (HTTP {status}).",
+            "hint": "Verify MCP_BRIDGE_TOKEN or bridge_token parity between Bridge and Admin (check Readiness & Doctor).",
+            "retryable": False,
+        }
+    if status is not None and 400 <= status < 500:
+        return {
+            "reloaded": False,
+            "bridge_reachable": True,
+            "status": status,
+            "upstream_status": status,
+            "error": "bridge_reload_config_error",
+            "detail": "Local Bridge rejected the registry configuration during reload.",
+            "hint": "Validate mcp_servers.json (e.g. python3 src/registry.py validate) and fix configuration errors before retrying.",
+            "retryable": False,
+        }
     return {
         "reloaded": False,
         "bridge_reachable": True,
         "status": status,
-        "error": data.get("error") if isinstance(data, dict) else f"HTTP {status}",
+        "upstream_status": status,
+        "error": "bridge_reload_failed",
+        "detail": f"Local Bridge failed to reload configuration (HTTP {status}).",
+        "hint": "Check Bridge logs in Workers & Wire Log and retry.",
+        "retryable": True,
     }
 
 

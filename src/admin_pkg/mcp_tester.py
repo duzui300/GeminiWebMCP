@@ -54,6 +54,7 @@ def validate_mcp_test_request(
             {
                 "error": "confirmation_required",
                 "detail": "tools/call requires explicit confirm_tool_call: true",
+                "hint": "Set confirm_tool_call to true and retry.",
             },
         )
 
@@ -212,10 +213,58 @@ def build_step_hint(
             f"Unexpected HTTP {status} from {target_label} during {step_name}. "
             "Inspect Headers/Response and check Workers & Wire Log."
         )
+    elif parsed_resp is None:
+        raw_hint = (
+            f"Empty HTTP {status} response from {target_label} during {step_name}. "
+            "Expected a JSON-RPC result object."
+        )
+    elif not isinstance(parsed_resp, dict):
+        raw_hint = (
+            f"Non-JSON HTTP {status} response from {target_label} during {step_name}. "
+            "Verify the endpoint points to an MCP Streamable HTTP server."
+        )
+    elif isinstance(parsed_resp.get("result"), dict) and parsed_resp["result"].get("isError") is True:
+        raw_hint = (
+            f"MCP tool returned an execution error (isError: true) during {step_name}. "
+            "Inspect the Response tab for tool error details."
+        )
+    elif "error" in parsed_resp:
+        raw_hint = (
+            f"MCP server returned an error payload during {step_name}. "
+            "Inspect the Response tab and Bridge Wire Log."
+        )
+    else:
+        raw_hint = (
+            f"Invalid JSON-RPC response from {target_label} during {step_name}: missing 'result' object."
+        )
 
     if not raw_hint:
         return None
     return redact_text(raw_hint, extra_secrets=known_secrets)
+
+
+def _is_step_response_ok(
+    status: Optional[int],
+    err_msg: Optional[str],
+    parsed_resp: Any,
+    *,
+    expect_json_result: bool,
+) -> bool:
+    """Strictly validate HTTP status, JSON framing, JSON-RPC errors, and MCP isError."""
+    if err_msg is not None or status is None or not (200 <= status < 300):
+        return False
+    if parsed_resp is None:
+        return not expect_json_result
+    if not isinstance(parsed_resp, dict):
+        return False
+    if "error" in parsed_resp:
+        return False
+    res = parsed_resp.get("result")
+    if expect_json_result and not isinstance(res, dict):
+        return False
+    if isinstance(res, dict) and res.get("isError") is True:
+        return False
+    return True
 
 
 def execute_mcp_step(
@@ -229,6 +278,7 @@ def execute_mcp_step(
     target: str = "bridge",
     payload_obj: Optional[Dict[str, Any]] = None,
     session_id: Optional[str] = None,
+    expect_json_result: bool = True,
     http_request: LoopbackRequestFn = loopback_http_request,
     timeout: float = MCP_TEST_STEP_TIMEOUT,
 ) -> Tuple[bool, Optional[int], Dict[str, str], Any, Dict[str, Any]]:
@@ -243,37 +293,21 @@ def execute_mcp_step(
     )
     t0 = time.monotonic()
     status, resp_hdrs, raw, err_msg = http_request(
-        target_port,
-        method,
-        mcp_path,
-        headers=hdrs,
-        body=req_bytes,
-        timeout=timeout,
+        target_port, method, mcp_path, headers=hdrs, body=req_bytes, timeout=timeout,
     )
     latency_ms = round((time.monotonic() - t0) * 1000.0, 2)
     parsed_resp = (
-        parse_json_or_sse(raw, resp_hdrs.get("Content-Type", ""))
-        if err_msg is None
-        else None
+        parse_json_or_sse(raw, resp_hdrs.get("Content-Type", "")) if err_msg is None else None
     )
-    step_ok = (
-        err_msg is None
-        and status is not None
-        and 200 <= status < 300
-        and not (isinstance(parsed_resp, dict) and "error" in parsed_resp)
+    step_ok = _is_step_response_ok(
+        status, err_msg, parsed_resp, expect_json_result=expect_json_result
     )
     hint = (
         None
         if step_ok
         else build_step_hint(
-            step_name=step_name,
-            target=target,
-            target_port=target_port,
-            mcp_path=mcp_path,
-            status=status,
-            err_msg=err_msg,
-            parsed_resp=parsed_resp,
-            known_secrets=known_secrets,
+            step_name=step_name, target=target, target_port=target_port, mcp_path=mcp_path,
+            status=status, err_msg=err_msg, parsed_resp=parsed_resp, known_secrets=known_secrets,
         )
     )
     record: Dict[str, Any] = {
@@ -294,14 +328,9 @@ def execute_mcp_step(
 
 
 def step_initialize(
-    target_port: int,
-    mcp_path: str,
-    base_headers: Mapping[str, str],
-    protocol_version: str,
-    known_secrets: Sequence[str],
-    *,
-    target: str = "bridge",
-    http_request: LoopbackRequestFn = loopback_http_request,
+    target_port: int, mcp_path: str, base_headers: Mapping[str, str],
+    protocol_version: str, known_secrets: Sequence[str], *,
+    target: str = "bridge", http_request: LoopbackRequestFn = loopback_http_request,
 ) -> Tuple[bool, Optional[str], Any, Optional[str], Dict[str, Any]]:
     """Run MCP initialize handshake and extract session_id, serverInfo, and protocolVersion."""
     payload = {
@@ -315,15 +344,8 @@ def step_initialize(
         },
     }
     ok, _, resp_hdrs, resp_body, record = execute_mcp_step(
-        "initialize",
-        "POST",
-        target_port,
-        mcp_path,
-        base_headers,
-        known_secrets,
-        target=target,
-        payload_obj=payload,
-        http_request=http_request,
+        "initialize", "POST", target_port, mcp_path, base_headers, known_secrets,
+        target=target, payload_obj=payload, http_request=http_request,
     )
     session_id: Optional[str] = None
     for hk, hv in resp_hdrs.items():
@@ -339,55 +361,30 @@ def step_initialize(
 
 
 def step_notifications_initialized(
-    target_port: int,
-    mcp_path: str,
-    base_headers: Mapping[str, str],
-    session_id: Optional[str],
-    known_secrets: Sequence[str],
-    *,
-    target: str = "bridge",
-    http_request: LoopbackRequestFn = loopback_http_request,
+    target_port: int, mcp_path: str, base_headers: Mapping[str, str],
+    session_id: Optional[str], known_secrets: Sequence[str], *,
+    target: str = "bridge", http_request: LoopbackRequestFn = loopback_http_request,
 ) -> Tuple[bool, Dict[str, Any]]:
     """Send notifications/initialized for the active MCP session."""
     payload = {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}
     ok, _, _, _, record = execute_mcp_step(
-        "notifications/initialized",
-        "POST",
-        target_port,
-        mcp_path,
-        base_headers,
-        known_secrets,
-        target=target,
-        payload_obj=payload,
-        session_id=session_id,
-        http_request=http_request,
+        "notifications/initialized", "POST", target_port, mcp_path, base_headers, known_secrets,
+        target=target, payload_obj=payload, session_id=session_id,
+        expect_json_result=False, http_request=http_request,
     )
     return ok, record
 
 
 def step_tools_list(
-    target_port: int,
-    mcp_path: str,
-    base_headers: Mapping[str, str],
-    session_id: Optional[str],
-    known_secrets: Sequence[str],
-    *,
-    target: str = "bridge",
-    http_request: LoopbackRequestFn = loopback_http_request,
+    target_port: int, mcp_path: str, base_headers: Mapping[str, str],
+    session_id: Optional[str], known_secrets: Sequence[str], *,
+    target: str = "bridge", http_request: LoopbackRequestFn = loopback_http_request,
 ) -> Tuple[bool, List[Dict[str, Any]], Dict[str, Any]]:
     """Run tools/list and return redacted discovered tool definitions."""
     payload = {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}
     ok, _, _, resp_body, record = execute_mcp_step(
-        "tools/list",
-        "POST",
-        target_port,
-        mcp_path,
-        base_headers,
-        known_secrets,
-        target=target,
-        payload_obj=payload,
-        session_id=session_id,
-        http_request=http_request,
+        "tools/list", "POST", target_port, mcp_path, base_headers, known_secrets,
+        target=target, payload_obj=payload, session_id=session_id, http_request=http_request,
     )
     discovered_tools: List[Dict[str, Any]] = []
     if ok and isinstance(resp_body, dict):
@@ -398,61 +395,33 @@ def step_tools_list(
 
 
 def step_tools_call(
-    target_port: int,
-    mcp_path: str,
-    base_headers: Mapping[str, str],
-    session_id: Optional[str],
-    tool_name: str,
-    tool_args: Mapping[str, Any],
-    known_secrets: Sequence[str],
-    *,
-    target: str = "bridge",
-    http_request: LoopbackRequestFn = loopback_http_request,
+    target_port: int, mcp_path: str, base_headers: Mapping[str, str],
+    session_id: Optional[str], tool_name: str, tool_args: Mapping[str, Any],
+    known_secrets: Sequence[str], *,
+    target: str = "bridge", http_request: LoopbackRequestFn = loopback_http_request,
 ) -> Tuple[bool, Dict[str, Any]]:
     """Run an explicitly confirmed tools/call request."""
     payload = {
-        "jsonrpc": "2.0",
-        "id": 3,
-        "method": "tools/call",
+        "jsonrpc": "2.0", "id": 3, "method": "tools/call",
         "params": {"name": tool_name, "arguments": dict(tool_args)},
     }
     ok, _, _, _, record = execute_mcp_step(
-        f"tools/call ({tool_name})",
-        "POST",
-        target_port,
-        mcp_path,
-        base_headers,
-        known_secrets,
-        target=target,
-        payload_obj=payload,
-        session_id=session_id,
-        http_request=http_request,
+        f"tools/call ({tool_name})", "POST", target_port, mcp_path, base_headers, known_secrets,
+        target=target, payload_obj=payload, session_id=session_id, http_request=http_request,
     )
     return ok, record
 
 
 def step_cleanup_delete(
-    target_port: int,
-    mcp_path: str,
-    base_headers: Mapping[str, str],
-    session_id: str,
-    known_secrets: Sequence[str],
-    *,
-    target: str = "bridge",
-    http_request: LoopbackRequestFn = loopback_http_request,
+    target_port: int, mcp_path: str, base_headers: Mapping[str, str],
+    session_id: str, known_secrets: Sequence[str], *,
+    target: str = "bridge", http_request: LoopbackRequestFn = loopback_http_request,
 ) -> Dict[str, Any]:
     """Terminate the MCP session via DELETE."""
     _, _, _, _, record = execute_mcp_step(
-        "cleanup (DELETE)",
-        "DELETE",
-        target_port,
-        mcp_path,
-        base_headers,
-        known_secrets,
-        target=target,
-        payload_obj=None,
-        session_id=session_id,
-        http_request=http_request,
+        "cleanup (DELETE)", "DELETE", target_port, mcp_path, base_headers, known_secrets,
+        target=target, payload_obj=None, session_id=session_id,
+        expect_json_result=False, http_request=http_request,
     )
     return record
 

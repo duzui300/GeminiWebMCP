@@ -106,6 +106,7 @@ def run_health_check(
     mcp_probe_fn: Optional[ProbeFn] = None,
     https_probe_fn: Optional[HttpsProbeFn] = None,
     https_timeout: float = 2.5,
+    env: Optional[Mapping[str, str]] = None,
 ) -> Tuple[int, Dict[str, Any]]:
     """Check local services, public HTTPS reachability, OAuth state, and tool health."""
     cache = probe_cache if probe_cache is not None else {}
@@ -119,6 +120,7 @@ def run_health_check(
         proxy_caller=proxy_caller,
         probe_cache=cache,
         detect_fn=detect_fn,
+        env=env,
     )
     services = home.get("services") or {}
     checks: List[Dict[str, Any]] = []
@@ -279,6 +281,7 @@ def repair_health(
     bridge_caller: BridgeCaller,
     proxy_caller: ProxyCaller,
     detect_fn: Optional[Callable[..., str]] = None,
+    env: Optional[Mapping[str, str]] = None,
 ) -> Tuple[int, Dict[str, Any]]:
     """Run one safe one-click repair action requested by the health check UI."""
     if not isinstance(body, dict):
@@ -295,6 +298,7 @@ def repair_health(
             bridge_caller=bridge_caller,
             proxy_caller=proxy_caller,
             detect_fn=detect_fn,
+            env=env,
         )
         payload["action"] = action
         return status, payload

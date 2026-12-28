@@ -160,7 +160,9 @@ class AdminServer(BoundedThreadingHTTPServer):
     def _collect_registry_env_secrets(self) -> List[str]:
         collected: List[str] = []
         try:
-            snap = servers_service.load_registry_snapshot(self.registry_path)
+            snap = servers_service.load_registry_snapshot(
+                self.registry_path, env=self._runtime_env()
+            )
             for spec in snap.servers.values():
                 for val in spec.env.values():
                     if isinstance(val, str) and len(val) >= 6:

@@ -34,6 +34,7 @@ def handle_home(server: Any, bridge_call: CallFn, proxy_call: CallFn) -> Tuple[i
         proxy_caller=proxy_call,
         probe_cache=server._probe_cache,
         detect_fn=server.detect_public_host_cached,
+        env=server._runtime_env(),
     )
 
 
@@ -52,6 +53,7 @@ def handle_settings(
         public_base_domain_fallback=server.get_public_base_domain(),
         detect_fn=server.detect_public_host_cached,
         include_detect=detect,
+        env=server._runtime_env(),
     )
 
 
@@ -70,6 +72,7 @@ def handle_settings_update(
         bridge_caller=kwargs["bridge_caller"],
         proxy_caller=kwargs["proxy_caller"],
         detect_fn=server.detect_public_host_cached,
+        env=server._runtime_env(),
     )
     if result[0] < 300:
         server._probe_cache.clear()
@@ -93,6 +96,7 @@ def handle_health_check(
         known_secrets=server.get_known_secrets(),
         probe_cache=server._probe_cache,
         detect_fn=server.detect_public_host_cached,
+        env=server._runtime_env(),
     )
 
 
@@ -111,6 +115,7 @@ def handle_health_repair(
         bridge_caller=kwargs["bridge_caller"],
         proxy_caller=kwargs["proxy_caller"],
         detect_fn=lambda: server.detect_public_host_cached(force=True),
+        env=server._runtime_env(),
     )
     if result[0] < 300:
         server._probe_cache.clear()
@@ -128,6 +133,7 @@ def handle_quick_add(
         public_host=server.get_public_host(),
         public_base_domain=server.get_public_base_domain(),
         bridge_caller=bridge_call,
+        env=server._runtime_env(),
     )
     if result[0] < 300:
         server._probe_cache.clear()

@@ -36,17 +36,20 @@ _EDITABLE_ENV_KEYS = (
 )
 
 
-def _aggregate_state(registry_path: str) -> Tuple[str, str, str, int]:
+def _aggregate_state(
+    registry_path: str,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+) -> Tuple[str, str, str, int]:
     """Return configured mode, effective mode, source, and enabled count."""
     try:
-        snap = load_registry_snapshot(registry_path)
+        snap = load_registry_snapshot(registry_path, env=env)
     except Exception:
         return "auto", "auto", "default", 0
     enabled = len(snap.list_enabled_servers())
     configured = snap.aggregate_mode or "auto"
-    agg = _resolve_aggregate_mode(configured, enabled_count=enabled)
-    source = "registry" if snap.aggregate_mode else "default"
-    return configured, agg.effective_mode, source, enabled
+    agg = _resolve_aggregate_mode(snap.aggregate_mode, enabled_count=enabled, env=env)
+    return configured, agg.effective_mode, agg.source, enabled
 
 
 def _resolve_with_fallback(
@@ -79,15 +82,18 @@ def get_settings(
     public_base_domain_fallback: str = "",
     detect_fn: Optional[Callable[..., str]] = None,
     include_detect: bool = False,
+    env: Optional[Mapping[str, str]] = None,
 ) -> Tuple[int, Dict[str, Any]]:
     """Return sanitized effective settings from the unified config source."""
     public_host, host_source = _resolve_with_fallback(
-        conf_dir, "host", public_host_fallback
+        conf_dir, "host", public_host_fallback, env=env
     )
     base_domain, base_source = _resolve_with_fallback(
-        conf_dir, "domain", public_base_domain_fallback
+        conf_dir, "domain", public_base_domain_fallback, env=env
     )
-    configured_mode, effective_mode, mode_source, enabled_count = _aggregate_state(registry_path)
+    configured_mode, effective_mode, mode_source, enabled_count = _aggregate_state(
+        registry_path, env=env
+    )
     env_path = os.path.join(conf_dir, "env")
     parsed_env = parse_env_file(env_path)
     env_values = {
@@ -137,13 +143,14 @@ def _update_aggregate_mode(
     *,
     registry_path: str,
     registry_lock: threading.RLock,
+    env: Optional[Mapping[str, str]] = None,
 ) -> Optional[str]:
     """Persist aggregate_mode in mcp_servers.json; return error detail on failure."""
     if mode not in _VALID_AGGREGATE_MODES:
         return "aggregate_mode must be one of: auto, default, aggregated"
     with registry_lock:
         try:
-            snap = load_registry_snapshot(registry_path)
+            snap = load_registry_snapshot(registry_path, env=env)
         except mcp_registry.RegistryError as exc:
             return f"registry error: {exc}"
         if snap.synthetic:
@@ -194,6 +201,7 @@ def update_settings(
     bridge_caller: BridgeCaller,
     proxy_caller: ProxyCaller,
     detect_fn: Optional[Callable[..., str]] = None,
+    env: Optional[Mapping[str, str]] = None,
 ) -> Tuple[int, Dict[str, Any]]:
     """Validate and apply settings changes from the GUI, then hot-reload services."""
     if not isinstance(body, dict):
@@ -245,7 +253,7 @@ def update_settings(
 
     if mode is not None:
         err = _update_aggregate_mode(
-            mode, registry_path=registry_path, registry_lock=registry_lock
+            mode, registry_path=registry_path, registry_lock=registry_lock, env=env
         )
         if err:
             status = 400 if "must be one of" in err else 409
@@ -278,6 +286,7 @@ def update_settings(
         admin_port=admin_port,
         detect_fn=detect_fn,
         include_detect=False,
+        env=env,
     )
     payload["reload"] = reload_info
     payload["updated_at"] = int(time.time())
@@ -295,6 +304,7 @@ def auto_configure_public_host(
     bridge_caller: BridgeCaller,
     proxy_caller: ProxyCaller,
     detect_fn: Optional[Callable[..., str]] = None,
+    env: Optional[Mapping[str, str]] = None,
 ) -> Tuple[int, Dict[str, Any]]:
     """Detect the Tailscale hostname, persist it, and hot-reload services."""
     runner = detect_fn or detect_tailscale_host
@@ -315,6 +325,7 @@ def auto_configure_public_host(
         bridge_caller=bridge_caller,
         proxy_caller=proxy_caller,
         detect_fn=detect_fn,
+        env=env,
     )
 
 

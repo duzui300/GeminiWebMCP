@@ -233,10 +233,16 @@ def _merge_env_entries(
             orig_key = str(entry.get("original_key") or entry.get("prev_key") or "").strip()
 
             if keep or is_masked_sentinel:
-                if k in prev_env:
+                if orig_key:
+                    if orig_key in prev_env:
+                        new_env[k] = prev_env[orig_key]
+                    else:
+                        return (
+                            None,
+                            f"Cannot preserve masked secret for unknown env key '{orig_key}'; provide a new value.",
+                        )
+                elif k in prev_env:
                     new_env[k] = prev_env[k]
-                elif orig_key and orig_key in prev_env:
-                    new_env[k] = prev_env[orig_key]
                 else:
                     return (
                         None,
@@ -267,10 +273,16 @@ def _merge_env_entries(
                 isinstance(val_field, str) and val_field in ACCEPTED_MASKED_PLACEHOLDERS
             )
             if wants_keep:
-                if k in prev_env:
+                if orig_key:
+                    if orig_key in prev_env:
+                        new_env[k] = prev_env[orig_key]
+                    else:
+                        return (
+                            None,
+                            f"Cannot preserve masked secret for unknown env key '{orig_key}'; provide a new value.",
+                        )
+                elif k in prev_env:
                     new_env[k] = prev_env[k]
-                elif orig_key and orig_key in prev_env:
-                    new_env[k] = prev_env[orig_key]
                 else:
                     return (
                         None,
