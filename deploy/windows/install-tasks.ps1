@@ -111,15 +111,37 @@ Assert-ValidPort -Label "-BridgePort" -Value $BridgePort
 Assert-ValidPort -Label "-ProxyPort" -Value $ProxyPort
 Assert-ValidPort -Label "-AdminPort" -Value $AdminPort
 
+function Normalize-ConfDirPath {
+    param([string]$Path)
+    $p = $Path.Trim()
+    if ($p -match '[\r\n]') {
+        throw "-ConfDir must not contain newline characters."
+    }
+    if ($p -eq '~') {
+        $p = $HOME
+    } elseif ($p.StartsWith('~/') -or $p.StartsWith('~\')) {
+        $p = Join-Path $HOME $p.Substring(2)
+    }
+    if (-not [System.IO.Path]::IsPathRooted($p)) {
+        $p = Join-Path $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath $p
+    }
+    $full = [System.IO.Path]::GetFullPath($p)
+    $root = [System.IO.Path]::GetPathRoot($full)
+    if ($full.Length -gt $root.Length) {
+        $full = $full.TrimEnd('\', '/')
+    }
+    return $full
+}
+
 $RepoDir = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $ServiceDir = Join-Path $HOME "services\mcp-auth-proxy"
 $DefaultConfDir = Join-Path $HOME ".config\mcp-auth-proxy"
 if (-not [string]::IsNullOrWhiteSpace($ConfDir)) {
-    $ConfDir = $ConfDir.Trim()
+    $ConfDir = Normalize-ConfDirPath -Path $ConfDir
 } elseif (-not [string]::IsNullOrWhiteSpace($env:MCP_PROXY_CONF)) {
-    $ConfDir = $env:MCP_PROXY_CONF.Trim()
+    $ConfDir = Normalize-ConfDirPath -Path $env:MCP_PROXY_CONF
 } else {
-    $ConfDir = $DefaultConfDir
+    $ConfDir = Normalize-ConfDirPath -Path $DefaultConfDir
 }
 $EnvFile = Join-Path $ConfDir "env"
 $RegistryFile = Join-Path $ConfDir "mcp_servers.json"

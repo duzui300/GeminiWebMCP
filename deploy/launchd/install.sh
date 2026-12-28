@@ -135,6 +135,17 @@ fi
 DEFAULT_CONF_DIR="$HOME/.config/mcp-auth-proxy"
 SERVICE_DIR="$HOME/services/mcp-auth-proxy"
 CONF_DIR="${CONF_DIR_ARG:-${MCP_PROXY_CONF:-$DEFAULT_CONF_DIR}}"
+CONF_DIR="$("$PYTHON_BIN" - "$CONF_DIR" <<'PY'
+import os
+import sys
+
+raw = sys.argv[1]
+if "\n" in raw or "\r" in raw:
+    sys.stderr.write("Error: --conf-dir must not contain newline characters.\n")
+    raise SystemExit(1)
+print(os.path.abspath(os.path.expanduser(raw)), end="")
+PY
+)"
 LOG_DIR="$HOME/Library/Logs"
 AGENT_DIR="$HOME/Library/LaunchAgents"
 ENV_FILE="$CONF_DIR/env"

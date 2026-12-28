@@ -10,16 +10,24 @@ This guide walks through installing GeminiWebMCP, exposing the OAuth proxy over 
 
 ## 1. Install and Start Local Services
 
-### Quickest path: one-click launcher
+### Quickest path: one-command launcher (`src/launch.py`) & Simple / Home mode onboarding
 
 ```bash
 python3 src/launch.py
-# optional explicit host or read-only plan check:
+# optional flags: explicit host, custom config dir, skip browser, or read-only plan check
 python3 src/launch.py --public-host your-host.your-tailnet.ts.net
+python3 src/launch.py --conf-dir ~/.config/mcp-auth-proxy --no-open
 python3 src/launch.py --check --json
 ```
 
-The launcher probes `tailscale status --json` when no public host is configured, writes the detected host through the unified config source (`<MCP_PROXY_CONF>/env` plus the legacy `public_host` file), starts and supervises the Bridge, Proxy, and Admin processes with automatic restart, and opens `http://127.0.0.1:8030`. Sign in with the local `owner_code`; Simple mode then shows the copy-ready Gemini URL, pinned OAuth approval card, tool cards, and one-click health check. All GUI Advanced settings writes hot-reload Bridge and Proxy immediately and are read live by Admin (single config source).
+`src/launch.py` probes `tailscale status --json` when no public host is configured, persists the detected or `--public-host` hostname through the unified config source (`<MCP_PROXY_CONF>/env` plus the legacy `public_host` file), starts and supervises the Bridge (`8010`), Proxy (`8020`), and Admin (`8030`) processes with automatic crash restart, and opens `http://127.0.0.1:8030` (unless `--no-open` is passed). If no Tailscale hostname is detected, it falls back to local mode (`http://127.0.0.1:8020/mcp`) until you configure a public HTTPS host in Admin > Advanced settings or via `--public-host`.
+
+**Simple / Home mode onboarding workflow:**
+1. Open `http://127.0.0.1:8030` and sign in with your local `owner_code` (from `<MCP_PROXY_CONF>/owner_code`).
+2. Start in the default **Simple / Home mode** (**Connect Gemini in 30 seconds**): copy the ready-to-paste public HTTPS Gemini connect URL (`https://<host>/mcp`).
+3. Approve or deny incoming OAuth connection requests directly from the pinned top approval card.
+4. Manage MCP servers in **My Tools** (enable/disable switches, command/JSON quick-add, and inline API-key entry) and run **One-click health check & repair** across local processes, public HTTPS, OAuth, and tools.
+5. Toggle **Advanced settings / Developer mode** whenever you need full server/bundle CRUD, OAuth client/token controls, raw logs, endpoint tester, or `doctor.py` diagnostics. All GUI settings writes hot-reload Bridge and Proxy immediately and are read live by Admin (single config source).
 
 All three OS installers copy the full modular `src/` runtime (`bridge.py`, `bridge_pkg/`, `server.py`, `proxy/`, `admin.py`, `admin_pkg/`, `admin_static/`, `common/`, `registry.py`, `launch.py`, `doctor.py`, `approve_latest.py`, `approve_redirect.py`) into `~/services/mcp-auth-proxy`, tighten permissions on `~/.config/mcp-auth-proxy`, preserve existing `mcp_servers.json` and custom overrides in `<MCP_PROXY_CONF>/env` across upgrades, and register three loopback services:
 - **Bridge** (`127.0.0.1:8010`) — **never expose**
@@ -149,7 +157,8 @@ All OS installers register a standalone, strictly loopback-only Local Admin GUI 
 
 - **URL:** `http://127.0.0.1:8030`
 - **Authentication:** Sign in with your local `owner_code` (from `~/.config/mcp-auth-proxy/owner_code`).
-- **Capabilities:** Inspect service health, manage multiple MCP servers and virtual bundles (`mcp_servers.json`), view redacted logs, run `doctor.py` diagnostics, copy client and reverse-proxy snippets (Cloudflare Tunnel, Caddy, Nginx), approve/deny pending OAuth requests, revoke tokens/clients, and run interactive MCP tool probes.
+- **Simple / Home mode (default):** Guided onboarding view with copy-ready Gemini connect URL, pinned OAuth approval card, **My Tools** toggle/quick-add/API-key cards, and **One-click health check & repair**.
+- **Advanced settings / Developer mode:** Inspect service health, manage multiple MCP servers and virtual bundles (`mcp_servers.json`), view redacted logs, run `doctor.py` diagnostics, copy client and reverse-proxy snippets (Cloudflare Tunnel, Caddy, Nginx), approve/deny pending OAuth requests, revoke tokens/clients, and run interactive MCP tool probes.
 - **Security:** `src/admin.py` refuses any non-loopback bind address even if `MCP_ALLOW_REMOTE=1` is set, rejects forwarding headers, and enforces `mcp_admin` HMAC cookies + `X-CSRF-Token` on all mutating actions. Never expose port `8030` or port `8010` over your tunnel.
 
 ## 4. Upgrade-Safe Configuration (`<MCP_PROXY_CONF>/env`) & Multi-MCP Schema (`mcp_servers.json`)
@@ -230,6 +239,7 @@ Configure `<MCP_PROXY_CONF>/mcp_servers.json` (overridable via `MCP_REGISTRY_FIL
     "dev": {
       "servers": ["desktop-commander", "github-mcp"],
       "description": "Combined developer toolset",
+      "host_alias": "dev-bundle",
       "auth": {
         "scopes": ["mcp:read", "mcp:write"]
       },
@@ -251,7 +261,10 @@ Configure `<MCP_PROXY_CONF>/mcp_servers.json` (overridable via `MCP_REGISTRY_FIL
 - **Identifier validation**:
   - `SERVER_ID_RE`: `\A[a-z0-9][a-z0-9_-]{0,63}\Z` (lowercase alphanumeric, `_`, `-`; 1–64 chars; applies to server IDs and bundle IDs).
   - `RESERVED_SERVER_IDS`: `.`, `..`, `.well-known`, `well-known`, `healthz`, `oauth`, `mcp`, `approve`, `register`, `authorize`, `token`, `admin`, `metrics`, `status` (cannot be used as server or bundle IDs).
-  - `HOST_ALIAS_RE`: `\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z` (lowercase RFC 1123 DNS label, 1–63 chars; must be unique across enabled servers).
+  - `HOST_ALIAS_RE`: `\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z` (lowercase RFC 1123 DNS label, 1–63 chars; cannot be in `RESERVED_SERVER_IDS`).
+  - **`host_alias` uniqueness & ID-shadowing collision rules**:
+    - **Cross-server & cross-bundle uniqueness**: `host_alias` values must be globally unique across all **enabled servers** and all **virtual bundles** (no two enabled servers, no two bundles, and no enabled server + bundle pair may share the same `host_alias`).
+    - **ID-shadowing prevention** (checked across all servers, enabled or disabled, and all bundles): a server's `host_alias` cannot shadow another server's ID (reusing its own server ID is allowed) or any bundle ID; a bundle's `host_alias` cannot shadow any server ID or another bundle's ID (reusing its own bundle ID is allowed).
   - `TOOL_PREFIX_RE`: `\A[\x21-\x7E]{1,64}\Z` (non-empty printable ASCII without whitespace/control chars).
   - `SCOPE_TOKEN_RE`: `\A[\x21\x23-\x5B\x5D-\x7E]{1,128}\Z` (RFC 6749 scope token).
 - **Allowed root keys (`_ALLOWED_ROOT_KEYS`)**:
@@ -282,6 +295,7 @@ Configure `<MCP_PROXY_CONF>/mcp_servers.json` (overridable via `MCP_REGISTRY_FIL
 - **Allowed bundle keys (`_ALLOWED_BUNDLE_KEYS`)**:
   - `servers` (required, non-empty list of registered server IDs)
   - `description` (optional, string)
+  - `host_alias` (optional, RFC 1123 DNS label for bundle subdomain routing `https://<host_alias>.<MCP_PUBLIC_BASE_DOMAIN>/mcp`; subject to the same uniqueness and ID-shadowing rules as server `host_alias`)
   - `auth` (optional object with `scopes`; defaults to union of enabled member scopes)
   - `tools` (optional map of `<member_server_id>` -> `{allow, deny, prefix}` overrides)
 - **Per-server `env` secret hygiene**: Keep `mcp_servers.json` at mode `0600` (user-only ACL on Windows). Never paste raw `env` values into chat, issues, or version control. Both `src/admin.py` and `src/registry.py list`/`snippets` automatically mask or omit raw `env` values.
@@ -297,7 +311,7 @@ tailscale funnel status
 
 ### Option B: Cloudflare Tunnel, Caddy, or Nginx (required for `host_alias` subdomains)
 
-Route `https://your-domain.example` (and optionally wildcard `https://*.mcp.example.com` for subdomain `host_alias` servers) to `http://127.0.0.1:8020`.
+Route `https://your-domain.example` (and optionally wildcard `https://*.mcp.example.com` for subdomain `host_alias` servers and virtual bundles) to `http://127.0.0.1:8020`.
 - Set `MCP_PUBLIC_HOST=your-domain.example` in `<MCP_PROXY_CONF>/env`.
 - If using subdomain `host_alias` routing, also set `MCP_PUBLIC_BASE_DOMAIN=mcp.example.com` and `MCP_TRUST_FORWARDED_HOST=1` (ensuring your reverse proxy sets `X-Forwarded-Host` or preserves `Host`).
 - Copy-ready **Cloudflare Tunnel (`cloudflared`)**, **Caddy**, and **Nginx** wildcard/subdomain snippets are available in the Local Admin GUI (`http://127.0.0.1:8030` -> Connect view).
@@ -327,12 +341,12 @@ Choose one of these three supported multi-MCP architectures for Gemini Web:
    - Connect a single URL in Gemini Web: `https://<MCP_PUBLIC_HOST>/mcp`.
    - Set `"aggregate_mode": "auto"` (default when 2+ servers are enabled) or `"aggregated"` in `mcp_servers.json` (or `MCP_AGGREGATE_MODE=aggregated`). Set `"aggregate_mode": "default"` to pin `/mcp` to the default server permanently (adding another enabled server will not auto-switch tools/sessions; use `/mcp/<id>`, bundles, or subdomains for additional servers).
    - Optionally tune per-server `tools.prefix` (or `MCP_TOOL_SEPARATOR`, default `__`) and `tools.allow` / `tools.deny` globs to keep the exposed tool list focused and collision-free.
-2. **Virtual bundles (`/mcp/<bundle>`):**
-   - Define a named bundle under `bundles` in `mcp_servers.json` combining a specific subset of servers (with optional per-member `tools` allow/deny/prefix filters).
-   - Connect **one** bundle URL in Gemini Web: `https://<MCP_PUBLIC_HOST>/mcp/<bundle>`.
+2. **Virtual bundles (`/mcp/<bundle>` or `https://<host_alias>.<base_domain>/mcp`):**
+   - Define a named bundle under `bundles` in `mcp_servers.json` combining a specific subset of servers (with optional per-member `tools` allow/deny/prefix filters and optional `host_alias`).
+   - Connect **one** bundle URL in Gemini Web: `https://<MCP_PUBLIC_HOST>/mcp/<bundle>` (or give multiple bundles distinct `host_alias` subdomains so each bundle has its own hostname).
 3. **Distinct `host_alias` subdomains (`https://<alias>.<base_domain>/mcp`):**
-   - Best when you want separate Gemini Web connectors with independent OAuth grants and tool toggles per server.
-   - Assign a unique `host_alias` (e.g. `desktop`, `github`) to each enabled server in `mcp_servers.json`.
+   - Best when you want separate Gemini Web connectors with independent OAuth grants and tool toggles per server or per virtual bundle.
+   - Assign a unique `host_alias` (e.g. `desktop`, `github`, or `dev-bundle` on a bundle) to each enabled server or virtual bundle in `mcp_servers.json`, ensuring no cross-server/cross-bundle duplicates and no ID shadowing of other server or bundle IDs.
    - Set `MCP_PUBLIC_BASE_DOMAIN=mcp.example.com` and `MCP_TRUST_FORWARDED_HOST=1` in `<MCP_PROXY_CONF>/env`, then restart the proxy and bridge.
    - Configure wildcard or per-subdomain HTTPS ingress to `http://127.0.0.1:8020` using the **Cloudflare Tunnel**, **Caddy**, or **Nginx** snippets in the Local Admin GUI (`http://127.0.0.1:8030`) and generate per-server connector URLs with:
      ```bash
