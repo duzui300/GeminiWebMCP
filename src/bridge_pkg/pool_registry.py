@@ -389,38 +389,39 @@ class PoolRegistry:
         result["servers"] = servers
         return result
 
-    def _collect_reload_invalidations(
+    def _collect_reload_changes(
         self,
         new_configs: Dict[str, ServerPoolConfig],
         new_bundles: Dict[str, BundlePoolConfig],
-    ) -> Tuple[List[str], List[str]]:
-        """Identify servers and bundles whose discovery ownership caches must be invalidated."""
-        invalidated_servers: List[str] = []
+    ) -> Tuple[List[str], List[str], List[str], List[str]]:
+        """Classify structural vs tool-filter reload changes for servers and bundles."""
+        changed_servers: List[str] = []
+        tool_filter_servers: List[str] = []
         for sid, new_cfg in new_configs.items():
             old_cfg = self._configs.get(sid)
             if (
                 old_cfg is None
                 or old_cfg.enabled != new_cfg.enabled
-                or old_cfg.tool_filter_signature() != new_cfg.tool_filter_signature()
+                or old_cfg.runtime_signature() != new_cfg.runtime_signature()
             ):
-                invalidated_servers.append(sid)
+                changed_servers.append(sid)
+            elif old_cfg.tool_filter_signature() != new_cfg.tool_filter_signature():
+                tool_filter_servers.append(sid)
+        for sid, old_cfg in self._configs.items():
+            if sid not in new_configs and old_cfg.enabled:
+                changed_servers.append(sid)
 
-        invalidated_bundles: List[str] = []
+        changed_bundles: List[str] = []
+        tool_filter_bundles: List[str] = []
         for bid, new_bundle in new_bundles.items():
             old_bundle = self._bundles.get(bid)
-            if (
-                old_bundle is None
-                or old_bundle.servers != new_bundle.servers
-                or old_bundle.tools != new_bundle.tools
-            ):
-                invalidated_bundles.append(bid)
-        return invalidated_servers, invalidated_bundles
+            if old_bundle is None or old_bundle.servers != new_bundle.servers:
+                changed_bundles.append(bid)
+            elif old_bundle.tools != new_bundle.tools:
+                tool_filter_bundles.append(bid)
+        return changed_servers, tool_filter_servers, changed_bundles, tool_filter_bundles
 
-    def reload(
-        self,
-        configs: Any = None,
-        default_server: Optional[str] = None,
-    ) -> Dict[str, Any]:
+    def reload(self, configs: Any = None, default_server: Optional[str] = None) -> Dict[str, Any]:
         """Atomically update server configs, stopping removed/modified pools and keeping unchanged ones."""
         if configs is None:
             if mcp_registry is None:
@@ -438,34 +439,31 @@ class PoolRegistry:
                 if self._default_server in new_configs and new_configs[self._default_server].enabled:
                     new_default = self._default_server
 
-            inv_servers, inv_bundles = self._collect_reload_invalidations(new_configs, new_bundles)
+            chg_srvs, tf_srvs, chg_bnds, tf_bnds = self._collect_reload_changes(new_configs, new_bundles)
             for sid in list(self._entries.keys()):
-                old_cfg = self._configs.get(sid)
-                upd_cfg = new_configs.get(sid)
+                old_cfg, upd_cfg = self._configs.get(sid), new_configs.get(sid)
                 if (
-                    upd_cfg is None
-                    or not upd_cfg.enabled
-                    or old_cfg is None
+                    upd_cfg is None or not upd_cfg.enabled or old_cfg is None
                     or old_cfg.runtime_signature() != upd_cfg.runtime_signature()
                 ):
                     to_stop.append((sid, self._entries.pop(sid)))
 
-            self._configs = new_configs
-            self._bundles = new_bundles
-            self._aggregate_mode = new_agg_mode
-            self._default_server = new_default
+            self._configs, self._bundles = new_configs, new_bundles
+            self._aggregate_mode, self._default_server = new_agg_mode, new_default
             server_ids = list(new_configs.keys())
 
-        stopped_entries = {sid: entry for sid, entry in to_stop}
-        enabled_servers = {sid for sid, cfg in new_configs.items() if cfg.enabled}
+        stopped_entries = dict(to_stop)
         self.multiplex_sessions.reconcile_reload(
-            removed_servers=list(stopped_entries.keys()),
+            removed_servers=list(stopped_entries),
             active_bundles=new_bundles,
-            enabled_servers=enabled_servers,
+            enabled_servers={sid for sid, cfg in new_configs.items() if cfg.enabled},
             registry=self,
             stopped_entries=stopped_entries,
-            invalidated_servers=inv_servers,
-            invalidated_bundles=inv_bundles,
+            invalidated_servers=list(dict.fromkeys(chg_srvs + tf_srvs)),
+            invalidated_bundles=list(dict.fromkeys(chg_bnds + tf_bnds)),
+            aggregate_active=self.is_aggregated_mcp(),
+            changed_servers=chg_srvs, tool_filter_servers=tf_srvs,
+            changed_bundles=chg_bnds, tool_filter_bundles=tf_bnds,
         )
         for sid, (pool, sessions) in to_stop:
             _log(f"mcp[{sid}] stopping pool on registry reload")

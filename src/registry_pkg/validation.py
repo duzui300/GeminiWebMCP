@@ -7,7 +7,8 @@ from __future__ import annotations
 import math
 import re
 from types import MappingProxyType
-from typing import Any, Dict, List, Mapping, Optional
+from typing import Any, Dict, List, Mapping, Optional, Tuple
+import warnings
 
 from common.env import env_float as _env_float, env_int as _env_int
 
@@ -109,9 +110,7 @@ def _validate_pool(raw_pool: Any, prefix: str, defaults: PoolConfig, errors: Lis
     if "isolation" in raw_pool and raw_pool["isolation"] is not None:
         val = raw_pool["isolation"]
         if not isinstance(val, str) or val not in POOL_ISOLATION_MODES:
-            errors.append(
-                f"{prefix}.pool.isolation: must be one of {sorted(POOL_ISOLATION_MODES)}"
-            )
+            errors.append(f"{prefix}.pool.isolation: must be one of {sorted(POOL_ISOLATION_MODES)}")
         else:
             isolation = val
 
@@ -120,9 +119,7 @@ def _validate_pool(raw_pool: Any, prefix: str, defaults: PoolConfig, errors: Lis
     if "recycle_on_close" in raw_pool and raw_pool["recycle_on_close"] is not None:
         val = raw_pool["recycle_on_close"]
         if not isinstance(val, bool):
-            errors.append(
-                f"{prefix}.pool.recycle_on_close: must be a boolean, got {type(val).__name__}"
-            )
+            errors.append(f"{prefix}.pool.recycle_on_close: must be a boolean, got {type(val).__name__}")
         else:
             recycle_on_close = val
 
@@ -157,9 +154,7 @@ def _validate_tools(
         else:
             for idx, pat in enumerate(raw_allow):
                 if not isinstance(pat, str) or not pat or "\x00" in pat:
-                    errors.append(
-                        f"{prefix}.allow[{idx}]: must be a non-empty string without NUL bytes"
-                    )
+                    errors.append(f"{prefix}.allow[{idx}]: must be a non-empty string without NUL bytes")
                 else:
                     allow_list.append(pat)
 
@@ -171,9 +166,7 @@ def _validate_tools(
         else:
             for idx, pat in enumerate(raw_deny):
                 if not isinstance(pat, str) or not pat or "\x00" in pat:
-                    errors.append(
-                        f"{prefix}.deny[{idx}]: must be a non-empty string without NUL bytes"
-                    )
+                    errors.append(f"{prefix}.deny[{idx}]: must be a non-empty string without NUL bytes")
                 else:
                     deny_list.append(pat)
 
@@ -181,9 +174,7 @@ def _validate_tools(
     if "prefix" in raw_tools and raw_tools["prefix"] is not None:
         raw_pref = raw_tools["prefix"]
         if not isinstance(raw_pref, str) or not TOOL_PREFIX_RE.match(raw_pref):
-            errors.append(
-                f"{prefix}.prefix: must be a non-empty printable ASCII string (1-64 chars, no whitespace)"
-            )
+            errors.append(f"{prefix}.prefix: must be a non-empty printable ASCII string (1-64 chars, no whitespace)")
         else:
             tool_prefix = raw_pref
 
@@ -499,22 +490,16 @@ def validate_registry_data(
         errors.append("default_server: must be a non-empty string naming an enabled server")
     elif servers:
         if default_server not in servers:
-            errors.append(
-                f"default_server: {default_server!r} does not match any configured server"
-            )
+            errors.append(f"default_server: {default_server!r} does not match any configured server")
         elif not servers[default_server].enabled:
-            errors.append(
-                f"default_server: {default_server!r} references a disabled server"
-            )
+            errors.append(f"default_server: {default_server!r} references a disabled server")
 
     # Optional root aggregate_mode
     aggregate_mode: Optional[str] = None
     if "aggregate_mode" in data and data["aggregate_mode"] is not None:
         raw_mode = data["aggregate_mode"]
         if not isinstance(raw_mode, str) or raw_mode not in AGGREGATE_MODES:
-            errors.append(
-                f"aggregate_mode: must be one of {sorted(AGGREGATE_MODES)}"
-            )
+            errors.append(f"aggregate_mode: must be one of {sorted(AGGREGATE_MODES)}")
         else:
             aggregate_mode = raw_mode
 
@@ -528,19 +513,12 @@ def validate_registry_data(
             continue
         alias = spec.host_alias
         if alias in servers and alias != sid:
-            errors.append(
-                f"servers.{sid}.host_alias: {alias!r} shadows existing server ID {alias!r}"
-            )
+            errors.append(f"servers.{sid}.host_alias: {alias!r} shadows existing server ID {alias!r}")
         elif alias in bundles:
-            errors.append(
-                f"servers.{sid}.host_alias: {alias!r} shadows existing bundle ID {alias!r}"
-            )
+            errors.append(f"servers.{sid}.host_alias: {alias!r} shadows existing bundle ID {alias!r}")
         if spec.enabled:
             if alias in seen_aliases:
-                errors.append(
-                    f"servers.{sid}.host_alias: {alias!r} duplicates "
-                    f"host_alias already used by {seen_aliases[alias]}"
-                )
+                errors.append(f"servers.{sid}.host_alias: {alias!r} duplicates host_alias already used by {seen_aliases[alias]}")
             else:
                 seen_aliases[alias] = f"server {sid!r}"
 
@@ -549,24 +527,21 @@ def validate_registry_data(
             continue
         alias = bundle.host_alias
         if alias in servers:
-            errors.append(
-                f"bundles.{bid}.host_alias: {alias!r} shadows existing server ID {alias!r}"
-            )
+            errors.append(f"bundles.{bid}.host_alias: {alias!r} shadows existing server ID {alias!r}")
         elif alias in bundles and alias != bid:
-            errors.append(
-                f"bundles.{bid}.host_alias: {alias!r} shadows existing bundle ID {alias!r}"
-            )
+            errors.append(f"bundles.{bid}.host_alias: {alias!r} shadows existing bundle ID {alias!r}")
         if alias in seen_aliases:
-            errors.append(
-                f"bundles.{bid}.host_alias: {alias!r} duplicates "
-                f"host_alias already used by {seen_aliases[alias]}"
-            )
+            errors.append(f"bundles.{bid}.host_alias: {alias!r} duplicates host_alias already used by {seen_aliases[alias]}")
         else:
             seen_aliases[alias] = f"bundle {bid!r}"
 
     if errors:
         summary = "Invalid MCP server registry:\n  - " + "\n  - ".join(errors)
         raise RegistryValidationError(summary, errors=errors)
+
+    sep = ((env or {}).get("MCP_TOOL_SEPARATOR") or "").strip() or "__"
+    for warn_msg in detect_prefix_collisions(servers, bundles, separator=sep):
+        warnings.warn(warn_msg, UserWarning, stacklevel=2)
 
     assert version is not None and default_server is not None
     return RegistrySnapshot(
@@ -578,6 +553,46 @@ def validate_registry_data(
         aggregate_mode=aggregate_mode,
         bundles=MappingProxyType(bundles),
     )
+
+
+def _check_prefix_pairs(pairs: List[Tuple[str, str]], scope: str, out: List[str]) -> None:
+    for i in range(len(pairs)):
+        s1, p1 = pairs[i]
+        for j in range(i + 1, len(pairs)):
+            s2, p2 = pairs[j]
+            if p1 == p2:
+                out.append(f"{scope}: colliding tool prefix {p1!r} shared by servers {s1!r} and {s2!r}")
+            elif p1.startswith(p2) or p2.startswith(p1):
+                out.append(f"{scope}: overlapping tool prefixes {p1!r} ({s1!r}) and {p2!r} ({s2!r})")
+
+
+def detect_prefix_collisions(
+    servers: Mapping[str, ServerSpec],
+    bundles: Mapping[str, BundleSpec] = MappingProxyType({}),
+    *,
+    separator: str = "__",
+) -> List[str]:
+    """Detect exact colliding or overlapping effective tool prefixes across enabled servers and bundles."""
+    found: List[str] = []
+    enabled_pairs = [
+        (sid, spec.tools.prefix if (spec.tools and spec.tools.prefix) else f"{sid}{separator}")
+        for sid, spec in servers.items()
+        if spec.enabled
+    ]
+    _check_prefix_pairs(enabled_pairs, "servers", found)
+    for bid, bundle in bundles.items():
+        b_pairs: List[Tuple[str, str]] = []
+        for sid in bundle.servers:
+            spec = servers.get(sid)
+            if spec is None or not spec.enabled:
+                continue
+            ov = bundle.tools.get(sid)
+            pref = (ov.prefix if (ov and ov.prefix) else None) or (
+                spec.tools.prefix if (spec.tools and spec.tools.prefix) else f"{sid}{separator}"
+            )
+            b_pairs.append((sid, pref))
+        _check_prefix_pairs(b_pairs, f"bundles.{bid}", found)
+    return found
 
 
 _validate_host_alias = validate_host_alias

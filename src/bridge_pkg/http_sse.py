@@ -78,25 +78,42 @@ _JSONRPC_CODE_HINTS: Dict[int, Tuple[str, str, bool]] = {
 }
 
 
+def _enrich_jsonrpc_error(obj: Dict[str, Any]) -> Dict[str, Any]:
+    if obj.get("jsonrpc") != "2.0" or not isinstance(obj.get("error"), dict):
+        return obj
+    err = dict(obj["error"])
+    code = err.get("code")
+    reason, hint, retryable = _JSONRPC_CODE_HINTS.get(
+        int(code) if isinstance(code, int) and not isinstance(code, bool) else 0,
+        ("rpc_error", "Check the JSON-RPC request and bridge logs.", False),
+    )
+    raw_data = err.get("data")
+    if isinstance(raw_data, dict):
+        data: Dict[str, Any] = dict(raw_data)
+    elif raw_data is not None:
+        data = {"upstream_data": raw_data}
+    else:
+        data = {}
+    data.setdefault("reason", reason)
+    data.setdefault("category", reason)
+    data.setdefault("detail", str(err.get("message") or reason))
+    data.setdefault("hint", hint)
+    data.setdefault("retryable", retryable)
+    err["data"] = data
+    out = dict(obj)
+    out["error"] = err
+    return out
+
+
 def _enrich_bridge_error(status: int, obj: Any) -> Any:
-    if status < 400 or not isinstance(obj, dict):
+    if isinstance(obj, list):
+        return [_enrich_jsonrpc_error(item) if isinstance(item, dict) else item for item in obj]
+    if not isinstance(obj, dict):
         return obj
     if obj.get("jsonrpc") == "2.0" and isinstance(obj.get("error"), dict):
-        err = dict(obj["error"])
-        code = err.get("code")
-        reason, hint, retryable = _JSONRPC_CODE_HINTS.get(
-            int(code) if isinstance(code, int) else 0,
-            ("rpc_error", "Check the JSON-RPC request and bridge logs.", False),
-        )
-        data = dict(err["data"]) if isinstance(err.get("data"), dict) else {}
-        data.setdefault("reason", reason)
-        data.setdefault("detail", str(err.get("message") or reason))
-        data.setdefault("hint", hint)
-        data.setdefault("retryable", retryable)
-        err["data"] = data
-        out = dict(obj)
-        out["error"] = err
-        return out
+        return _enrich_jsonrpc_error(obj)
+    if status < 400:
+        return obj
     if isinstance(obj.get("error"), str):
         err_code = obj["error"]
         default_detail, default_hint, default_retry = _BRIDGE_HTTP_ERROR_META.get(
@@ -164,7 +181,8 @@ def stream_sse_events(handler: Any, sid: str, q: _SSEStream) -> None:
             continue
         if item is None:
             break
-        payload = f"event: message\ndata: {json.dumps(item, separators=(',', ':'), ensure_ascii=False)}\n\n"
+        enriched = _enrich_bridge_error(200, item)
+        payload = f"event: message\ndata: {json.dumps(enriched, separators=(',', ':'), ensure_ascii=False)}\n\n"
         handler.wfile.write(payload.encode("utf-8"))
         handler.wfile.flush()
 

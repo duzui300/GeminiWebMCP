@@ -37,6 +37,7 @@ from .http_rpc import (
     dispatch_mcp_messages,
     dispatch_one_direct,
     first_rpc_error_code,
+    handle_mcp_delete,
     handle_mcp_initialize,
     handle_mcp_post,
     handle_multiplex_post,
@@ -228,7 +229,8 @@ class BridgeHandler(BaseHTTPRequestHandler):
         if not want_sse:
             self._send_json(200, obj, extra_headers=extra_headers)
             return
-        raw = f"event: message\ndata: {json.dumps(obj, separators=(',', ':'), ensure_ascii=False)}\n\n".encode("utf-8")
+        payload = _enrich_bridge_error(200, obj)
+        raw = f"event: message\ndata: {json.dumps(payload, separators=(',', ':'), ensure_ascii=False)}\n\n".encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Content-Length", str(len(raw)))
@@ -420,40 +422,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
             self._send_json(404, {"error": "not_found"})
             return
         route = self.server.registry.resolve_route(route_server_id)
-        if route is None:
-            self._send_json(404, {"error": "not_found"})
-            return
-        if route.kind == "bundle_empty":
-            self._send_json(503, {
-                "jsonrpc": "2.0", "id": None,
-                "error": {"code": -32002, "message": f"Bundle {route.target_id!r} has no enabled member servers"},
-            })
-            return
-        sid = (self.headers.get("Mcp-Session-Id") or "").strip()
-        if not sid:
-            self._send_json(400, {
-                "jsonrpc": "2.0", "id": None,
-                "error": {"code": -32000, "message": "Missing Mcp-Session-Id header"},
-            })
-            return
-        if route.kind in ("aggregate", "bundle"):
-            deleted = self.server.registry.multiplex_sessions.delete(sid, route.target_id, self.server.registry)
-            if not deleted:
-                self._send_json(404, {"jsonrpc": "2.0", "id": None, "error": {"code": -32001, "message": "Session not found"}})
-                return
-            _log(format_mcp_log_summary(
-                route.target_id, event="session_close", worker="mux", sid=sid, status=200, ms=(time.monotonic() - t0) * 1000.0
-            ))
-            self._send_json(200, {"ok": True})
-            return
-        entry = self.server.registry.get_existing(route.target_id)
-        if entry is None or not entry[1].delete(sid):
-            self._send_json(404, {"jsonrpc": "2.0", "id": None, "error": {"code": -32001, "message": "Session not found"}})
-            return
-        _log(format_mcp_log_summary(
-            route.target_id, event="session_close", sid=sid, status=200, ms=(time.monotonic() - t0) * 1000.0
-        ))
-        self._send_json(200, {"ok": True})
+        handle_mcp_delete(self, route, route_server_id, t0)
 
     def _handle_internal_reload(self) -> None:
         raw, err = self._read_body()

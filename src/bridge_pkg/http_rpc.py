@@ -334,3 +334,65 @@ def handle_mcp_post(handler: Any, route: RouteTarget) -> None:
     handler._log_post_summary(target_id, worker=worker_id, sid=sid, messages=messages, is_batch=is_batch, status=200, responses=responses, t0=t0)
     out = responses if is_batch else responses[0]
     handler._send_mcp_payload(out, extra_headers={"Mcp-Session-Id": sid})
+
+
+def _send_delete_ok(
+    handler: Any,
+    target_id: str,
+    sid: str,
+    t0: float,
+    *,
+    worker: Optional[Any] = None,
+) -> None:
+    _log(format_mcp_log_summary(
+        target_id, event="session_close", worker=worker, sid=sid, status=200, ms=(time.monotonic() - t0) * 1000.0
+    ))
+    handler._send_json(200, {"ok": True})
+
+
+def handle_mcp_delete(
+    handler: Any,
+    route: Optional[RouteTarget],
+    route_server_id: Optional[str],
+    t0: float,
+) -> None:
+    """Handle HTTP DELETE for active direct/multiplex sessions and orphaned multiplex sessions."""
+    sid = (handler.headers.get("Mcp-Session-Id") or "").strip()
+    reg = handler.server.registry
+    mux = reg.multiplex_sessions
+    if route is None:
+        if sid and route_server_id and mux.delete(sid, route_server_id, reg):
+            _send_delete_ok(handler, route_server_id, sid, t0, worker="mux")
+            return
+        handler._send_json(404, {"error": "not_found"})
+        return
+    if route.kind == "bundle_empty":
+        if sid and mux.delete(sid, route.target_id, reg):
+            _send_delete_ok(handler, route.target_id, sid, t0, worker="mux")
+            return
+        handler._send_json(503, {
+            "jsonrpc": "2.0", "id": None,
+            "error": {"code": -32002, "message": f"Bundle {route.target_id!r} has no enabled member servers"},
+        })
+        return
+    if not sid:
+        handler._send_json(400, {
+            "jsonrpc": "2.0", "id": None,
+            "error": {"code": -32000, "message": "Missing Mcp-Session-Id header"},
+        })
+        return
+    if route.kind in ("aggregate", "bundle"):
+        if not mux.delete(sid, route.target_id, reg):
+            handler._send_json(404, {"jsonrpc": "2.0", "id": None, "error": {"code": -32001, "message": "Session not found"}})
+            return
+        _send_delete_ok(handler, route.target_id, sid, t0, worker="mux")
+        return
+    entry = reg.get_existing(route.target_id)
+    if entry is not None and entry[1].delete(sid):
+        _send_delete_ok(handler, route.target_id, sid, t0)
+        return
+    orphan_key = "__aggregate__" if route_server_id is None else route.target_id
+    if mux.delete(sid, orphan_key, reg):
+        _send_delete_ok(handler, orphan_key, sid, t0, worker="mux")
+        return
+    handler._send_json(404, {"jsonrpc": "2.0", "id": None, "error": {"code": -32001, "message": "Session not found"}})
