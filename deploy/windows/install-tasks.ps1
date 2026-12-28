@@ -128,7 +128,7 @@ function Normalize-ConfDirPath {
     $full = [System.IO.Path]::GetFullPath($p)
     $root = [System.IO.Path]::GetPathRoot($full)
     if ($full.Length -gt $root.Length) {
-        $full = $full.TrimEnd('\', '/')
+        $full = $full.TrimEnd([char[]]@('\', '/'))
     }
     return $full
 }
@@ -627,8 +627,8 @@ Write-Host "Proxy log: $ConfDir\proxy.log"
 $PublicHostDisplay = if (-not [string]::IsNullOrWhiteSpace($PublicHost)) { $PublicHost } else { "<your-tailscale-host>" }
 $OwnerCodeFile = Join-Path $ConfDir "owner_code"
 $RegistryScript = Join-Path $ServiceDir "registry.py"
-$NormConfDir = [System.IO.Path]::GetFullPath($ConfDir).TrimEnd('\', '/')
-$NormDefaultConfDir = [System.IO.Path]::GetFullPath($DefaultConfDir).TrimEnd('\', '/')
+$NormConfDir = [System.IO.Path]::GetFullPath($ConfDir).TrimEnd([char[]]@('\', '/'))
+$NormDefaultConfDir = [System.IO.Path]::GetFullPath($DefaultConfDir).TrimEnd([char[]]@('\', '/'))
 $SnippetsConfArg = if (-not $NormConfDir.Equals($NormDefaultConfDir, [System.StringComparison]::OrdinalIgnoreCase)) {
     " --conf-dir `"$ConfDir`""
 } else {

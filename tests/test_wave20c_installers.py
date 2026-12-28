@@ -278,7 +278,7 @@ class WindowsConfDirNormalizationTests(unittest.TestCase):
         self.assertIn("CurrentFileSystemLocation.ProviderPath", text)
         self.assertIn("[System.IO.Path]::GetFullPath($p)", text)
         self.assertIn("[System.IO.Path]::GetPathRoot($full)", text)
-        self.assertIn("TrimEnd('\\', '/')", text)
+        self.assertIn("TrimEnd([char[]]@('\\', '/'))", text)
         self.assertIn("must not contain newline characters", text)
         self.assertIn("$ConfDir = Normalize-ConfDirPath -Path $ConfDir", text)
         self.assertIn("$ConfDir = Normalize-ConfDirPath -Path $env:MCP_PROXY_CONF", text)
@@ -293,10 +293,11 @@ class WindowsConfDirNormalizationTests(unittest.TestCase):
         fn_def = m.group(0)
 
         with tempfile.TemporaryDirectory() as td:
+            td_ps = td.replace("'", "''")
             ps_script = (
                 "$ErrorActionPreference = 'Stop'\n"
                 f"{fn_def}\n"
-                f"Set-Location -LiteralPath '{td}'\n"
+                f"Set-Location -LiteralPath '{td_ps}'\n"
                 "$a = Normalize-ConfDirPath -Path '.\\sub\\..\\rel-conf\\\\\\'\n"
                 "$b = Normalize-ConfDirPath -Path (Join-Path (Get-Location).ProviderPath 'abs-conf/')\n"
                 "$c = Normalize-ConfDirPath -Path '~\\tilde-conf\\'\n"
@@ -304,15 +305,24 @@ class WindowsConfDirNormalizationTests(unittest.TestCase):
                 "Write-Output $b\n"
                 "Write-Output $c\n"
             )
+            script_path = os.path.join(td, "check_normalize.ps1")
+            pathlib.Path(script_path).write_text(ps_script, encoding="utf-8-sig")
+            ps_exe = shutil.which("powershell.exe") or shutil.which("pwsh") or "powershell.exe"
             res = subprocess.run(
-                ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_script],
-                capture_output=True, text=True, timeout=20,
+                [ps_exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script_path],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20,
             )
             self.assertEqual(res.returncode, 0, f"PowerShell check failed:\n{res.stdout}\n{res.stderr}")
             lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
             self.assertEqual(len(lines), 3)
-            self.assertEqual(lines[0], os.path.normpath(os.path.join(td, "rel-conf")))
-            self.assertEqual(lines[1], os.path.normpath(os.path.join(td, "abs-conf")))
+            self.assertEqual(
+                os.path.normcase(os.path.realpath(lines[0])),
+                os.path.normcase(os.path.realpath(os.path.join(td, "rel-conf"))),
+            )
+            self.assertEqual(
+                os.path.normcase(os.path.realpath(lines[1])),
+                os.path.normcase(os.path.realpath(os.path.join(td, "abs-conf"))),
+            )
             self.assertTrue(lines[2].endswith("tilde-conf"))
             for ln in lines:
                 self.assertFalse(ln.endswith("\\"), f"Trailing backslash not stripped: {ln!r}")
