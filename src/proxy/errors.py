@@ -196,21 +196,25 @@ def jsonrpc_error_payload(
 
 
 def enrich_http_error_obj(status: int, obj: Any) -> Any:
-    """Ensure error JSON dicts (status >= 400) include error_description and hint."""
+    """Ensure error JSON dicts (status >= 400) include error_description, hint, and retryable."""
     if status < 400 or not isinstance(obj, dict):
         return obj
     if "jsonrpc" in obj or "error" not in obj or not isinstance(obj["error"], str):
         return obj
     err_code = obj["error"]
-    default_desc, default_hint, _ = _ERROR_CODE_DEFAULTS.get(
+    default_desc, default_hint, default_retry = _ERROR_CODE_DEFAULTS.get(
         err_code,
         (err_code.replace("_", " "), "Check the request and try again.", None),
     )
+    if default_retry is None and status in _DEFAULT_HTTP_ERRORS:
+        default_retry = _DEFAULT_HTTP_ERRORS[status][3]
     enriched = dict(obj)
     if not enriched.get("error_description"):
         enriched["error_description"] = default_desc
     if not enriched.get("hint"):
         enriched["hint"] = default_hint
+    if "retryable" not in enriched and default_retry is not None:
+        enriched["retryable"] = bool(default_retry)
     return enriched
 
 

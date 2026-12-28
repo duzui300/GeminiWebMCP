@@ -29,6 +29,7 @@ from .types import (
 )
 
 STORE_BUCKETS: Tuple[str, ...] = ("clients", "codes", "access", "refresh", "pending")
+MAX_REVOKED_CLIENTS: int = 1000
 
 
 def token_id(kind: str, raw_token: Any) -> str:
@@ -88,6 +89,8 @@ def read_store_file_locked(store_path: str) -> Dict[str, Any]:
         val = data.setdefault(bucket, {})
         if not isinstance(val, dict):
             raise ValueError(f"store.json bucket '{bucket}' is not an object")
+    if "revoked_clients" in data and not isinstance(data["revoked_clients"], dict):
+        raise ValueError("store.json bucket 'revoked_clients' is not an object")
     return data
 
 
@@ -228,15 +231,49 @@ def build_sanitized_oauth_state(
     }
 
 
+def is_client_revoked(data: Mapping[str, Any], client_id: str) -> bool:
+    """Return True if ``client_id`` has been explicitly revoked or invalidated."""
+    if not client_id:
+        return False
+    revoked = data.get("revoked_clients")
+    return isinstance(revoked, Mapping) and client_id in revoked
+
+
+def record_client_revoked(
+    data: Dict[str, Any],
+    client_id: str,
+    *,
+    now: Optional[float] = None,
+) -> None:
+    """Record ``client_id`` in bounded revocation history so auto-restore cannot resurrect it."""
+    if not client_id:
+        return
+    revoked = data.get("revoked_clients")
+    if not isinstance(revoked, dict):
+        revoked = {}
+        data["revoked_clients"] = revoked
+    ts = int(time.time() if now is None else now)
+    revoked[client_id] = ts
+    if len(revoked) > MAX_REVOKED_CLIENTS:
+        ordered = sorted(
+            (int(v) if isinstance(v, (int, float)) else 0, idx, cid)
+            for idx, (cid, v) in enumerate(revoked.items())
+        )
+        while len(revoked) > MAX_REVOKED_CLIENTS and ordered:
+            _, _, old_cid = ordered.pop(0)
+            revoked.pop(old_cid, None)
+
+
 def revoke_client_in_store(
     data: Dict[str, Any],
     client_id: str,
 ) -> Optional[Dict[str, int]]:
-    """Remove ``client_id`` and cascade-delete associated codes/tokens/pending records."""
+    """Remove ``client_id``, record revocation history, and cascade-delete associated records."""
     clients = data.get("clients", {})
     if not isinstance(clients, dict) or client_id not in clients:
         return None
     del clients[client_id]
+    record_client_revoked(data, client_id)
     counts: Dict[str, int] = {}
     for bucket in ("codes", "access", "refresh", "pending"):
         bucket_map = data.setdefault(bucket, {})
@@ -282,10 +319,13 @@ def revoke_token_by_id_in_store(data: Dict[str, Any], target_token_id: str) -> O
 
 
 __all__ = [
+    "MAX_REVOKED_CLIENTS",
     "STORE_BUCKETS",
     "build_sanitized_oauth_state",
     "empty_store",
+    "is_client_revoked",
     "read_store_file_locked",
+    "record_client_revoked",
     "record_resource",
     "revoke_all_tokens_in_store",
     "revoke_client_in_store",

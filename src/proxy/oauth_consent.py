@@ -56,7 +56,7 @@ def _create_pending_request(
     state: str,
     csrf_hash: str = "",
     origin_host: str = "",
-) -> str:
+) -> Optional[str]:
     new_id = config.resolve_attr("_new_id", store._new_id)
     request_id = new_id("mcp_req", 18)
     now = time.time()
@@ -69,35 +69,36 @@ def _create_pending_request(
             evictable = sorted(
                 (v.get("created_at", 0), idx, k)
                 for idx, (k, v) in enumerate(pending_map.items())
+                if not isinstance(v, dict) or v.get("status") != "approved"
             )
             while len(pending_map) >= max_pending and evictable:
                 _, _, old_req_id = evictable.pop(0)
                 pending_map.pop(old_req_id, None)
+            if len(pending_map) >= max_pending:
+                return None
         resolved_host = (origin_host or "").strip().lower().rstrip(".")
         if not resolved_host:
             resolved_host = (urllib.parse.urlsplit(route.resource).hostname or "").lower().rstrip(".")
         pend_rec: Dict[str, Any] = {
-            "request_id": request_id,
-            "client_id": client_id,
-            "client_name": cli_name,
-            "redirect_uri": redirect_uri,
-            "redirect_host_trusted": trusted,
-            "scope": norm_scope,
-            "resource": route.resource,
-            "origin_host": resolved_host,
-            "code_challenge": challenge or None,
-            "code_challenge_method": method,
-            "state": state,
-            "csrf_hash": csrf_hash,
-            "created_at": now,
-            "expires_at": now + config.PENDING_TTL,
-            "status": "pending",
-            "redirect_url": None,
+            "request_id": request_id, "client_id": client_id, "client_name": cli_name,
+            "redirect_uri": redirect_uri, "redirect_host_trusted": trusted,
+            "scope": norm_scope, "resource": route.resource, "origin_host": resolved_host,
+            "code_challenge": challenge or None, "code_challenge_method": method,
+            "state": state, "csrf_hash": csrf_hash, "created_at": now,
+            "expires_at": now + config.PENDING_TTL, "status": "pending", "redirect_url": None,
         }
         target_binding.apply_target_binding(pend_rec, target_binding.target_binding_from_route(route))
         pending_map[request_id] = pend_rec
         store._save_store(data)
     return request_id
+
+
+def _is_approved_code_active(data: Dict[str, Any], redirect_url: str, now: float) -> bool:
+    code_q = urllib.parse.parse_qs(urllib.parse.urlsplit(redirect_url).query).get("code", [""])[0]
+    if not code_q:
+        return False
+    code_rec = data.get("codes", {}).get(code_q)
+    return isinstance(code_rec, dict) and float(code_rec.get("exp", 0)) >= now
 
 
 def handle_authorize_status(
@@ -109,9 +110,14 @@ def handle_authorize_status(
     resolved = req_origin if req_origin is not None else origin_mod._resolve_request_context(handler)
     if not security._valid_authorize_origin(handler, req_origin=resolved):
         return security._send_json(handler, 403, {"error": "forbidden_origin"})
+    ok_rate, retry_after = security._check_status_rate(security._client_ip(handler))
+    if not ok_rate:
+        return security._send_json(
+            handler, 429, {"error": "too_many_requests"}, {"Retry-After": str(retry_after)}
+        )
     q = urllib.parse.parse_qs(parsed.query)
     req_id = (q.get("id") or [""])[0].strip()
-    if not req_id:
+    if not req_id or len(req_id) > consent_guard._MAX_REQUEST_ID_LEN:
         return security._send_json(handler, 400, {"error": "invalid_request"})
     with store._lock:
         data = store._load_store_readonly()
@@ -121,9 +127,12 @@ def handle_authorize_status(
             return security._send_json(handler, 200, {"status": "expired"})
         status = rec.get("status", "pending")
         if status == "approved" and rec.get("redirect_url"):
+            redir = str(rec["redirect_url"])
+            if not _is_approved_code_active(data, redir, now):
+                return security._send_json(handler, 200, {"status": "expired"})
             return security._send_json(handler, 200, {
                 "status": "approved",
-                "redirect_url": rec["redirect_url"],
+                "redirect_url": redir,
             })
         if status not in ("pending", "denied"):
             status = "expired"
@@ -206,7 +215,7 @@ def _issue_approved_code(
         resolved_req_id, p_status, p_err = consent_guard.verify_pending_for_submit(
             data, request_id=request_id, csrf_token=csrf_token, one_click=one_click,
             client_id=client_id, redirect_uri=redirect_uri, challenge=challenge,
-            method=method, norm_scope=norm_scope, route=route,
+            method=method, norm_scope=norm_scope, route=route, state=state,
             allow_approved=True,
         )
         if p_err is not None:
@@ -244,6 +253,36 @@ def _issue_approved_code(
     return dest, 0, None
 
 
+def _check_submit_lengths(
+    handler: Any,
+    *,
+    client_id: str,
+    redirect_uri: str,
+    state: str,
+    raw_scope: str,
+    challenge: str,
+    method: str,
+    resource: str,
+    request_id: str,
+) -> bool:
+    violation = consent_guard.find_authorize_length_violation(
+        client_id=client_id, redirect_uri=redirect_uri, state=state,
+        raw_scope=raw_scope, challenge=challenge, method=method,
+        resource=resource, request_id=request_id,
+    )
+    if violation is None:
+        return True
+    field_name, actual_len, max_cap = violation
+    security._send_json(handler, 400, {
+        "error": "invalid_request",
+        "error_description": (
+            f"authorization parameter '{field_name}' length ({actual_len}) "
+            f"exceeds maximum cap of {max_cap} characters"
+        ),
+    })
+    return False
+
+
 def handle_authorize_submit(
     handler: Any,
     req_origin: Optional[origin_mod._RequestOrigin] = None,
@@ -263,6 +302,12 @@ def handle_authorize_submit(
     challenge, method, resource = (
         g("code_challenge"), g("code_challenge_method") or "S256", g("resource")
     )
+    if not _check_submit_lengths(
+        handler, client_id=client_id, redirect_uri=redirect_uri, state=state,
+        raw_scope=g("scope"), challenge=challenge, method=method,
+        resource=resource, request_id=request_id,
+    ):
+        return
     route = routing._resolve_target_resource(resource, origin=resolved)
     if route is None and resolved is not None and resolved.is_loopback and resource:
         route = routing._resolve_target_resource(resource, origin=None)

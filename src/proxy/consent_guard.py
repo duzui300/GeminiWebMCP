@@ -20,6 +20,7 @@ _MAX_CHALLENGE_LEN: int = 256
 _MAX_METHOD_LEN: int = 16
 _MAX_RESOURCE_LEN: int = 2048
 _MAX_RTYPE_LEN: int = 32
+_MAX_REQUEST_ID_LEN: int = 128
 
 
 def csrf_token_hash(token: Optional[str]) -> str:
@@ -27,6 +28,42 @@ def csrf_token_hash(token: Optional[str]) -> str:
     if not token:
         return ""
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def find_authorize_length_violation(
+    raw_query: str = "",
+    *,
+    client_id: str,
+    redirect_uri: str,
+    state: str,
+    raw_scope: str,
+    challenge: str,
+    method: str,
+    rtype: str = "",
+    resource: str = "",
+    request_id: str = "",
+) -> Optional[Tuple[str, int, int]]:
+    """Return (field_name, actual_len, max_cap) for the first cap exceeded, else None."""
+    max_redir = int(config.get_setting("DCR_MAX_REDIRECT_URI_LEN"))
+    max_query = int(config.get_setting("AUTHORIZE_MAX_QUERY_LEN", _MAX_QUERY_LEN))
+    max_state = int(config.get_setting("AUTHORIZE_MAX_STATE_LEN", _MAX_STATE_LEN))
+    if raw_query and len(raw_query) > max_query:
+        return "query", len(raw_query), max_query
+    checks = (
+        ("client_id", client_id, _MAX_CLIENT_ID_LEN),
+        ("redirect_uri", redirect_uri, max_redir),
+        ("state", state, max_state),
+        ("scope", raw_scope, _MAX_SCOPE_LEN),
+        ("code_challenge", challenge, _MAX_CHALLENGE_LEN),
+        ("code_challenge_method", method, _MAX_METHOD_LEN),
+        ("response_type", rtype, _MAX_RTYPE_LEN),
+        ("resource", resource, _MAX_RESOURCE_LEN),
+        ("request_id", request_id, _MAX_REQUEST_ID_LEN),
+    )
+    for field_name, val, cap in checks:
+        if len(val) > cap:
+            return field_name, len(val), cap
+    return None
 
 
 def validate_authorize_query_lengths(
@@ -42,22 +79,17 @@ def validate_authorize_query_lengths(
     resource: str,
 ) -> bool:
     """Enforce strict parameter length caps on GET /oauth/authorize before locking store."""
-    max_redir = int(config.get_setting("DCR_MAX_REDIRECT_URI_LEN"))
-    max_query = int(config.get_setting("AUTHORIZE_MAX_QUERY_LEN", _MAX_QUERY_LEN))
-    max_state = int(config.get_setting("AUTHORIZE_MAX_STATE_LEN", _MAX_STATE_LEN))
-    if len(raw_query) > max_query:
-        return False
-    checks = (
-        (client_id, _MAX_CLIENT_ID_LEN),
-        (redirect_uri, max_redir),
-        (state, max_state),
-        (raw_scope, _MAX_SCOPE_LEN),
-        (challenge, _MAX_CHALLENGE_LEN),
-        (method, _MAX_METHOD_LEN),
-        (rtype, _MAX_RTYPE_LEN),
-        (resource, _MAX_RESOURCE_LEN),
-    )
-    return all(len(val) <= cap for val, cap in checks)
+    return find_authorize_length_violation(
+        raw_query,
+        client_id=client_id,
+        redirect_uri=redirect_uri,
+        state=state,
+        raw_scope=raw_scope,
+        challenge=challenge,
+        method=method,
+        rtype=rtype,
+        resource=resource,
+    ) is None
 
 
 def _pending_matches_submission(
@@ -69,6 +101,7 @@ def _pending_matches_submission(
     method: str,
     norm_scope: str,
     route: Any,
+    state: Optional[str] = None,
 ) -> bool:
     if pend.get("client_id") != client_id or pend.get("redirect_uri") != redirect_uri:
         return False
@@ -82,6 +115,8 @@ def _pending_matches_submission(
     if (pend.get("code_challenge_method") or "S256") != (method or "S256"):
         return False
     if pend.get("scope") and pend.get("scope") != norm_scope:
+        return False
+    if state is not None and (pend.get("state") or "") != state:
         return False
     return True
 
@@ -128,6 +163,7 @@ def verify_pending_for_submit(
     method: str,
     norm_scope: str,
     route: Any,
+    state: Optional[str] = None,
     allow_approved: bool = False,
 ) -> Tuple[Optional[str], int, Optional[Dict[str, str]]]:
     """Verify pending request state on POST /oauth/authorize.
@@ -159,7 +195,8 @@ def verify_pending_for_submit(
         }
     if not _pending_matches_submission(
         pend, client_id=client_id, redirect_uri=redirect_uri,
-        challenge=challenge, method=method, norm_scope=norm_scope, route=route,
+        challenge=challenge, method=method, norm_scope=norm_scope,
+        route=route, state=state,
     ):
         return None, 400, {
             "error": "invalid_request",

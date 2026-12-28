@@ -18,6 +18,10 @@ from common.env import (
     parse_trusted_redirect_hosts as _parse_trusted_redirect_hosts,
     resolve_conf_dir as _common_resolve_conf_dir,
 )
+from common.envfile import (
+    resolve_public_base_domain as _resolve_public_base_domain,
+    resolve_public_host as _resolve_public_host,
+)
 
 _T = TypeVar("_T")
 _SENTINEL: Any = object()
@@ -112,6 +116,9 @@ AUTH_FAIL_DELAY: float = 0.0
 AUTHORIZE_WINDOW: int = 60
 AUTHORIZE_MAX_PER_WINDOW: int = 30
 AUTHORIZE_GLOBAL_MAX_PER_WINDOW: int = 120
+AUTHORIZE_STATUS_WINDOW: int = 60
+AUTHORIZE_STATUS_MAX_PER_WINDOW: int = 120
+AUTHORIZE_STATUS_GLOBAL_MAX_PER_WINDOW: int = 480
 AUTHORIZE_MAX_QUERY_LEN: int = 16384
 AUTHORIZE_MAX_STATE_LEN: int = 4096
 DCR_WINDOW: int = 3600
@@ -144,6 +151,7 @@ CONFIG_NAMES: Tuple[str, ...] = (
     "TRUSTED_REDIRECT_HOSTS", "OWNER_COOKIE_NAME", "OWNER_COOKIE_TTL",
     "AUTH_FAIL_WINDOW", "AUTH_FAIL_MAX", "AUTH_FAIL_GLOBAL_MAX", "AUTH_FAIL_DELAY",
     "AUTHORIZE_WINDOW", "AUTHORIZE_MAX_PER_WINDOW", "AUTHORIZE_GLOBAL_MAX_PER_WINDOW",
+    "AUTHORIZE_STATUS_WINDOW", "AUTHORIZE_STATUS_MAX_PER_WINDOW", "AUTHORIZE_STATUS_GLOBAL_MAX_PER_WINDOW",
     "AUTHORIZE_MAX_QUERY_LEN", "AUTHORIZE_MAX_STATE_LEN",
     "DCR_WINDOW", "DCR_MAX_PER_WINDOW", "DCR_GLOBAL_MAX_PER_WINDOW",
     "DCR_MAX_CLIENTS", "DCR_MAX_REDIRECT_URIS", "DCR_MAX_REDIRECT_URI_LEN",
@@ -174,12 +182,19 @@ def _parse_network_and_paths(env_map: Mapping[str, str]) -> Dict[str, Any]:
         env_map.get("MCP_REGISTRY_FILE", "").strip()
         or os.path.join(conf_dir, "mcp_servers.json")
     )
-    pub_host = (
-        env_map.get("MCP_PUBLIC_HOST", DEFAULT_PUBLIC_HOST).strip() or DEFAULT_PUBLIC_HOST
-    ).lower().rstrip(".")
+    pub_host, _ = _resolve_public_host(
+        conf_dir,
+        env=env_map,
+        env_file_values={},
+        prefer_file=True,
+        default=DEFAULT_PUBLIC_HOST,
+    )
     pub_base = f"https://{pub_host}"
-    pub_base_domain = (
-        env_map.get("MCP_PUBLIC_BASE_DOMAIN", "").strip().lower().rstrip(".")
+    pub_base_domain, _ = _resolve_public_base_domain(
+        conf_dir,
+        env=env_map,
+        env_file_values={},
+        prefer_file=True,
     )
     trust_xfh = env_map.get("MCP_TRUST_FORWARDED_HOST", "0").strip() == "1"
     agg_mode = env_map.get("MCP_AGGREGATE_MODE", "").strip().lower()
@@ -228,6 +243,9 @@ def _parse_oauth_and_limits(env_map: Mapping[str, str]) -> Dict[str, Any]:
         "AUTHORIZE_WINDOW": 60,
         "AUTHORIZE_MAX_PER_WINDOW": 30,
         "AUTHORIZE_GLOBAL_MAX_PER_WINDOW": 120,
+        "AUTHORIZE_STATUS_WINDOW": 60,
+        "AUTHORIZE_STATUS_MAX_PER_WINDOW": 120,
+        "AUTHORIZE_STATUS_GLOBAL_MAX_PER_WINDOW": 480,
         "AUTHORIZE_MAX_QUERY_LEN": _env_int(
             "MCP_AUTHORIZE_MAX_QUERY_LEN", 16384, minimum=1024, env=env_map
         ),
