@@ -7,6 +7,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+import os
 import subprocess
 import sys
 from typing import Any, Dict, List, Mapping, Optional, Tuple
@@ -39,7 +40,17 @@ from .probes import (
     http_get_local,
 )
 
-# schtasks /FO CSV reports the state column in the OS display language.
+# Locale-neutral Windows Task Scheduler TASK_STATE numeric codes (MSFT_ScheduledTask).
+_WINDOWS_PS_STATE_LABELS: Dict[int, str] = {
+    0: "Unknown",
+    1: "Disabled",
+    2: "Queued",
+    3: "Ready",
+    4: "Running",
+}
+_WINDOWS_PS_HEALTHY_CODES = frozenset({3, 4})
+
+# Fallback schtasks /FO CSV display-language state tokens (when PowerShell is unavailable).
 _WINDOWS_TASK_READY_STATES = frozenset({
     "running",
     "ready",
@@ -477,77 +488,107 @@ def check_service_manager_status(
         )
 
     if plat.startswith("win") or plat == "nt":
-        ctl = lookup("schtasks")
-        if not ctl:
-            return CheckResult(
-                id="service_manager_status",
-                status="skip",
-                message="schtasks not found on PATH; skipping Windows Scheduled Tasks check.",
-            )
-        try:
-            proc = runner(
-                [ctl, "/Query", "/FO", "CSV", "/NH"],
-                capture_output=True,
-                timeout=5,
-                check=False,
-            )
-        except (OSError, subprocess.SubprocessError) as exc:
-            return CheckResult(
-                id="service_manager_status",
-                status="skip",
-                message=f"Could not query Windows Scheduled Tasks: {exc}.",
-            )
-        if proc.returncode != 0:
-            return CheckResult(
-                id="service_manager_status",
-                status="skip",
-                message=f"`schtasks /Query` exited with code {proc.returncode}; skipping task check.",
-            )
-        schtasks_out = _decode_process_output(getattr(proc, "stdout", None))
-        task_set = set(_WINDOWS_SCHTASKS_NAMES)
-        found_tasks: Dict[str, str] = {}
-        reader = csv.reader(io.StringIO(schtasks_out))
-        for row in reader:
-            if len(row) < 3:
-                continue
-            tname = row[0].strip().lstrip("\\")
-            if tname in task_set:
-                found_tasks[tname] = row[2].strip()
-        if not found_tasks:
-            return CheckResult(
-                id="service_manager_status",
-                status="skip",
-                message="No GeminiWebMCP Windows Scheduled Tasks found.",
-            )
-        healthy_tasks: List[str] = []
-        warn_tasks: List[str] = []
-        for tname in _WINDOWS_SCHTASKS_NAMES:
-            if tname not in found_tasks:
-                continue
-            tstatus = found_tasks[tname]
-            if tstatus.strip().lower() in _WINDOWS_TASK_READY_STATES:
-                healthy_tasks.append(f"{tname} ({tstatus})")
-            else:
-                warn_tasks.append(f"{tname} ({tstatus})")
-        if warn_tasks:
-            return CheckResult(
-                id="service_manager_status",
-                status="warn",
-                message=(
-                    f"Windows Scheduled Tasks: {len(healthy_tasks)}/{len(found_tasks)} ready/running; "
-                    f"issues: {', '.join(warn_tasks)}."
-                ),
-                remediation="Inspect Task Scheduler or run `schtasks /Query /TN DesktopCommanderBridge`.",
-            )
-        return CheckResult(
-            id="service_manager_status",
-            status="pass",
-            message=f"All {len(found_tasks)} Windows Scheduled Task(s) healthy ({', '.join(healthy_tasks)}).",
-        )
+        return _check_windows_scheduled_tasks(lookup=lookup, runner=runner)
 
     return CheckResult(
         id="service_manager_status",
         status="skip",
         message=f"Unsupported platform {plat!r} for OS service manager check.",
     )
+
+
+def _is_powershell_exe(path: Optional[str]) -> bool:
+    return bool(path) and os.path.basename(str(path).replace("\\", "/")).lower().startswith(("powershell", "pwsh"))
+
+
+def _format_windows_tasks_result(found_tasks: Mapping[str, Tuple[str, bool]]) -> CheckResult:
+    if not found_tasks:
+        return CheckResult(id="service_manager_status", status="skip", message="No GeminiWebMCP Windows Scheduled Tasks found.")
+    healthy = [f"{t} ({found_tasks[t][0]})" for t in _WINDOWS_SCHTASKS_NAMES if t in found_tasks and found_tasks[t][1]]
+    warned = [f"{t} ({found_tasks[t][0]})" for t in _WINDOWS_SCHTASKS_NAMES if t in found_tasks and not found_tasks[t][1]]
+    if warned:
+        return CheckResult(
+            id="service_manager_status",
+            status="warn",
+            message=f"Windows Scheduled Tasks: {len(healthy)}/{len(found_tasks)} ready/running; issues: {', '.join(warned)}.",
+            remediation="Inspect Task Scheduler or run `Get-ScheduledTask -TaskName DesktopCommanderBridge,McpAuthProxy,McpAdminGui`.",
+        )
+    return CheckResult(
+        id="service_manager_status",
+        status="pass",
+        message=f"All {len(found_tasks)} Windows Scheduled Task(s) healthy ({', '.join(healthy)}).",
+    )
+
+
+def _query_windows_tasks_powershell(ps_exe: str, runner: Any) -> Optional[Dict[str, Tuple[str, bool]]]:
+    """Query only GeminiWebMCP scheduled tasks via locale-neutral PowerShell state codes."""
+    names_arg = ",".join(f"'{n}'" for n in _WINDOWS_SCHTASKS_NAMES)
+    ps_cmd = (
+        f"Get-ScheduledTask -TaskName {names_arg} -ErrorAction SilentlyContinue | "
+        "Select-Object TaskName,@{N='State';E={[int]$_.State}} | ConvertTo-Json -Compress"
+    )
+    try:
+        proc = runner([ps_exe, "-NoProfile", "-NonInteractive", "-Command", ps_cmd], capture_output=True, timeout=5, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if getattr(proc, "returncode", 1) != 0:
+        return None
+    raw = _decode_process_output(getattr(proc, "stdout", None)).strip()
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return None
+    items = [parsed] if isinstance(parsed, dict) else (parsed if isinstance(parsed, list) else None)
+    if items is None:
+        return None
+    task_set = set(_WINDOWS_SCHTASKS_NAMES)
+    found: Dict[str, Tuple[str, bool]] = {}
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        tname = str(item.get("TaskName") or "").strip().lstrip("\\")
+        if tname not in task_set:
+            continue
+        raw_state = item.get("State")
+        if isinstance(raw_state, int) and not isinstance(raw_state, bool):
+            found[tname] = (_WINDOWS_PS_STATE_LABELS.get(raw_state, f"State={raw_state}"), raw_state in _WINDOWS_PS_HEALTHY_CODES)
+        else:
+            st_str = str(raw_state or "Unknown").strip()
+            found[tname] = (st_str, st_str.lower() in _WINDOWS_TASK_READY_STATES)
+    return found
+
+
+def _check_windows_scheduled_tasks(*, lookup: Any, runner: Any) -> CheckResult:
+    """Locale-independent Windows Scheduled Tasks check querying only GeminiWebMCP task names."""
+    ps_exe = lookup("powershell") or lookup("pwsh")
+    if _is_powershell_exe(ps_exe):
+        ps_tasks = _query_windows_tasks_powershell(str(ps_exe), runner)
+        if ps_tasks is not None:
+            return _format_windows_tasks_result(ps_tasks)
+    ctl = lookup("schtasks")
+    if not ctl:
+        return CheckResult(id="service_manager_status", status="skip", message="schtasks not found on PATH; skipping Windows Scheduled Tasks check.")
+    task_set = set(_WINDOWS_SCHTASKS_NAMES)
+    found_tasks: Dict[str, Tuple[str, bool]] = {}
+    any_ok, last_err = False, ""
+    for tname in _WINDOWS_SCHTASKS_NAMES:
+        try:
+            proc = runner([ctl, "/Query", "/TN", tname, "/FO", "CSV", "/NH"], capture_output=True, timeout=5, check=False)
+        except (OSError, subprocess.SubprocessError) as exc:
+            last_err = str(exc)
+            continue
+        if getattr(proc, "returncode", 1) != 0:
+            continue
+        any_ok = True
+        for row in csv.reader(io.StringIO(_decode_process_output(getattr(proc, "stdout", None)))):
+            if len(row) >= 3:
+                rname = row[0].strip().lstrip("\\")
+                if rname in task_set:
+                    rstatus = row[2].strip()
+                    found_tasks[rname] = (rstatus, rstatus.lower() in _WINDOWS_TASK_READY_STATES)
+    if not any_ok and last_err:
+        return CheckResult(id="service_manager_status", status="skip", message=f"Could not query Windows Scheduled Tasks: {last_err}.")
+    return _format_windows_tasks_result(found_tasks)
 

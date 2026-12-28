@@ -7,11 +7,16 @@ from __future__ import annotations
 from typing import Any, Deque, Dict, Iterable, List, Optional, Sequence, Union
 import collections
 import datetime
+import errno
 import os
 import re
 import threading
 import time
 import uuid
+
+from .win_acl import harden_windows_acl as _harden_windows_acl
+
+_O_NOFOLLOW = int(getattr(os, "O_NOFOLLOW", 0))
 
 DEFAULT_LOG_MAX_BYTES = 10 * 1024 * 1024
 DEFAULT_LOG_RING_MAX_ENTRIES = 500
@@ -58,6 +63,15 @@ _CLI_SECRET_FLAG_RE = re.compile(
 )
 
 
+def _harden_log_acl(path: str, *, is_dir: bool = False) -> None:
+    """Apply restrictive NTFS ACLs to log files/dirs on Windows (no-op on POSIX)."""
+    if os.name != "nt":
+        return
+    ok = _harden_windows_acl(path, is_dir=is_dir)
+    if not ok:
+        raise PermissionError(f"Failed to harden Windows NTFS ACL on {path}")
+
+
 class RotatingLogStream:
     """Thread-safe size-bounded log file stream (rotates 1 backup at max_bytes)."""
 
@@ -67,7 +81,10 @@ class RotatingLogStream:
         self.encoding = "utf-8"
         self._lock = threading.Lock()
         self._rotate_retry_after = 0.0
-        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        parent = os.path.dirname(self.path)
+        if parent:
+            os.makedirs(parent, mode=0o700, exist_ok=True)
+            _harden_log_acl(parent, is_dir=True)
         self._fh = self._open_append()
         try:
             self._size = os.path.getsize(self.path)
@@ -75,12 +92,34 @@ class RotatingLogStream:
             self._size = 0
 
     def _open_append(self) -> Any:
-        fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        if os.path.islink(self.path):
+            raise OSError(errno.ELOOP, f"Refusing to open symlink log file: {self.path}")
+        fd = os.open(
+            self.path,
+            os.O_WRONLY | os.O_CREAT | os.O_APPEND | _O_NOFOLLOW,
+            0o600,
+        )
+        fchmod_fn = getattr(os, "fchmod", None)
+        if callable(fchmod_fn):
+            try:
+                fchmod_fn(fd, 0o600)
+            except OSError:
+                pass
+        else:
+            try:
+                os.chmod(self.path, 0o600)
+            except OSError:
+                pass
+        fh = os.fdopen(fd, "a", encoding="utf-8", buffering=1)
         try:
-            os.chmod(self.path, 0o600)
-        except OSError:
-            pass
-        return os.fdopen(fd, "a", encoding="utf-8", buffering=1)
+            _harden_log_acl(self.path, is_dir=False)
+        except BaseException:
+            try:
+                fh.close()
+            except OSError:
+                pass
+            raise
+        return fh
 
     def _rotate_locked(self) -> None:
         try:
@@ -90,11 +129,12 @@ class RotatingLogStream:
             pass
         backup = self.path + ".1"
         rotated = False
-        try:
-            os.replace(self.path, backup)
-            rotated = True
-        except OSError:
-            rotated = False
+        if not os.path.islink(self.path) and not os.path.islink(backup):
+            try:
+                os.replace(self.path, backup)
+                rotated = True
+            except OSError:
+                rotated = False
         self._fh = self._open_append()
         if rotated:
             self._size = 0

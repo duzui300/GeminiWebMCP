@@ -173,6 +173,24 @@ def _is_path_qualified(cmd: str) -> bool:
     )
 
 
+_WINDOWS_CMD_CONTROL_CHARS = frozenset("\x00\r\n")
+_WINDOWS_CMD_META_CHARS = frozenset('&|<>^%!"')
+
+
+def _validate_windows_batch_arg(arg: str) -> None:
+    """Reject control characters and cmd.exe metacharacters in batch shim arguments."""
+    if any(ch in _WINDOWS_CMD_CONTROL_CHARS for ch in arg):
+        raise ValueError(
+            "Child command arguments must not contain NUL or newline characters"
+        )
+    for ch in arg:
+        if ch in _WINDOWS_CMD_META_CHARS:
+            raise ValueError(
+                f"Child command argument for Windows .cmd/.bat shim contains "
+                f"unsafe cmd.exe metacharacter {ch!r}"
+            )
+
+
 def prepare_child_argv(
     argv: List[str],
     *,
@@ -205,8 +223,7 @@ def prepare_child_argv(
 
     if resolved.lower().endswith((".cmd", ".bat")):
         for arg in out:
-            if "\x00" in arg or "\r" in arg or "\n" in arg:
-                raise ValueError("Child command arguments must not contain NUL or newline characters")
+            _validate_windows_batch_arg(arg)
         env_map = env_lookup(env)
         comspec = env_map.get("COMSPEC") or env_map.get("ComSpec") or "cmd.exe"
         return [comspec, "/d", "/c", "call", resolved] + out[1:]

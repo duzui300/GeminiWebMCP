@@ -217,13 +217,13 @@ def check_registry_validity(
             ),
             None,
         )
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         return (
             CheckResult(
                 id="registry_validity",
                 status="fail",
                 message=f"Cannot read registry file {reg_path}: {exc}",
-                remediation=f"Check file permissions on {reg_path}.",
+                remediation=f"Check file permissions and UTF-8 encoding on {reg_path}.",
             ),
             None,
         )
@@ -542,7 +542,7 @@ def check_secret_files_presence(
             issues.append(
                 f"store.json is invalid JSON at line {exc.lineno}, column {exc.colno}"
             )
-        except OSError as exc:
+        except (OSError, UnicodeDecodeError) as exc:
             issues.append(f"store.json is unreadable: {exc}")
     else:
         notes.append("store.json=absent")
