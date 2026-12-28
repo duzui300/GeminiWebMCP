@@ -315,14 +315,11 @@ class WindowsConfDirNormalizationTests(unittest.TestCase):
             self.assertEqual(res.returncode, 0, f"PowerShell check failed:\n{res.stdout}\n{res.stderr}")
             lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
             self.assertEqual(len(lines), 3)
-            self.assertEqual(
-                os.path.normcase(os.path.realpath(lines[0])),
-                os.path.normcase(os.path.realpath(os.path.join(td, "rel-conf"))),
-            )
-            self.assertEqual(
-                os.path.normcase(os.path.realpath(lines[1])),
-                os.path.normcase(os.path.realpath(os.path.join(td, "abs-conf"))),
-            )
+            resolved_td = os.path.normcase(str(pathlib.Path(td).resolve()))
+            self.assertEqual(os.path.normcase(str(pathlib.Path(lines[0]).parent.resolve())), resolved_td)
+            self.assertEqual(pathlib.Path(lines[0]).name, "rel-conf")
+            self.assertEqual(os.path.normcase(str(pathlib.Path(lines[1]).parent.resolve())), resolved_td)
+            self.assertEqual(pathlib.Path(lines[1]).name, "abs-conf")
             self.assertTrue(lines[2].endswith("tilde-conf"))
             for ln in lines:
                 self.assertFalse(ln.endswith("\\"), f"Trailing backslash not stripped: {ln!r}")
