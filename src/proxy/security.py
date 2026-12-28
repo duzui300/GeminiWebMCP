@@ -135,6 +135,10 @@ def _valid_authorize_origin(
     if not origin_hdr:
         return True
     if origin_hdr.lower() == "null":
+        # Some browsers/webviews submit same-origin forms from an opaque origin.
+        # POST approvals still require owner_code or cookie + per-request CSRF token below.
+        if str(getattr(handler, "command", "")).upper() == "POST":
+            return True
         return _log_authorize_origin_reject(handler, "null_origin", origin_hdr, resolved)
     try:
         u = urllib.parse.urlsplit(origin_hdr)
