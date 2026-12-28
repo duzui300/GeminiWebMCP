@@ -120,8 +120,8 @@ def run_coverage(pattern: str = "test_*.py") -> Tuple[bool, Dict[str, Tuple[int,
 def main(argv: List[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Zero-dependency stdlib trace coverage report for src/**/*.py")
     parser.add_argument("--pattern", default="test_*.py", help="unittest discovery filename pattern")
-    parser.add_argument("--min-coverage", type=float, default=0.0, help="Fail if overall coverage % is below this threshold")
-    parser.add_argument("--sort", choices=("path", "pct"), default="pct", help="Sort output by path or coverage %")
+    parser.add_argument("--min-coverage", type=float, default=0.0, help="Fail if overall coverage %% is below this threshold")
+    parser.add_argument("--sort", choices=("path", "pct"), default="pct", help="Sort output by path or coverage %%")
     args = parser.parse_args(argv)
 
     passed, stats = run_coverage(pattern=args.pattern)
