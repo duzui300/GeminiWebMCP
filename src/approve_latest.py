@@ -27,7 +27,7 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Collection, Dict, Mapping, Optional, Sequence
+from typing import Any, Collection, Dict, Mapping, Optional, Sequence, Tuple
 
 _SRC_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SRC_DIR not in sys.path:
@@ -242,26 +242,30 @@ def _validate_target_host(raw: str) -> str:
     return norm
 
 
-def _lookup_pending_origin_host(conf_dir: str, params: Mapping[str, str]) -> Optional[str]:
-    """Find the latest matching pending record in store.json and return its origin_host."""
+def _lookup_pending_record(
+    conf_dir: str,
+    params: Mapping[str, str],
+) -> Tuple[Optional[str], Optional[str]]:
+    """Find the latest matching pending record in store.json, returning ``(request_id, origin_host)``."""
     store_path = os.path.join(conf_dir, "store.json")
     try:
         with open(store_path, "r", encoding="utf-8") as fh:
             data = json.load(fh)
     except (FileNotFoundError, OSError, ValueError):
-        return None
+        return None, None
     if not isinstance(data, dict):
-        return None
+        return None, None
     pending = data.get("pending")
     if not isinstance(pending, dict):
-        return None
+        return None, None
     client_id = params.get("client_id", "")
     redirect_uri = params.get("redirect_uri", "")
     state = params.get("state", "")
     challenge = params.get("code_challenge", "")
     best_ts = -1.0
+    best_req_id: Optional[str] = None
     best_host: Optional[str] = None
-    for rec in pending.values():
+    for req_id, rec in pending.items():
         if not isinstance(rec, dict):
             continue
         if rec.get("status", "pending") != "pending":
@@ -280,18 +284,27 @@ def _lookup_pending_origin_host(conf_dir: str, params: Mapping[str, str]) -> Opt
                     cand_host = str(urllib.parse.urlsplit(rec_res).hostname or "").strip()
                 except ValueError:
                     cand_host = ""
-        if not cand_host:
-            continue
-        ts = float(rec.get("created_at") or 0.0)
+        try:
+            ts = float(rec.get("created_at") or 0.0)
+        except (TypeError, ValueError):
+            ts = 0.0
         if ts >= best_ts:
             best_ts = ts
-            best_host = cand_host
+            best_req_id = str(req_id).strip() or None
+            best_host = cand_host or None
+    validated_host: Optional[str] = None
     if best_host:
         try:
-            return _validate_target_host(best_host)
+            validated_host = _validate_target_host(best_host)
         except ValueError:
-            return None
-    return None
+            validated_host = None
+    return best_req_id, validated_host
+
+
+def _lookup_pending_origin_host(conf_dir: str, params: Mapping[str, str]) -> Optional[str]:
+    """Find the latest matching pending record in store.json and return its origin_host."""
+    _, host = _lookup_pending_record(conf_dir, params)
+    return host
 
 
 def _resolve_target_host(
@@ -415,7 +428,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     else:
         conf_dir = CONF
 
-    effective_env, _parsed_env = _load_merged_env(conf_dir)
+    try:
+        effective_env, _parsed_env = _load_merged_env(conf_dir)
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        return _emit_result(args.json, ok=False, error=f"failed to load env file: {exc}")
 
     if args.log_file is not None:
         log_file = args.log_file
@@ -467,7 +483,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except SystemExit as exc:
         msg = str(exc) if exc.code not in (None, 0) else "failed to load proxy log"
         return _emit_result(args.json, ok=False, error=msg)
-    except (FileNotFoundError, OSError) as exc:
+    except (FileNotFoundError, OSError, UnicodeDecodeError, subprocess.SubprocessError) as exc:
         return _emit_result(args.json, ok=False, error=f"failed to read proxy log: {exc}")
 
     params = extract_latest_authorize_params(out, trusted_hosts=trusted_hosts)
@@ -483,7 +499,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     try:
         with open(owner_code_path, "r", encoding="utf-8") as f:
             owner_code = f.read().strip()
-    except (FileNotFoundError, OSError) as exc:
+    except (FileNotFoundError, OSError, UnicodeDecodeError) as exc:
         return _emit_result(
             args.json,
             ok=False,
@@ -498,16 +514,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             error=f"owner_code file is empty ({owner_code_path})",
         )
 
+    pending_request_id, pending_origin_host = _lookup_pending_record(conf_dir, params)
     try:
         target_host = _resolve_target_host(
             params,
             target_host_override=args.target_host,
-            conf_dir=conf_dir,
-        )
+            conf_dir=None,
+        ) or pending_origin_host
     except ValueError as exc:
         return _emit_result(args.json, ok=False, client_id=client_id, error=str(exc))
 
     post_params = dict(params)
+    if pending_request_id and not post_params.get("request_id"):
+        post_params["request_id"] = pending_request_id
     post_params["owner_code"] = owner_code
     data = urllib.parse.urlencode(post_params).encode()
     opener = _build_local_opener()
