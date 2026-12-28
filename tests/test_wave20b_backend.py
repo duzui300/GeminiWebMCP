@@ -256,7 +256,31 @@ class Fix01RuntimeEnvAndAggregateModeTests(unittest.TestCase):
                     os.environ["MCP_AGGREGATE_MODE"] = old_mode
 
     def test_live_admin_server_settings_update_overrides_env_file_startup_snapshot(self) -> None:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
         from common.envfile import bootstrap_runtime_env
+
+        class _StubUpstreamHandler(BaseHTTPRequestHandler):
+            def _reply(self) -> None:
+                body = json.dumps(
+                    {"ok": True, "pending": [], "clients": [], "tokens": []}
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self) -> None:  # noqa: N802
+                self._reply()
+
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length") or "0")
+                if length > 0:
+                    self.rfile.read(length)
+                self._reply()
+
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
 
         with tempfile.TemporaryDirectory() as td:
             cfg = Path(td)
@@ -276,17 +300,26 @@ class Fix01RuntimeEnvAndAggregateModeTests(unittest.TestCase):
                 env_keys=("MCP_CONF_DIR", "MCP_PROXY_CONF"),
                 bind_admin_key=True,
             )
+            stub = ThreadingHTTPServer(("127.0.0.1", 0), _StubUpstreamHandler)
+            stub_port = stub.server_address[1]
+            stub_thread = threading.Thread(
+                target=stub.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+            )
+            stub_thread.start()
             srv = AdminServer(
                 ("127.0.0.1", 0),
                 conf_dir=str(cfg),
                 registry_path=str(reg_path),
-                bridge_port=1,
-                proxy_port=1,
+                bridge_port=stub_port,
+                proxy_port=stub_port,
                 env=snapshot,
             )
             port = srv.server_address[1]
-            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t = threading.Thread(
+                target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+            )
             t.start()
+            conn: Optional[http.client.HTTPConnection] = None
             try:
                 conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
                 origin = f"http://127.0.0.1:{port}"
@@ -357,10 +390,13 @@ class Fix01RuntimeEnvAndAggregateModeTests(unittest.TestCase):
                 self.assertEqual(ov_data["effective_aggregate_mode"], "aggregated")
                 self.assertEqual(ov_data["aggregate_mode_source"], "registry")
                 self.assertTrue(ov_data["aggregate_active"])
-                conn.close()
             finally:
+                if conn is not None:
+                    conn.close()
                 srv.shutdown()
                 srv.server_close()
+                stub.shutdown()
+                stub.server_close()
                 if old_host is not None:
                     os.environ["MCP_PUBLIC_HOST"] = old_host
                 if old_mode is not None:
