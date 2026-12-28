@@ -244,6 +244,22 @@ class LogEntryDict(TypedDict, total=False):
     epoch: str
 
 
+class WorkerStatsDict(TypedDict):
+    slot: int
+    pid: Optional[int]
+    alive: bool
+    initialized: bool
+    in_flight: int
+    active_streams: int
+    pending_inits: int
+    last_rpc_age_s: Optional[float]
+    server_info: Optional[Dict[str, Any]]
+    protocol_version: Optional[str]
+    total_requests: int
+    restarts: int
+    reaps: int
+
+
 # ---------------------------------------------------------------------------
 # Structural Protocols
 # ---------------------------------------------------------------------------
@@ -271,6 +287,116 @@ class HttpBodyHandlerProtocol(Protocol):
     headers: Any
     rfile: Any
     close_connection: bool
+
+
+class BridgeHandlerProtocol(Protocol):
+    headers: Any
+    rfile: Any
+    wfile: Any
+    close_connection: bool
+    server: Any
+    path: str
+    command: str
+
+    def _cfg(self, facade_name: str, field_name: str) -> Any: ...
+    def _send_json(
+        self,
+        status: int,
+        obj: Any,
+        extra_headers: Optional[Dict[str, str]] = None,
+    ) -> None: ...
+    def _send_mcp_payload(
+        self,
+        obj: Any,
+        extra_headers: Optional[Dict[str, str]] = None,
+    ) -> None: ...
+    def _read_body(self) -> Tuple[Optional[bytes], int]: ...
+    def _client_id_header(self) -> Optional[str]: ...
+    def send_response(self, code: int, message: Optional[str] = None) -> None: ...
+    def send_header(self, keyword: str, value: str) -> None: ...
+    def end_headers(self) -> None: ...
+
+
+class ProxyHandlerProtocol(Protocol):
+    headers: Any
+    rfile: Any
+    wfile: Any
+    close_connection: bool
+    server: Any
+    path: str
+    command: str
+    client_address: Tuple[Any, ...]
+
+    def address_string(self) -> str: ...
+    def send_response(self, code: int, message: Optional[str] = None) -> None: ...
+    def send_header(self, keyword: str, value: str) -> None: ...
+    def end_headers(self) -> None: ...
+    def log_error(self, format: str, *args: Any) -> None: ...
+    def _body(self, max_bytes: Optional[int] = None) -> Tuple[Optional[bytes], int]: ...
+    def _read_chunked(self, max_bytes: Optional[int] = None) -> Tuple[Optional[bytes], int]: ...
+    def _dcr(self) -> None: ...
+    def _authorize_form(self, parsed: Any) -> None: ...
+    def _authorize_status(self, parsed: Any) -> None: ...
+    def _authorize_submit(self) -> None: ...
+    def _token(self) -> None: ...
+    def _handle_internal(self, parsed: Any) -> None: ...
+    def _proxy_mcp(self, parsed: Any, route: Any) -> None: ...
+
+
+class AdminHandlerProtocol(Protocol):
+    headers: Any
+    rfile: Any
+    wfile: Any
+    close_connection: bool
+    request_version: str
+    command: str
+    _response_sent: bool
+    _body_consumed: bool
+
+    def send_response(self, code: int, message: Optional[str] = None) -> None: ...
+    def send_header(self, keyword: str, value: str) -> None: ...
+    def end_headers(self) -> None: ...
+    def _validate_body_framing(self) -> Tuple[Optional[int], Optional[Tuple[int, str]]]: ...
+    def _prepare_connection_for_response(self, status: int) -> None: ...
+
+
+class McpTestRequestDict(TypedDict):
+    target: str
+    server_id: str
+    mcp_path: str
+    tool_name: Optional[str]
+    confirm_tool_call: bool
+    tool_args: Dict[str, Any]
+    protocol_version: str
+    accept: str
+
+
+class McpTestStepRecord(TypedDict):
+    step: str
+    method: str
+    path: str
+    ok: bool
+    status: Optional[int]
+    latency_ms: float
+    error: Optional[str]
+    hint: Optional[str]
+    request_headers: Dict[str, str]
+    request_body: Any
+    response_headers: Dict[str, str]
+    response_body: Any
+
+
+class McpTestResultDict(TypedDict):
+    ok: bool
+    hint: Optional[str]
+    target: str
+    endpoint: str
+    server_id: str
+    protocol_version: Optional[str]
+    server_info: Any
+    tools: List[Dict[str, Any]]
+    session_cleaned: bool
+    steps: List[McpTestStepRecord]
 
 
 @runtime_checkable
@@ -306,9 +432,11 @@ class ProxyCallerProtocol(Protocol):
 
 
 __all__ = [
+    "AdminHandlerProtocol",
     "ApiErrorItem",
     "AuthConfigDict",
     "AuthConfigLike",
+    "BridgeHandlerProtocol",
     "BundleSpecDict",
     "CheckResultDict",
     "DiagnosticsReportDict",
@@ -319,12 +447,16 @@ __all__ = [
     "JsonRpcId",
     "JsonRpcMessageDict",
     "LogEntryDict",
+    "McpTestRequestDict",
+    "McpTestResultDict",
+    "McpTestStepRecord",
     "OAuthClientRecord",
     "OAuthPendingRecord",
     "OAuthStoreDict",
     "OAuthTokenRecord",
     "PoolConfigDict",
     "ProxyCallerProtocol",
+    "ProxyHandlerProtocol",
     "ReadableStream",
     "RegistryDict",
     "RegistrySnapshotLike",
@@ -336,4 +468,5 @@ __all__ = [
     "ServerSpecLike",
     "SocketLike",
     "ToolFilterDict",
+    "WorkerStatsDict",
 ]

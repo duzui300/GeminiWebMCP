@@ -6,7 +6,6 @@ import json
 import urllib.parse
 from typing import Any, Dict, Optional, Tuple
 
-import server as proxy_server
 from proxy import config as _proxy_config, store as _proxy_store
 from common.types import ProxyCallerProtocol, SanitizedOAuthStateDict
 from common.oauth_store import (
@@ -36,12 +35,11 @@ def build_sanitized_oauth_state_from_store(
 ) -> SanitizedOAuthStateDict:
     """Read store.json under store_file_lock and return sanitized OAuth state."""
     effective_refresh_ttl = (
-        int(getattr(proxy_server, "REFRESH_TTL", _proxy_config.REFRESH_TTL))
+        int(_proxy_config.get_config().refresh_ttl)
         if refresh_ttl is None
         else int(refresh_ttl)
     )
-    lock_fn = getattr(proxy_server, "store_file_lock", _proxy_store.store_file_lock)
-    with lock_fn(conf_dir):
+    with _proxy_store.store_file_lock(conf_dir):
         data = read_offline_store_locked(store_path)
     state: SanitizedOAuthStateDict = _common_build_sanitized_oauth_state(
         data,
@@ -173,8 +171,7 @@ def revoke_client(
         return status, payload
 
     try:
-        lock_fn = getattr(proxy_server, "store_file_lock", _proxy_store.store_file_lock)
-        with lock_fn(conf_dir):
+        with _proxy_store.store_file_lock(conf_dir):
             store = read_offline_store_locked(store_path)
             counts = revoke_client_in_store(store, client_id)
             if counts is None:
@@ -197,8 +194,7 @@ def _revoke_tokens_offline(
     revoke_all: bool,
     token_id_str: Optional[str],
 ) -> Tuple[int, Dict[str, Any]]:
-    lock_fn = getattr(proxy_server, "store_file_lock", _proxy_store.store_file_lock)
-    with lock_fn(conf_dir):
+    with _proxy_store.store_file_lock(conf_dir):
         store = read_offline_store_locked(store_path)
         if revoke_all:
             counts = revoke_all_tokens_in_store(store)

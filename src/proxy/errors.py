@@ -10,9 +10,10 @@ import threading
 from typing import Any, Dict, Mapping, Optional, Tuple
 
 from common.http_server import (
-    _drain_overload_socket as _common_drain_overload_socket,
+    drain_overload_socket as _common_drain_overload_socket,
     send_overload_503 as _common_send_overload_503,
 )
+from common.types import ProxyHandlerProtocol
 
 JSONRPC_INVALID_REQUEST: int = -32600
 JSONRPC_INTERNAL_ERROR: int = -32603
@@ -266,7 +267,7 @@ def route_not_found_details(reason: str, path: str) -> Tuple[str, str]:
 
 
 def send_handler_send_error_json(
-    handler: Any,
+    handler: ProxyHandlerProtocol,
     code: int,
     message: Optional[str] = None,
     explain: Optional[str] = None,

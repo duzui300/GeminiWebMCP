@@ -9,6 +9,7 @@ import json
 from typing import Any, Dict, Optional, Sequence, Tuple
 
 from common.http_body import validate_body_framing as _common_validate_body_framing
+from common.types import AdminHandlerProtocol
 
 from . import auth as admin_auth
 from .config import MAX_REQUEST_BODY_BYTES
@@ -278,7 +279,7 @@ def _enrich_admin_error(status: int, payload: Any) -> Any:
 
 
 def send_json_error(
-    handler: Any,
+    handler: AdminHandlerProtocol,
     code: int,
     message: Optional[str] = None,
     explain: Optional[str] = None,
@@ -331,7 +332,7 @@ def validate_body_framing(
     return length, err
 
 
-def prepare_connection_for_response(handler: Any, status: int) -> None:
+def prepare_connection_for_response(handler: AdminHandlerProtocol, status: int) -> None:
     """Prevent HTTP/1.1 keep-alive desync when a request body has not been consumed."""
     if getattr(handler, "_body_consumed", False):
         return
@@ -353,7 +354,7 @@ def prepare_connection_for_response(handler: Any, status: int) -> None:
             handler.close_connection = True
 
 
-def read_json_body(handler: Any) -> Tuple[Optional[Any], Optional[Tuple[int, str]]]:
+def read_json_body(handler: AdminHandlerProtocol) -> Tuple[Optional[Any], Optional[Tuple[int, str]]]:
     """Read and parse a strictly framed JSON request body from an AdminRequestHandler."""
     length, framing_err = handler._validate_body_framing()
     if framing_err is not None or length is None:
@@ -374,7 +375,7 @@ def read_json_body(handler: Any) -> Tuple[Optional[Any], Optional[Tuple[int, str
 
 
 def send_bytes_response(
-    handler: Any,
+    handler: AdminHandlerProtocol,
     status: int,
     body: bytes,
     content_type: str,

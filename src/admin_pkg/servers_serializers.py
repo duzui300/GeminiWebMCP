@@ -34,7 +34,7 @@ def parse_validation_errors(
     default_server_id: Optional[str] = None,
     default_field: str = "registry",
     default_code: str = "validation_error",
-) -> List[Dict[str, Any]]:
+) -> List[ApiErrorItem]:
     """Convert RegistryValidationError or error strings into structured error dicts."""
     if isinstance(exc_or_messages, mcp_registry.RegistryValidationError):
         raw_messages: Sequence[str] = exc_or_messages.errors
@@ -93,7 +93,7 @@ def parse_validation_errors(
             "code": code,
             "message": msg,
         })
-    return [dict(item) for item in structured]
+    return structured
 
 
 def _make_error_item(
@@ -102,7 +102,7 @@ def _make_error_item(
     *,
     server_id: Optional[str] = None,
     code: str = "validation_error",
-) -> Dict[str, Any]:
+) -> ApiErrorItem:
     return {
         "field": field,
         "server_id": server_id,

@@ -4,24 +4,24 @@ Python 3.9+ standard library only.
 """
 from __future__ import annotations
 
-import concurrent.futures
 import threading
-import time
-from typing import Set, Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Mapping, Optional, Tuple, Union
 
-from .config import BridgeConfig, _log, resolve_cfg_value
-from .multiplex_pagination import MAX_DISCOVERY_PAGES, fetch_paginated_list
-from .multiplex_routing import (
-    InFlightTracker,
-    merge_prompts_discovery,
-    merge_tools_discovery,
-    prepare_completion_dispatch,
-    resolve_prompt_owner,
-    resolve_tool_owner,
+from common.types import JsonRpcMessageDict
+
+from .config import BridgeConfig, resolve_cfg_value
+from .multiplex_discovery import (
+    fanout_list,
+    handle_completion_complete,
+    handle_prompts_get,
+    handle_prompts_list,
+    handle_resource_by_uri,
+    handle_resources_list,
+    handle_tools_call,
+    handle_tools_list,
 )
+from .multiplex_routing import InFlightTracker
 from .multiplex_sessions import MultiplexSessionManager, _ForwardingSSEQueue
-from .worker import RequestContext, extract_progress_token
-from .worker_proc import extract_cancel_request_id
 from .tool_filters import (
     BundlePoolConfig,
     RouteTarget,
@@ -33,6 +33,9 @@ from .tool_filters import (
     normalize_tool_filter,
     rewrite_and_check_tool_call,
 )
+from .worker import RequestContext, extract_progress_token
+from .worker_proc import extract_cancel_request_id
+
 
 class AggregatedRouter:
     """Fans out MCP discovery and routes namespaced tool/prompt/resource calls."""
@@ -151,7 +154,9 @@ class AggregatedRouter:
         route: RouteTarget,
         init_params: Optional[Dict[str, Any]],
     ) -> Tuple[str, Dict[str, Any]]:
-        default_proto = str(resolve_cfg_value(self._config, "DEFAULT_PROTOCOL_VERSION", "default_protocol_version"))
+        default_proto = str(
+            resolve_cfg_value(self._config, "DEFAULT_PROTOCOL_VERSION", "default_protocol_version")
+        )
         proto = (init_params or {}).get("protocolVersion") or default_proto
         sid = self._sessions.create(route.target_id, init_params, registry=self._registry)
         init_result: Dict[str, Any] = {
@@ -168,299 +173,30 @@ class AggregatedRouter:
         }
         return sid, init_result
 
-    def _fetch_server_pages(
-        self, route: RouteTarget, sid: str, srv_id: str, msg: Dict[str, Any],
-        client_id: Optional[str], deadline: float,
-    ) -> Optional[Dict[str, Any]]:
-        child = self._ensure_child(sid, srv_id)
-        if child is None:
-            return None
-        worker, child_sid = child
-        ctx = RequestContext(
-            server_id=srv_id, session_id=child_sid, client_id=client_id,
-            orig_req_id=msg.get("id"), orig_progress_token=extract_progress_token(msg),
-        )
-        req_key = self._in_flight.register(sid, msg.get("id"), srv_id, child_sid, worker)
-        try:
-            return fetch_paginated_list(
-                worker=worker, ctx=ctx, msg=msg, deadline=deadline,
-                target_id=route.target_id, srv_id=srv_id, log_fn=_log, max_pages=MAX_DISCOVERY_PAGES,
-            )
-        finally:
-            self._in_flight.unregister(req_key, srv_id, child_sid, worker)
-
     def _fanout_list(
         self,
         route: RouteTarget,
         sid: str,
-        msg: Dict[str, Any],
+        msg: Mapping[str, Any],
         client_id: Optional[str],
     ) -> Dict[str, Dict[str, Any]]:
-        timeout = self._discovery_timeout()
-        deadline = time.monotonic() + timeout
-        results: Dict[str, Dict[str, Any]] = {}
-        server_ids = route.server_ids
-        if not server_ids:
-            return results
-
-        def _query_one(srv_id: str) -> Tuple[str, Optional[Dict[str, Any]]]:
-            try:
-                return srv_id, self._fetch_server_pages(route, sid, srv_id, msg, client_id, deadline)
-            except Exception as e:
-                _log(f"mcp[{route.target_id}] fanout {msg.get('method')} failed on {srv_id}: {e}", level="WARNING")
-                return srv_id, None
-
-        max_workers = max(1, min(len(server_ids), 8))
-        pool = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers)
-        try:
-            futs = {pool.submit(_query_one, s): s for s in server_ids}
-            wait_sec = max(0.1, deadline - time.monotonic()) + 0.5
-            done, not_done = concurrent.futures.wait(futs.keys(), timeout=wait_sec)
-            for fut in done:
-                srv_id, resp = fut.result()
-                if isinstance(resp, dict) and "result" in resp:
-                    results[srv_id] = resp
-            for fut in not_done:
-                fut.cancel()
-                _log(
-                    f"mcp[{route.target_id}] fanout {msg.get('method')} timed out on {futs[fut]}",
-                    level="WARNING",
-                )
-        finally:
-            pool.shutdown(wait=False)
-        return results
-
-    def _warn_prefix_collisions(self, route: RouteTarget) -> None:
-        by_prefix: Dict[str, List[str]] = {}
-        for srv_id in route.server_ids:
-            pref = self._effective_tool_prefix(route, srv_id)
-            by_prefix.setdefault(pref, []).append(srv_id)
-        for pref, members in by_prefix.items():
-            if len(members) > 1:
-                _log(
-                    f"mcp[{route.target_id}] tool prefix collision {pref!r} shared by {members}",
-                    level="WARNING",
-                )
-
-    def _handle_tools_list(
-        self,
-        route: RouteTarget,
-        sid: str,
-        msg: Dict[str, Any],
-        client_id: Optional[str],
-    ) -> Dict[str, Any]:
-        self._warn_prefix_collisions(route)
-        per_srv = self._fanout_list(route, sid, msg, client_id)
-        merged_tools, owners = merge_tools_discovery(
-            route, per_srv, self._effective_filter, self._effective_tool_prefix
-        )
-        self._sessions.record_tool_owners(sid, owners)
-        return {"jsonrpc": "2.0", "id": msg["id"], "result": {"tools": merged_tools}}
-
-    def _resolve_tool_owner(
-        self,
-        route: RouteTarget,
-        tool_name: str,
-        *,
-        sid: Optional[str] = None,
-    ) -> Tuple[Optional[Tuple[str, str, Optional[ToolFilter]]], Optional[str]]:
-        return resolve_tool_owner(
-            route,
-            tool_name,
-            sid=sid,
-            sessions=self._sessions,
-            effective_prefix=self._effective_tool_prefix,
-            effective_filter=self._effective_filter,
-        )
-
-    def _handle_tools_call(
-        self,
-        route: RouteTarget,
-        sid: str,
-        msg: Dict[str, Any],
-        client_id: Optional[str],
-    ) -> Dict[str, Any]:
-        params = msg.get("params")
-        raw_name = params.get("name") if isinstance(params, dict) else None
-        if not isinstance(raw_name, str) or not raw_name:
-            return {
-                "jsonrpc": "2.0",
-                "id": msg["id"],
-                "error": {"code": -32602, "message": "Invalid params: missing tool name"},
-            }
-        owner, err_msg = self._resolve_tool_owner(route, raw_name, sid=sid)
-        if owner is None:
-            return {
-                "jsonrpc": "2.0",
-                "id": msg["id"],
-                "error": {"code": -32602, "message": err_msg or f"Unknown or unpermitted tool {raw_name!r}"},
-            }
-        srv_id, upstream_name, filt = owner
-        if not is_tool_allowed(upstream_name, filt):
-            return {
-                "jsonrpc": "2.0",
-                "id": msg["id"],
-                "error": {"code": -32602, "message": f"Tool {raw_name!r} is not permitted"},
-            }
-        new_params = dict(params) if isinstance(params, dict) else {}
-        new_params["name"] = upstream_name
-        sub_msg = dict(msg)
-        sub_msg["params"] = new_params
-        return self._dispatch_to_server(srv_id, sid, sub_msg, client_id)
-
-    def _handle_resources_list(
-        self,
-        route: RouteTarget,
-        sid: str,
-        msg: Dict[str, Any],
-        client_id: Optional[str],
-        *,
-        key: str,
-    ) -> Dict[str, Any]:
-        per_srv = self._fanout_list(route, sid, msg, client_id)
-        merged: List[Any] = []
-        for srv_id in route.server_ids:
-            resp = per_srv.get(srv_id)
-            if resp is None:
-                continue
-            items = (resp.get("result") or {}).get(key) or []
-            if key == "resourceTemplates":
-                tpls = [
-                    it["uriTemplate"]
-                    for it in items
-                    if isinstance(it, dict) and isinstance(it.get("uriTemplate"), str)
-                ]
-                if tpls:
-                    self._sessions.record_resource_templates(sid, tpls, srv_id)
-            else:
-                uris = [it["uri"] for it in items if isinstance(it, dict) and isinstance(it.get("uri"), str)]
-                if uris:
-                    self._sessions.record_resource_routes(sid, uris, srv_id)
-            merged.extend(items)
-        return {"jsonrpc": "2.0", "id": msg["id"], "result": {key: merged}}
-
-    def _lookup_resource_owner(self, route: RouteTarget, sid: str, uri: str) -> Optional[str]:
-        srv_id = self._sessions.lookup_resource_route(sid, uri)
-        if srv_id is not None and srv_id in route.server_ids:
-            return srv_id
-        return self._sessions.lookup_resource_template_route(
-            sid, uri, allowed_servers=route.server_ids
-        )
-
-    def _resolve_resource_owner(
-        self,
-        route: RouteTarget,
-        sid: str,
-        uri: str,
-        client_id: Optional[str],
-    ) -> Optional[str]:
-        srv_id = self._lookup_resource_owner(route, sid, uri)
-        if srv_id is None:
-            self._handle_resources_list(
-                route, sid,
-                {"jsonrpc": "2.0", "id": "res-discover", "method": "resources/list", "params": {}},
-                client_id, key="resources",
-            )
-            srv_id = self._lookup_resource_owner(route, sid, uri)
-        if srv_id is None:
-            self._handle_resources_list(
-                route, sid,
-                {"jsonrpc": "2.0", "id": "res-tpl-discover", "method": "resources/templates/list", "params": {}},
-                client_id, key="resourceTemplates",
-            )
-            srv_id = self._lookup_resource_owner(route, sid, uri)
-        return srv_id
-
-    def _handle_resource_by_uri(
-        self,
-        route: RouteTarget,
-        sid: str,
-        msg: Dict[str, Any],
-        client_id: Optional[str],
-    ) -> Dict[str, Any]:
-        params = msg.get("params")
-        uri = params.get("uri") if isinstance(params, dict) else None
-        if not isinstance(uri, str) or not uri:
-            return {
-                "jsonrpc": "2.0",
-                "id": msg["id"],
-                "error": {"code": -32602, "message": "Invalid params: missing resource uri"},
-            }
-        srv_id = self._resolve_resource_owner(route, sid, uri, client_id)
-        if srv_id is None:
-            return {
-                "jsonrpc": "2.0",
-                "id": msg["id"],
-                "error": {"code": -32602, "message": f"Unknown resource uri {uri!r}"},
-            }
-        return self._dispatch_to_server(srv_id, sid, msg, client_id)
-
-    def _handle_completion_complete(
-        self,
-        route: RouteTarget,
-        sid: str,
-        msg: Dict[str, Any],
-        client_id: Optional[str],
-    ) -> Dict[str, Any]:
-        srv_id, sub_msg, err_resp = prepare_completion_dispatch(
+        return fanout_list(
             route,
             sid,
             msg,
-            sessions=self._sessions,
-            sep=self._registry.tool_separator(),
-            resolve_resource_owner=lambda r, s, u: self._resolve_resource_owner(r, s, u, client_id),
+            client_id,
+            timeout=self._discovery_timeout(),
+            ensure_child=self._ensure_child,
+            in_flight=self._in_flight,
         )
-        if err_resp is not None or srv_id is None or sub_msg is None:
-            assert err_resp is not None
-            return err_resp
-        return self._dispatch_to_server(srv_id, sid, sub_msg, client_id)
-
-    def _handle_prompts_list(
-        self,
-        route: RouteTarget,
-        sid: str,
-        msg: Dict[str, Any],
-        client_id: Optional[str],
-    ) -> Dict[str, Any]:
-        sep = self._registry.tool_separator()
-        per_srv = self._fanout_list(route, sid, msg, client_id)
-        merged, owners = merge_prompts_discovery(route, per_srv, sep)
-        self._sessions.record_prompt_owners(sid, owners)
-        return {"jsonrpc": "2.0", "id": msg["id"], "result": {"prompts": merged}}
-
-    def _handle_prompts_get(
-        self,
-        route: RouteTarget,
-        sid: str,
-        msg: Dict[str, Any],
-        client_id: Optional[str],
-    ) -> Dict[str, Any]:
-        sep = self._registry.tool_separator()
-        params = msg.get("params")
-        raw_name = params.get("name") if isinstance(params, dict) else None
-        if not isinstance(raw_name, str) or not raw_name:
-            return {
-                "jsonrpc": "2.0",
-                "id": msg["id"],
-                "error": {"code": -32602, "message": "Invalid params: missing prompt name"},
-            }
-        owner = resolve_prompt_owner(route, raw_name, sid=sid, sessions=self._sessions, sep=sep)
-        if owner is None:
-            return {"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32602, "message": f"Unknown prompt {raw_name!r}"}}
-        srv_id, orig_name = owner
-        new_params = dict(params) if isinstance(params, dict) else {}
-        new_params["name"] = orig_name
-        sub_msg = dict(msg)
-        sub_msg["params"] = new_params
-        return self._dispatch_to_server(srv_id, sid, sub_msg, client_id)
 
     def _dispatch_to_server(
         self,
         srv_id: str,
         virtual_sid: str,
-        msg: Dict[str, Any],
+        msg: Union[JsonRpcMessageDict, Mapping[str, Any]],
         client_id: Optional[str],
-    ) -> Dict[str, Any]:
+    ) -> JsonRpcMessageDict:
         try:
             child = self._ensure_child(virtual_sid, srv_id)
             if child is None:
@@ -479,7 +215,7 @@ class AggregatedRouter:
             )
             req_key = self._in_flight.register(virtual_sid, msg.get("id"), srv_id, child_sid, worker)
             try:
-                resp: Dict[str, Any] = worker.request(msg, context=ctx)
+                resp: JsonRpcMessageDict = worker.request(msg, context=ctx)
                 return resp
             finally:
                 self._in_flight.unregister(req_key, srv_id, child_sid, worker)
@@ -494,7 +230,7 @@ class AggregatedRouter:
         self,
         route: RouteTarget,
         sid: str,
-        msg: Dict[str, Any],
+        msg: Mapping[str, Any],
         client_id: Optional[str],
     ) -> None:
         method = msg.get("method")
@@ -514,13 +250,60 @@ class AggregatedRouter:
                     ctx = RequestContext(server_id=srv_id, session_id=binding[0], client_id=client_id)
                     entry[0].worker(binding[1]).notify(msg, context=ctx)
 
+    def _dispatch_method(
+        self,
+        method: str,
+        route: RouteTarget,
+        sid: str,
+        msg: Union[JsonRpcMessageDict, Mapping[str, Any]],
+        client_id: Optional[str],
+    ) -> JsonRpcMessageDict:
+        if method == "tools/list":
+            return handle_tools_list(
+                route, sid, msg, client_id, sessions=self._sessions,
+                effective_filter=self._effective_filter, effective_prefix=self._effective_tool_prefix,
+                fanout=self._fanout_list,
+            )
+        if method == "tools/call":
+            return handle_tools_call(
+                route, sid, msg, client_id, sessions=self._sessions,
+                effective_filter=self._effective_filter, effective_prefix=self._effective_tool_prefix,
+                dispatch_to_server=self._dispatch_to_server,
+            )
+        if method in ("resources/list", "resources/templates/list"):
+            key = "resources" if method == "resources/list" else "resourceTemplates"
+            return handle_resources_list(route, sid, msg, client_id, key=key, sessions=self._sessions, fanout=self._fanout_list)
+        if method in ("resources/read", "resources/subscribe", "resources/unsubscribe"):
+            return handle_resource_by_uri(
+                route, sid, msg, client_id, sessions=self._sessions,
+                fanout=self._fanout_list, dispatch_to_server=self._dispatch_to_server,
+            )
+        if method == "prompts/list":
+            return handle_prompts_list(
+                route, sid, msg, client_id, sessions=self._sessions,
+                sep=self._registry.tool_separator(), fanout=self._fanout_list,
+            )
+        if method == "prompts/get":
+            return handle_prompts_get(
+                route, sid, msg, client_id, sessions=self._sessions,
+                sep=self._registry.tool_separator(), dispatch_to_server=self._dispatch_to_server,
+            )
+        if method == "completion/complete":
+            return handle_completion_complete(
+                route, sid, msg, client_id, sessions=self._sessions, sep=self._registry.tool_separator(),
+                fanout=self._fanout_list, dispatch_to_server=self._dispatch_to_server,
+            )
+        fallback = self._registry.default_server
+        target_srv = fallback if fallback in route.server_ids else route.server_ids[0]
+        return self._dispatch_to_server(target_srv, sid, msg, client_id)
+
     def dispatch_one(
         self,
         route: RouteTarget,
         sid: str,
-        msg: Dict[str, Any],
+        msg: Union[JsonRpcMessageDict, Mapping[str, Any]],
         client_id: Optional[str] = None,
-    ) -> Optional[Dict[str, Any]]:
+    ) -> Optional[JsonRpcMessageDict]:
         """Dispatch a single JSON-RPC message on an aggregated or bundle route."""
         method = msg.get("method")
         if "id" not in msg:
@@ -546,25 +329,7 @@ class AggregatedRouter:
                     },
                 },
             }
-        if method == "tools/list":
-            return self._handle_tools_list(route, sid, msg, client_id)
-        if method == "tools/call":
-            return self._handle_tools_call(route, sid, msg, client_id)
-        if method == "resources/list":
-            return self._handle_resources_list(route, sid, msg, client_id, key="resources")
-        if method == "resources/templates/list":
-            return self._handle_resources_list(route, sid, msg, client_id, key="resourceTemplates")
-        if method in ("resources/read", "resources/subscribe", "resources/unsubscribe"):
-            return self._handle_resource_by_uri(route, sid, msg, client_id)
-        if method == "prompts/list":
-            return self._handle_prompts_list(route, sid, msg, client_id)
-        if method == "prompts/get":
-            return self._handle_prompts_get(route, sid, msg, client_id)
-        if method == "completion/complete":
-            return self._handle_completion_complete(route, sid, msg, client_id)
-        fallback = self._registry.default_server
-        target_srv = fallback if fallback in route.server_ids else route.server_ids[0]
-        return self._dispatch_to_server(target_srv, sid, msg, client_id)
+        return self._dispatch_method(method, route, sid, msg, client_id)
 
 
 __all__ = [

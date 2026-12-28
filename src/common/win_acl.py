@@ -113,7 +113,7 @@ def _whoami_executable() -> str:
     return os.path.join(sys_root, "System32", "whoami.exe")
 
 
-def _decode_process_output(value: Any) -> str:
+def decode_process_output(value: Any) -> str:
     """Decode console-tool output safely regardless of Python UTF-8 mode.
 
     Windows launchers set ``PYTHONUTF8=1``, which makes ``subprocess.run(text=True)``
@@ -136,6 +136,9 @@ def _decode_process_output(value: Any) -> str:
                 continue
         return data.decode(native, errors="replace")
     return str(value)
+
+
+_decode_process_output = decode_process_output
 
 
 def _parse_whoami_user_csv(output: str) -> Tuple[Optional[str], Optional[str]]:

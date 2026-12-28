@@ -9,6 +9,8 @@ import queue
 import time
 from typing import Any, Dict, Optional, Tuple
 
+from common.types import BridgeHandlerProtocol
+
 from .config import _log, format_mcp_log_summary
 from .multiplex import RouteTarget
 from .sessions import SessionManager, _SSEStream
@@ -161,7 +163,7 @@ def accept_wants_sse(accept_header: str) -> bool:
     return best_json == 0.0 or q_sse > best_json
 
 
-def stream_sse_events(handler: Any, sid: str, q: _SSEStream) -> None:
+def stream_sse_events(handler: BridgeHandlerProtocol, sid: str, q: _SSEStream) -> None:
     handler.send_response(200)
     handler.send_header("Content-Type", "text/event-stream")
     handler.send_header("Cache-Control", "no-cache")
@@ -187,7 +189,7 @@ def stream_sse_events(handler: Any, sid: str, q: _SSEStream) -> None:
         handler.wfile.flush()
 
 
-def handle_multiplex_sse(handler: Any, route: RouteTarget) -> None:
+def handle_multiplex_sse(handler: BridgeHandlerProtocol, route: RouteTarget) -> None:
     sid = (handler.headers.get("Mcp-Session-Id") or "").strip()
     if not sid:
         handler._send_json(400, {
@@ -219,7 +221,7 @@ def handle_multiplex_sse(handler: Any, route: RouteTarget) -> None:
             })
             return
         _log(format_mcp_log_summary(route.target_id, event="sse_open", worker="mux", sid=sid))
-        handler._stream_sse_events(sid, q)
+        stream_sse_events(handler, sid, q)
     except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
         pass
     finally:
@@ -231,7 +233,7 @@ def handle_multiplex_sse(handler: Any, route: RouteTarget) -> None:
         ))
 
 
-def handle_mcp_sse(handler: Any, route: RouteTarget) -> None:
+def handle_mcp_sse(handler: BridgeHandlerProtocol, route: RouteTarget) -> None:
     if route.kind == "bundle_empty":
         handler._send_json(503, {
             "jsonrpc": "2.0", "id": None,
@@ -239,7 +241,7 @@ def handle_mcp_sse(handler: Any, route: RouteTarget) -> None:
         })
         return
     if route.kind in ("aggregate", "bundle"):
-        handler._handle_multiplex_sse(route)
+        handle_multiplex_sse(handler, route)
         return
     target_id = route.target_id
     sid = (handler.headers.get("Mcp-Session-Id") or "").strip()
@@ -271,11 +273,11 @@ def handle_mcp_sse(handler: Any, route: RouteTarget) -> None:
             extra_headers={"Retry-After": "5"},
         )
         return
-    handler._run_direct_sse_stream(target_id, sid, pool.worker(worker_id), sessions)
+    run_direct_sse_stream(handler, target_id, sid, pool.worker(worker_id), sessions)
 
 
 def run_direct_sse_stream(
-    handler: Any,
+    handler: BridgeHandlerProtocol,
     target_id: str,
     sid: str,
     worker: MCPChildWorker,
@@ -294,7 +296,7 @@ def run_direct_sse_stream(
             })
             return
         _log(format_mcp_log_summary(target_id, event="sse_open", worker=worker.slot_id, sid=sid))
-        handler._stream_sse_events(sid, q)
+        stream_sse_events(handler, sid, q)
     except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
         pass
     finally:

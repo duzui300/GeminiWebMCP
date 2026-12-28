@@ -71,7 +71,7 @@ def _build_inprocess_local_getter(
     ) -> Tuple[Optional[int], bytes, Optional[str]]:
         if url in self_health_urls:
             return 200, b'{"ok":true,"status":"ok","service":"admin"}', None
-        return doctor_mod._call_local_http_get(delegate, url, timeout, headers=headers)
+        return doctor_mod.call_local_http_get(delegate, url, timeout, headers=headers)
 
     return _local_get
 

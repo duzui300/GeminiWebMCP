@@ -1,6 +1,10 @@
 """Modular read-only cross-OS diagnostics package (Python 3.9+ stdlib only)."""
 from __future__ import annotations
 
+from common.env import DEFAULT_CONF_DIR as DEFAULT_CONF_DIR
+from common.files import read_single_line_file as _read_first_line
+from common.net import is_loopback_host as is_loopback_host
+
 from .checks_config import (
     check_bridge_token_alignment,
     check_config_parity,
@@ -40,7 +44,6 @@ from .metadata import (
     DEFAULT_BRIDGE_HOST,
     DEFAULT_BRIDGE_PATH,
     DEFAULT_BRIDGE_PORT,
-    DEFAULT_CONF_DIR,
     DEFAULT_LOCAL_TIMEOUT,
     DEFAULT_PROXY_HOST,
     DEFAULT_PROXY_PORT,
@@ -64,13 +67,12 @@ from .probes import (
     _http_get_remote,
     _parse_env_file,
     _read_env_file_secret_value,
-    _read_first_line,
     _resolve_conf_dir,
     _resolve_public_base_domain,
     _resolve_public_host,
+    call_local_http_get,
     http_get_local,
     http_get_remote,
-    is_loopback_host,
     redact_text,
 )
 from .runner import format_human_report, run_diagnostics
@@ -111,6 +113,7 @@ __all__ = [
     "_resolve_conf_dir",
     "_resolve_public_base_domain",
     "_resolve_public_host",
+    "call_local_http_get",
     "check_admin_health",
     "check_bridge_health",
     "check_bridge_token_alignment",

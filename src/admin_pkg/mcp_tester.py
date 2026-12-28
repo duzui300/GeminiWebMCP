@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import json
 import time
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import registry as mcp_registry
+from common.types import McpTestRequestDict, McpTestResultDict, McpTestStepRecord
 from .rpc_client import (
     MCP_TEST_STEP_TIMEOUT,
     LoopbackRequestFn,
@@ -20,7 +21,7 @@ from .rpc_client import (
 
 def validate_mcp_test_request(
     body: Any,
-) -> Tuple[Optional[Dict[str, Any]], Optional[Tuple[int, Dict[str, Any]]]]:
+) -> Tuple[Optional[McpTestRequestDict], Optional[Tuple[int, Dict[str, Any]]]]:
     """Validate and normalize POST /api/mcp-test/run request parameters."""
     if not isinstance(body, dict):
         return None, (400, {"error": "invalid_request"})
@@ -281,7 +282,7 @@ def execute_mcp_step(
     expect_json_result: bool = True,
     http_request: LoopbackRequestFn = loopback_http_request,
     timeout: float = MCP_TEST_STEP_TIMEOUT,
-) -> Tuple[bool, Optional[int], Dict[str, str], Any, Dict[str, Any]]:
+) -> Tuple[bool, Optional[int], Dict[str, str], Any, McpTestStepRecord]:
     """Execute one MCP HTTP lifecycle step and return its redacted trace record."""
     hdrs = dict(base_headers)
     if session_id:
@@ -310,7 +311,7 @@ def execute_mcp_step(
             status=status, err_msg=err_msg, parsed_resp=parsed_resp, known_secrets=known_secrets,
         )
     )
-    record: Dict[str, Any] = {
+    record: McpTestStepRecord = {
         "step": step_name,
         "method": method,
         "path": mcp_path,
@@ -331,7 +332,7 @@ def step_initialize(
     target_port: int, mcp_path: str, base_headers: Mapping[str, str],
     protocol_version: str, known_secrets: Sequence[str], *,
     target: str = "bridge", http_request: LoopbackRequestFn = loopback_http_request,
-) -> Tuple[bool, Optional[str], Any, Optional[str], Dict[str, Any]]:
+) -> Tuple[bool, Optional[str], Any, Optional[str], McpTestStepRecord]:
     """Run MCP initialize handshake and extract session_id, serverInfo, and protocolVersion."""
     payload = {
         "jsonrpc": "2.0",
@@ -364,7 +365,7 @@ def step_notifications_initialized(
     target_port: int, mcp_path: str, base_headers: Mapping[str, str],
     session_id: Optional[str], known_secrets: Sequence[str], *,
     target: str = "bridge", http_request: LoopbackRequestFn = loopback_http_request,
-) -> Tuple[bool, Dict[str, Any]]:
+) -> Tuple[bool, McpTestStepRecord]:
     """Send notifications/initialized for the active MCP session."""
     payload = {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}
     ok, _, _, _, record = execute_mcp_step(
@@ -379,7 +380,7 @@ def step_tools_list(
     target_port: int, mcp_path: str, base_headers: Mapping[str, str],
     session_id: Optional[str], known_secrets: Sequence[str], *,
     target: str = "bridge", http_request: LoopbackRequestFn = loopback_http_request,
-) -> Tuple[bool, List[Dict[str, Any]], Dict[str, Any]]:
+) -> Tuple[bool, List[Dict[str, Any]], McpTestStepRecord]:
     """Run tools/list and return redacted discovered tool definitions."""
     payload = {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}
     ok, _, _, resp_body, record = execute_mcp_step(
@@ -399,7 +400,7 @@ def step_tools_call(
     session_id: Optional[str], tool_name: str, tool_args: Mapping[str, Any],
     known_secrets: Sequence[str], *,
     target: str = "bridge", http_request: LoopbackRequestFn = loopback_http_request,
-) -> Tuple[bool, Dict[str, Any]]:
+) -> Tuple[bool, McpTestStepRecord]:
     """Run an explicitly confirmed tools/call request."""
     payload = {
         "jsonrpc": "2.0", "id": 3, "method": "tools/call",
@@ -416,7 +417,7 @@ def step_cleanup_delete(
     target_port: int, mcp_path: str, base_headers: Mapping[str, str],
     session_id: str, known_secrets: Sequence[str], *,
     target: str = "bridge", http_request: LoopbackRequestFn = loopback_http_request,
-) -> Dict[str, Any]:
+) -> McpTestStepRecord:
     """Terminate the MCP session via DELETE."""
     _, _, _, _, record = execute_mcp_step(
         "cleanup (DELETE)", "DELETE", target_port, mcp_path, base_headers, known_secrets,
@@ -428,11 +429,11 @@ def step_cleanup_delete(
 
 def _run_post_init_steps(
     target_port: int,
-    req: Mapping[str, Any],
+    req: McpTestRequestDict,
     base_headers: Mapping[str, str],
     session_id: Optional[str],
     known_secrets: Sequence[str],
-    steps: List[Dict[str, Any]],
+    steps: List[McpTestStepRecord],
     *,
     http_request: LoopbackRequestFn = loopback_http_request,
 ) -> Tuple[bool, List[Dict[str, Any]]]:
@@ -474,7 +475,7 @@ def run_mcp_test(
     master_bearer: str,
     known_secrets: Sequence[str],
     http_request: LoopbackRequestFn = loopback_http_request,
-) -> Tuple[int, Dict[str, Any]]:
+) -> Tuple[int, Union[McpTestResultDict, Dict[str, Any]]]:
     """Execute full MCP lifecycle diagnostic with guaranteed DELETE cleanup."""
     req, req_err = validate_mcp_test_request(body)
     if req_err is not None or req is None:
@@ -489,14 +490,14 @@ def run_mcp_test(
         return hdr_err if hdr_err is not None else (400, {"error": "invalid_target"})
     target_port, base_headers = target_info
 
-    steps: List[Dict[str, Any]] = []
+    steps: List[McpTestStepRecord] = []
     session_id: Optional[str] = None
     server_info: Any = None
     negotiated_protocol: Optional[str] = None
     discovered_tools: List[Dict[str, Any]] = []
     overall_ok = False
 
-    cleanup_step: Optional[Dict[str, Any]] = None
+    cleanup_step: Optional[McpTestStepRecord] = None
     try:
         ok1, session_id, server_info, negotiated_protocol, rec1 = step_initialize(
             target_port, req["mcp_path"], base_headers, req["protocol_version"],
@@ -525,7 +526,7 @@ def run_mcp_test(
     elif cleanup_step is not None and not cleanup_step.get("ok") and cleanup_step.get("hint"):
         top_hint = str(cleanup_step["hint"])
 
-    return 200, {
+    result: McpTestResultDict = {
         "ok": overall_ok,
         "hint": top_hint,
         "target": req["target"],
@@ -537,3 +538,4 @@ def run_mcp_test(
         "session_cleaned": bool(cleanup_step and cleanup_step.get("ok")),
         "steps": steps,
     }
+    return 200, result

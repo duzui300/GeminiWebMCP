@@ -7,6 +7,7 @@ from __future__ import annotations
 import os
 from typing import Iterable, Tuple, Any, List, Mapping, Optional, Set
 
+from common.files import read_single_line_file as _read_first_line
 from common.net import ct_eq as _ct_eq
 
 from .metadata import (
@@ -36,7 +37,6 @@ from .probes import (
     _parse_float,
     _parse_port,
     _read_env_file_secret_value,
-    _read_first_line,
     _resolve_probe_host,
     _resolve_public_host,
     http_get_local,

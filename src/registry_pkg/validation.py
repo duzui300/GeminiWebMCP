@@ -457,18 +457,15 @@ def validate_registry_data(
             f"registry root must be a JSON object, got {type(data).__name__}"
         )
 
+    from .validation_helpers import (
+        validate_default_server_ref,
+        validate_host_alias_collisions,
+        validate_root_fields,
+    )
+
     errors: List[str] = []
     defaults = _default_pool_config(env)
-
-    unknown_root = sorted(set(data.keys()) - _ALLOWED_ROOT_KEYS)
-    for key in unknown_root:
-        errors.append(f"{key}: unknown root field")
-
-    version = data.get("version")
-    if not _is_strict_int(version):
-        errors.append(f"version: must be integer {SCHEMA_VERSION}")
-    elif version != SCHEMA_VERSION:
-        errors.append(f"version: unsupported schema version {version} (expected {SCHEMA_VERSION})")
+    version, aggregate_mode = validate_root_fields(data, errors)
 
     raw_servers = data.get("servers")
     servers: Dict[str, ServerSpec] = {}
@@ -485,55 +482,9 @@ def validate_registry_data(
             if spec is not None:
                 servers[valid_id] = spec
 
-    default_server = data.get("default_server")
-    if not isinstance(default_server, str) or not default_server:
-        errors.append("default_server: must be a non-empty string naming an enabled server")
-    elif servers:
-        if default_server not in servers:
-            errors.append(f"default_server: {default_server!r} does not match any configured server")
-        elif not servers[default_server].enabled:
-            errors.append(f"default_server: {default_server!r} references a disabled server")
-
-    # Optional root aggregate_mode
-    aggregate_mode: Optional[str] = None
-    if "aggregate_mode" in data and data["aggregate_mode"] is not None:
-        raw_mode = data["aggregate_mode"]
-        if not isinstance(raw_mode, str) or raw_mode not in AGGREGATE_MODES:
-            errors.append(f"aggregate_mode: must be one of {sorted(AGGREGATE_MODES)}")
-        else:
-            aggregate_mode = raw_mode
-
-    # Optional root bundles
+    default_server = validate_default_server_ref(data, servers, errors)
     bundles = _validate_bundles(data.get("bundles"), servers, errors)
-
-    # Validate host_alias uniqueness and non-shadowing across servers and bundles.
-    seen_aliases: Dict[str, str] = {}
-    for sid, spec in servers.items():
-        if spec.host_alias is None:
-            continue
-        alias = spec.host_alias
-        if alias in servers and alias != sid:
-            errors.append(f"servers.{sid}.host_alias: {alias!r} shadows existing server ID {alias!r}")
-        elif alias in bundles:
-            errors.append(f"servers.{sid}.host_alias: {alias!r} shadows existing bundle ID {alias!r}")
-        if spec.enabled:
-            if alias in seen_aliases:
-                errors.append(f"servers.{sid}.host_alias: {alias!r} duplicates host_alias already used by {seen_aliases[alias]}")
-            else:
-                seen_aliases[alias] = f"server {sid!r}"
-
-    for bid, bundle in bundles.items():
-        if bundle.host_alias is None:
-            continue
-        alias = bundle.host_alias
-        if alias in servers:
-            errors.append(f"bundles.{bid}.host_alias: {alias!r} shadows existing server ID {alias!r}")
-        elif alias in bundles and alias != bid:
-            errors.append(f"bundles.{bid}.host_alias: {alias!r} shadows existing bundle ID {alias!r}")
-        if alias in seen_aliases:
-            errors.append(f"bundles.{bid}.host_alias: {alias!r} duplicates host_alias already used by {seen_aliases[alias]}")
-        else:
-            seen_aliases[alias] = f"bundle {bid!r}"
+    validate_host_alias_collisions(servers, bundles, errors)
 
     if errors:
         summary = "Invalid MCP server registry:\n  - " + "\n  - ".join(errors)

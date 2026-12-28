@@ -1,6 +1,12 @@
 """Modular multi-MCP server registry package (Python 3.9+ stdlib only)."""
 from __future__ import annotations
 
+from common.child_cmd import (
+    find_cached_dc_entrypoint as _find_cached_dc_entrypoint,
+    which_executable as _which_executable,
+)
+from common.files import read_single_line_file as _read_single_line_file
+
 from .cli import (
     _build_arg_parser,
     _emit_cli_error,
@@ -47,8 +53,6 @@ from .models import (
 from .persistence import (
     ServerRegistry,
     _atomic_write_json,
-    _find_cached_dc_entrypoint,
-    _which_executable,
     clear_cache,
     get_conf_dir,
     get_default_server,
@@ -63,7 +67,6 @@ from .persistence import (
 )
 from .snippets import (
     _read_safe_env_file_keys,
-    _read_single_line_file,
     build_aggregated_snippets,
     build_bundle_snippets,
     build_client_snippets,

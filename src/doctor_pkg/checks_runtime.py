@@ -14,8 +14,9 @@ from typing import Iterable, Any, List, Mapping, Optional, Sequence, Set, Tuple
 
 import registry as mcp_registry
 from common.child_cmd import which_executable as _which_executable
+from common.files import read_single_line_file as _read_first_line
+from common.win_acl import decode_process_output as _decode_process_output
 from common.win_acl import inspect_windows_acl as _inspect_windows_acl
-from common.win_acl import _decode_process_output
 
 from .metadata import (
     MIN_NODE_MAJOR,
@@ -26,7 +27,7 @@ from .metadata import (
     _SECRET_CONFIG_FILES,
     CheckResult,
 )
-from .probes import _collect_store_secrets, _read_first_line
+from .probes import _collect_store_secrets
 
 def _command_requires_node(command: str, args: Sequence[str] = ()) -> bool:
     """Return True if a server command/args appears to depend on Node.js or npx."""
@@ -65,6 +66,91 @@ def check_python_version(
     )
 
 
+def _prescan_registry_secrets(reg_path: str, known_secrets: Set[str]) -> None:
+    """Pre-scan raw env values in mcp_servers.json only for defensive redaction."""
+    try:
+        with open(reg_path, "r", encoding="utf-8") as f:
+            raw_obj = json.load(f)
+        if not isinstance(raw_obj, dict) or not isinstance(raw_obj.get("servers"), dict):
+            return
+        for srv in raw_obj["servers"].values():
+            if not isinstance(srv, dict) or not isinstance(srv.get("env"), dict):
+                continue
+            for v in srv["env"].values():
+                if isinstance(v, str) and len(v) >= 4:
+                    known_secrets.add(v)
+    except Exception:
+        pass
+
+
+def _collect_enabled_preflight_issues(enabled_specs: Sequence[Any]) -> List[str]:
+    assert mcp_registry is not None
+    issues: List[str] = []
+    for spec in enabled_specs:
+        warnings = mcp_registry.preflight_server_spec(spec.id, spec.command, cwd=spec.cwd, env=spec.env)
+        for warn in warnings:
+            code = str(warn.get("code", ""))
+            if code in ("command_not_found", "command_unlaunchable_ps1", "cwd_not_found"):
+                issues.append(f"[{code}] {str(warn.get('message', '')).strip()}")
+    return issues
+
+
+def _validate_registry_via_module(
+    reg_path: str,
+    effective_env: Mapping[str, str],
+    known_secrets: Set[str],
+) -> Tuple[CheckResult, Optional[Any]]:
+    assert mcp_registry is not None
+    try:
+        snapshot = mcp_registry.ServerRegistry(path=reg_path, env=effective_env).load()
+        for spec in snapshot.list_servers():
+            for v in spec.env.values():
+                if isinstance(v, str) and len(v) >= 4:
+                    known_secrets.add(v)
+        enabled_specs = snapshot.list_enabled_servers()
+        preflight_issues = _collect_enabled_preflight_issues(enabled_specs)
+        if preflight_issues:
+            return (
+                CheckResult(
+                    id="registry_validity",
+                    status="fail",
+                    message=f"Registry loaded ({reg_path}), but enabled server preflight failed: " + "; ".join(preflight_issues) + ".",
+                    remediation="Install missing server executables, fix invalid cwd paths, or disable unused servers in mcp_servers.json.",
+                ),
+                snapshot,
+            )
+        return (
+            CheckResult(
+                id="registry_validity",
+                status="pass",
+                message=f"Registry valid ({reg_path}): {len(enabled_specs)}/{len(snapshot.servers)} server(s) enabled, default={snapshot.default_server!r}.",
+            ),
+            snapshot,
+        )
+    except mcp_registry.RegistryCorruptError as exc:
+        return CheckResult(id="registry_validity", status="fail", message=f"Registry file is corrupt or unreadable: {exc}", remediation=f"Fix JSON syntax or permissions on {reg_path}."), None
+    except mcp_registry.RegistryValidationError as exc:
+        errs = getattr(exc, "errors", None) or []
+        first_err = errs[0] if errs else str(exc)
+        extra = f" (+{len(errs) - 1} more)" if len(errs) > 1 else ""
+        return CheckResult(id="registry_validity", status="fail", message=f"Registry schema validation failed: {first_err}{extra}", remediation=f"Validate {reg_path} with `python3 src/registry.py validate`."), None
+    except Exception as exc:
+        return CheckResult(id="registry_validity", status="fail", message=f"Unexpected error validating registry: {exc}", remediation=f"Inspect {reg_path} and fix any schema or format issues."), None
+
+
+def _validate_registry_json_fallback(reg_path: str) -> Tuple[CheckResult, Optional[Any]]:
+    try:
+        with open(reg_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except json.JSONDecodeError as exc:
+        return CheckResult(id="registry_validity", status="fail", message=f"Invalid JSON in {reg_path} at line {exc.lineno}, column {exc.colno}.", remediation=f"Fix JSON syntax in {reg_path}."), None
+    except (OSError, UnicodeDecodeError) as exc:
+        return CheckResult(id="registry_validity", status="fail", message=f"Cannot read registry file {reg_path}: {exc}", remediation=f"Check file permissions and UTF-8 encoding on {reg_path}."), None
+    if not isinstance(data, dict) or not isinstance(data.get("servers"), dict):
+        return CheckResult(id="registry_validity", status="fail", message=f"Registry {reg_path} must be a JSON object with a 'servers' mapping.", remediation=f"Fix the structure of {reg_path}."), None
+    return CheckResult(id="registry_validity", status="pass", message=f"Registry JSON parsed ({reg_path}): {len(data['servers'])} server(s) defined."), data
+
+
 def check_registry_validity(
     conf_dir: str,
     effective_env: Mapping[str, str],
@@ -72,179 +158,16 @@ def check_registry_validity(
 ) -> Tuple[CheckResult, Optional[Any]]:
     """Validate mcp_servers.json via src/registry.py if present, or report fallback mode."""
     reg_override = effective_env.get("MCP_REGISTRY_FILE", "").strip()
-    reg_path = (
-        os.path.expanduser(reg_override)
-        if reg_override
-        else os.path.join(conf_dir, "mcp_servers.json")
-    )
-
+    reg_path = os.path.expanduser(reg_override) if reg_override else os.path.join(conf_dir, "mcp_servers.json")
     if not os.path.exists(reg_path):
-        child_cmd = effective_env.get("MCP_CHILD_CMD", "").strip()
-        mode_note = "custom MCP_CHILD_CMD" if child_cmd else "default Desktop Commander fallback"
-        return (
-            CheckResult(
-                id="registry_validity",
-                status="pass",
-                message=f"Registry file not present ({reg_path}); using backwards-compatible {mode_note}.",
-            ),
-            None,
-        )
-
+        mode_note = "custom MCP_CHILD_CMD" if effective_env.get("MCP_CHILD_CMD", "").strip() else "default Desktop Commander fallback"
+        return CheckResult(id="registry_validity", status="pass", message=f"Registry file not present ({reg_path}); using backwards-compatible {mode_note}."), None
     if not os.path.isfile(reg_path):
-        return (
-            CheckResult(
-                id="registry_validity",
-                status="fail",
-                message=f"Registry path exists but is not a regular file: {reg_path}",
-                remediation="Replace the registry path with a valid mcp_servers.json file.",
-            ),
-            None,
-        )
-
-    # Pre-scan raw env values only for defensive redaction (never logged).
-    try:
-        with open(reg_path, "r", encoding="utf-8") as f:
-            raw_obj = json.load(f)
-        if isinstance(raw_obj, dict) and isinstance(raw_obj.get("servers"), dict):
-            for srv in raw_obj["servers"].values():
-                if isinstance(srv, dict) and isinstance(srv.get("env"), dict):
-                    for v in srv["env"].values():
-                        if isinstance(v, str) and len(v) >= 4:
-                            known_secrets.add(v)
-    except Exception:
-        pass
-
+        return CheckResult(id="registry_validity", status="fail", message=f"Registry path exists but is not a regular file: {reg_path}", remediation="Replace the registry path with a valid mcp_servers.json file."), None
+    _prescan_registry_secrets(reg_path, known_secrets)
     if mcp_registry is not None:
-        try:
-            reg = mcp_registry.ServerRegistry(path=reg_path, env=effective_env)
-            snapshot = reg.load()
-            for spec in snapshot.list_servers():
-                for v in spec.env.values():
-                    if isinstance(v, str) and len(v) >= 4:
-                        known_secrets.add(v)
-            total = len(snapshot.servers)
-            enabled_specs = snapshot.list_enabled_servers()
-            enabled = len(enabled_specs)
-            preflight_issues: List[str] = []
-            for spec in enabled_specs:
-                warnings = mcp_registry.preflight_server_spec(
-                    spec.id,
-                    spec.command,
-                    cwd=spec.cwd,
-                    env=spec.env,
-                )
-                for warn in warnings:
-                    code = str(warn.get("code", ""))
-                    if code in ("command_not_found", "command_unlaunchable_ps1", "cwd_not_found"):
-                        msg = str(warn.get("message", "")).strip()
-                        preflight_issues.append(f"[{code}] {msg}")
-            if preflight_issues:
-                return (
-                    CheckResult(
-                        id="registry_validity",
-                        status="fail",
-                        message=(
-                            f"Registry loaded ({reg_path}), but enabled server preflight failed: "
-                            + "; ".join(preflight_issues)
-                            + "."
-                        ),
-                        remediation=(
-                            "Install missing server executables, fix invalid cwd paths, "
-                            "or disable unused servers in mcp_servers.json."
-                        ),
-                    ),
-                    snapshot,
-                )
-            return (
-                CheckResult(
-                    id="registry_validity",
-                    status="pass",
-                    message=(
-                        f"Registry valid ({reg_path}): {enabled}/{total} server(s) enabled, "
-                        f"default={snapshot.default_server!r}."
-                    ),
-                ),
-                snapshot,
-            )
-        except mcp_registry.RegistryCorruptError as exc:
-            return (
-                CheckResult(
-                    id="registry_validity",
-                    status="fail",
-                    message=f"Registry file is corrupt or unreadable: {exc}",
-                    remediation=f"Fix JSON syntax or permissions on {reg_path}.",
-                ),
-                None,
-            )
-        except mcp_registry.RegistryValidationError as exc:
-            first_err = exc.errors[0] if getattr(exc, "errors", None) else str(exc)
-            extra = (
-                f" (+{len(exc.errors) - 1} more)"
-                if getattr(exc, "errors", None) and len(exc.errors) > 1
-                else ""
-            )
-            return (
-                CheckResult(
-                    id="registry_validity",
-                    status="fail",
-                    message=f"Registry schema validation failed: {first_err}{extra}",
-                    remediation=f"Validate {reg_path} with `python3 src/registry.py validate`.",
-                ),
-                None,
-            )
-        except Exception as exc:
-            return (
-                CheckResult(
-                    id="registry_validity",
-                    status="fail",
-                    message=f"Unexpected error validating registry: {exc}",
-                    remediation=f"Inspect {reg_path} and fix any schema or format issues.",
-                ),
-                None,
-            )
-
-    # Fallback stdlib JSON check if registry module could not be imported.
-    try:
-        with open(reg_path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-    except json.JSONDecodeError as exc:
-        return (
-            CheckResult(
-                id="registry_validity",
-                status="fail",
-                message=f"Invalid JSON in {reg_path} at line {exc.lineno}, column {exc.colno}.",
-                remediation=f"Fix JSON syntax in {reg_path}.",
-            ),
-            None,
-        )
-    except (OSError, UnicodeDecodeError) as exc:
-        return (
-            CheckResult(
-                id="registry_validity",
-                status="fail",
-                message=f"Cannot read registry file {reg_path}: {exc}",
-                remediation=f"Check file permissions and UTF-8 encoding on {reg_path}.",
-            ),
-            None,
-        )
-    if not isinstance(data, dict) or not isinstance(data.get("servers"), dict):
-        return (
-            CheckResult(
-                id="registry_validity",
-                status="fail",
-                message=f"Registry {reg_path} must be a JSON object with a 'servers' mapping.",
-                remediation=f"Fix the structure of {reg_path}.",
-            ),
-            None,
-        )
-    return (
-        CheckResult(
-            id="registry_validity",
-            status="pass",
-            message=f"Registry JSON parsed ({reg_path}): {len(data['servers'])} server(s) defined.",
-        ),
-        data,
-    )
+        return _validate_registry_via_module(reg_path, effective_env, known_secrets)
+    return _validate_registry_json_fallback(reg_path)
 
 
 def _needs_node_prerequisite(

@@ -1,37 +1,136 @@
 #!/usr/bin/env python3
 """Self-issued OAuth2 + Bearer auth proxy in front of DesktopCommander MCP.
 
-Thin typed facade and CLI entry point delegating to ``src/proxy/`` submodules.
-Stdlib only. No third-party dependencies.
+Thin static compatibility facade and CLI entry point delegating to
+``src/proxy/`` submodules. Stdlib only. No third-party dependencies.
 """
 from __future__ import annotations
 
-import os
-import re
+import os as os
+import re as re
 import sys
-import threading
-import time
+import threading as threading
+import time as time
 import urllib.parse
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Type
+from http.server import BaseHTTPRequestHandler as BaseHTTPRequestHandler, ThreadingHTTPServer as ThreadingHTTPServer
+from typing import Optional
 
 from common.cli import emit_startup_error as _emit_startup_error
 from common.env import env_float as _env_float, env_int as _env_int
 from common.files import write_secret_file as _write_secret_file
-from common.http_server import BoundedThreadingHTTPServer
-from common.logging import LogRingBuffer, RotatingLogStream
-_RotatingLogStream = RotatingLogStream
+from common.http_server import BoundedThreadingHTTPServer as BoundedThreadingHTTPServer
+from common.logging import LogRingBuffer as LogRingBuffer, RotatingLogStream as RotatingLogStream
 from common.net import (
-    ct_eq as _ct_eq, host_header_hostname as _host_header_hostname, is_loopback_host as _is_loopback_bind,
+    ct_eq as _ct_eq,
+    host_header_hostname as _host_header_hostname,
+    is_loopback_host as _is_loopback_bind,
 )
+from common.oauth_store import token_id as _token_id, token_preview as _token_preview
 from proxy import (
     cli as _cli, config as _config, errors as _errors, internal_api as _internal_api,
     log_summary as _log_summary, mcp_proxy as _mcp_proxy, oauth as _oauth,
-    origin as _origin, routing as _routing, security as _security, store as _store,
+    origin as _origin, registry_loader as _registry_loader, routing as _routing,
+    security as _security, store as _store,
+)
+from proxy.config import (
+    ACCESS_TTL as ACCESS_TTL, AGGREGATE_MODE as AGGREGATE_MODE, ALLOW_REMOTE as ALLOW_REMOTE,
+    AUTH_FAIL_DELAY as AUTH_FAIL_DELAY, AUTH_FAIL_GLOBAL_MAX as AUTH_FAIL_GLOBAL_MAX,
+    AUTH_FAIL_MAX as AUTH_FAIL_MAX, AUTH_FAIL_WINDOW as AUTH_FAIL_WINDOW,
+    AUTHORIZE_GLOBAL_MAX_PER_WINDOW as AUTHORIZE_GLOBAL_MAX_PER_WINDOW,
+    AUTHORIZE_MAX_PER_WINDOW as AUTHORIZE_MAX_PER_WINDOW,
+    AUTHORIZE_MAX_QUERY_LEN as AUTHORIZE_MAX_QUERY_LEN,
+    AUTHORIZE_MAX_STATE_LEN as AUTHORIZE_MAX_STATE_LEN,
+    AUTHORIZE_STATUS_GLOBAL_MAX_PER_WINDOW as AUTHORIZE_STATUS_GLOBAL_MAX_PER_WINDOW,
+    AUTHORIZE_STATUS_MAX_PER_WINDOW as AUTHORIZE_STATUS_MAX_PER_WINDOW,
+    AUTHORIZE_STATUS_WINDOW as AUTHORIZE_STATUS_WINDOW, AUTHORIZE_WINDOW as AUTHORIZE_WINDOW,
+    BODY_READ_TIMEOUT as BODY_READ_TIMEOUT, BRIDGE_TOKEN_FILE as BRIDGE_TOKEN_FILE,
+    CLIENT_IP_HEADER as CLIENT_IP_HEADER, CLIENT_SOCKET_TIMEOUT as CLIENT_SOCKET_TIMEOUT,
+    CODE_TTL as CODE_TTL, CONF_DIR as CONF_DIR, COOKIE_SECRET_FILE as COOKIE_SECRET_FILE,
+    CSRF_TTL as CSRF_TTL, DCR_GLOBAL_MAX_PER_WINDOW as DCR_GLOBAL_MAX_PER_WINDOW,
+    DCR_MAX_CLIENTS as DCR_MAX_CLIENTS, DCR_MAX_PER_WINDOW as DCR_MAX_PER_WINDOW,
+    DCR_MAX_REDIRECT_URIS as DCR_MAX_REDIRECT_URIS,
+    DCR_MAX_REDIRECT_URI_LEN as DCR_MAX_REDIRECT_URI_LEN, DCR_WINDOW as DCR_WINDOW,
+    FORM_MAX_BYTES as FORM_MAX_BYTES, HOP_BY_HOP as HOP_BY_HOP,
+    LISTEN_HOST as LISTEN_HOST, LISTEN_PORT as LISTEN_PORT, LOG_FILE as LOG_FILE,
+    LOG_MAX_BYTES as LOG_MAX_BYTES, LOG_RING_MAX_ENTRIES as LOG_RING_MAX_ENTRIES,
+    LOG_RING_MAX_LINE_LEN as LOG_RING_MAX_LINE_LEN, MASTER_BEARER_FILE as MASTER_BEARER_FILE,
+    MAX_ACCESS_PER_CLIENT as MAX_ACCESS_PER_CLIENT, MAX_BODY_BYTES as MAX_BODY_BYTES,
+    MAX_CONNECTIONS as MAX_CONNECTIONS, MAX_PENDING_REQUESTS as MAX_PENDING_REQUESTS,
+    MAX_REFRESH_PER_CLIENT as MAX_REFRESH_PER_CLIENT,
+    MCP_READ_ONLY_METHODS as MCP_READ_ONLY_METHODS, OWNER_CODE_FILE as OWNER_CODE_FILE,
+    OWNER_COOKIE_NAME as OWNER_COOKIE_NAME, OWNER_COOKIE_TTL as OWNER_COOKIE_TTL,
+    PENDING_TTL as PENDING_TTL, PUBLIC_BASE as PUBLIC_BASE,
+    PUBLIC_BASE_DOMAIN as PUBLIC_BASE_DOMAIN, PUBLIC_HOST as PUBLIC_HOST,
+    REFRESH_ROTATE as REFRESH_ROTATE, REFRESH_TTL as REFRESH_TTL,
+    REGISTRY_FILE as REGISTRY_FILE, RESOURCE_URL as RESOURCE_URL,
+    RESPONSE_HOP_BY_HOP as RESPONSE_HOP_BY_HOP, SCOPES as SCOPES, STORE_FILE as STORE_FILE,
+    TRUST_FORWARDED_HOST as TRUST_FORWARDED_HOST,
+    TRUSTED_REDIRECT_HOSTS as TRUSTED_REDIRECT_HOSTS, UPSTREAM_HOST as UPSTREAM_HOST,
+    UPSTREAM_PATH as UPSTREAM_PATH, UPSTREAM_PORT as UPSTREAM_PORT,
+    UPSTREAM_SSE_TIMEOUT as UPSTREAM_SSE_TIMEOUT, UPSTREAM_TIMEOUT as UPSTREAM_TIMEOUT,
+    _HEX_CHUNK_RE as _HEX_CHUNK_RE, _LOG_REDACT_TOKENS as _LOG_REDACT_TOKENS,
+    _RATE_MAX_BUCKETS as _RATE_MAX_BUCKETS, _TUNNEL_FORWARD_HEADERS as _TUNNEL_FORWARD_HEADERS,
+)
+from proxy.http_handler import Handler as Handler
+from proxy.origin import (
+    _RequestOrigin as _RequestOrigin,
+    _resolve_request_context as _resolve_request_context,
+)
+from proxy.registry_loader import (
+    _FallbackAuthConfig as _FallbackAuthConfig,
+    _FallbackRegistrySnapshot as _FallbackRegistrySnapshot,
+    _FallbackServerSpec as _FallbackServerSpec,
+    _RESERVED_SERVER_IDS as _RESERVED_SERVER_IDS,
+    _RegistryError as _RegistryError,
+    _SERVER_ID_RE as _SERVER_ID_RE,
+    _is_valid_server_id as _is_valid_server_id,
+    _load_registry_readonly as _load_registry_readonly,
+    _registry_mod as _registry_mod,
+)
+from proxy.routing import (
+    _McpRoute as _McpRoute, _all_supported_scopes as _all_supported_scopes,
+    _bearer_from_headers as _bearer_from_headers, _check_mcp_auth as _check_mcp_auth,
+    _mcp_scope_error as _mcp_scope_error, _normalize_scope as _normalize_scope,
+    _parse_scopes as _parse_scopes, _redirect_host as _redirect_host,
+    _redirect_trusted as _redirect_trusted, _resolve_mcp_route as _resolve_mcp_route,
+    _resolve_protected_resource_route as _resolve_protected_resource_route,
+    _resolve_target_resource as _resolve_target_resource, _s256 as _s256,
+    _valid_redirect as _valid_redirect, _valid_scope as _valid_scope,
+)
+from proxy.runtime import ProxyRuntime as ProxyRuntime, ProxyServer as ProxyServer, main as main
+from proxy.security import (
+    _LOG_BUFFER as _LOG_BUFFER, _append_log_ring as _append_log_ring,
+    _auth_fails_by_ip as _auth_fails_by_ip, _auth_rate_limited as _auth_rate_limited,
+    _check_dcr_rate as _check_dcr_rate,
+    _check_internal_admin_request as _check_internal_admin_request,
+    _clear_auth_fails as _clear_auth_fails, _client_ip as _client_ip, _cors as _cors,
+    _csrf_binding as _csrf_binding, _csrf_token as _csrf_token,
+    _dcr_times_by_ip as _dcr_times_by_ip, _dcr_times_global as _dcr_times_global,
+    _get_bridge_token as _get_bridge_token, _get_log_entries as _get_log_entries,
+    _get_valid_owner_cookie as _get_valid_owner_cookie, _log as _log,
+    _log_ring as _log_ring, _log_ring_lock as _log_ring_lock, _log_seq as _log_seq,
+    _owner_cookie_value as _owner_cookie_value, _prune_rate_buckets as _prune_rate_buckets,
+    _rate_lock as _rate_lock, _record_auth_fail as _record_auth_fail,
+    _sanitize_log_message as _sanitize_log_message, _send_json as _send_json,
+    _valid_authorize_origin as _valid_authorize_origin,
+    _valid_csrf_token as _valid_csrf_token, _valid_host as _valid_host,
+    _valid_machine_origin as _valid_machine_origin,
+    _valid_owner_cookie as _valid_owner_cookie, _validate_bind_host as _validate_bind_host,
+)
+from proxy.store import (
+    StoreCorruptError as StoreCorruptError, _empty_store as _empty_store,
+    _ensure_secret_file as _ensure_secret_file, _load_store as _load_store,
+    _load_store_readonly as _load_store_readonly, _lock as _lock, _new_id as _new_id,
+    _purge_expired as _purge_expired, _read_secret as _read_secret,
+    _record_resource as _record_resource, _refresh_exp as _refresh_exp,
+    _save_store as _save_store, _store_cache as _store_cache, _store_sig as _store_sig,
+    store_file_lock as store_file_lock,
 )
 
+_RotatingLogStream = RotatingLogStream
+
 # Refresh config and reset mutable caches on import / importlib.reload(server).
-_config.bind_facade(None)
+_config.bind_facade(sys.modules[__name__])
 _CONFIG_LOAD_ERROR: Optional[str] = None
 try:
     _config.reload_config()
@@ -40,196 +139,6 @@ except ValueError as _exc:
     _config.reload_config(env={})
 _store.reset_state()
 _security.reset_state()
-globals().update(_config.current_config())
-
-_REEXPORT_MAP: Tuple[Tuple[Any, Tuple[str, ...]], ...] = (
-    (_store, (
-        "StoreCorruptError", "_lock", "_store_cache", "_store_sig",
-        "store_file_lock", "_load_store_readonly", "_load_store", "_save_store",
-        "_purge_expired", "_read_secret", "_ensure_secret_file", "_new_id",
-        "_empty_store", "_record_resource", "_refresh_exp", "_token_id", "_token_preview",
-    )),
-    (_security, (
-        "_rate_lock", "_auth_fails_by_ip", "_dcr_times_by_ip", "_dcr_times_global",
-        "_LOG_BUFFER", "_log_ring_lock", "_log_ring", "_log_seq",
-        "_validate_bind_host", "_valid_host", "_valid_authorize_origin",
-        "_valid_machine_origin", "_client_ip", "_get_bridge_token",
-        "_csrf_binding", "_csrf_token", "_valid_csrf_token", "_prune_rate_buckets",
-        "_auth_rate_limited", "_record_auth_fail", "_clear_auth_fails", "_check_dcr_rate",
-        "_owner_cookie_value", "_get_valid_owner_cookie", "_valid_owner_cookie",
-        "_sanitize_log_message", "_append_log_ring", "_get_log_entries", "_log",
-        "_check_internal_admin_request", "_send_json", "_cors",
-    )),
-    (_origin, (
-        "_RequestOrigin", "_resolve_request_context",
-    )),
-    (_routing, (
-        "_registry_mod", "_RegistryError", "_SERVER_ID_RE", "_RESERVED_SERVER_IDS",
-        "_FallbackAuthConfig", "_FallbackServerSpec", "_FallbackRegistrySnapshot",
-        "_McpRoute", "_is_valid_server_id", "_load_registry_readonly",
-        "_resolve_mcp_route", "_resolve_protected_resource_route",
-        "_resolve_target_resource", "_all_supported_scopes", "_valid_redirect",
-        "_normalize_scope", "_valid_scope", "_redirect_host", "_redirect_trusted",
-        "_s256", "_bearer_from_headers", "_parse_scopes", "_check_mcp_auth",
-        "_mcp_scope_error",
-    )),
-)
-for _src_mod, _names in _REEXPORT_MAP:
-    for _name in _names:
-        globals()[_name] = getattr(_src_mod, _name)
-
-_config.bind_facade(sys.modules[__name__])
-
-
-class Handler(BaseHTTPRequestHandler):
-    server_version: str = "MCPAuthProxy/1.2"
-    sys_version: str = ""
-
-    def setup(self) -> None:
-        super().setup()
-        timeout = float(_config.get_setting("CLIENT_SOCKET_TIMEOUT"))
-        if timeout > 0:
-            self.connection.settimeout(timeout)
-
-    def log_message(self, format: str, *args: Any) -> None:
-        raw_msg = " ".join(str(a) for a in args)
-        msg = _security._sanitize_log_message(raw_msg)
-        req_path = (getattr(self, "path", "") or "").split("?", 1)[0]
-        skip_ring = getattr(self, "command", "") == "GET" and req_path == "/internal/logs"
-        _security._log(f"{_security._client_ip(self)} {msg}", record_ring=not skip_ring)
-
-    def send_error(self, code: int, message: Optional[str] = None, explain: Optional[str] = None) -> None:
-        _errors.send_handler_send_error_json(self, code, message=message, explain=explain)
-
-    def _body(self, max_bytes: Optional[int] = None) -> Tuple[Optional[bytes], int]:
-        return _mcp_proxy.read_request_body(self, max_bytes=max_bytes)
-
-    def _read_chunked(self, max_bytes: Optional[int] = None) -> Tuple[Optional[bytes], int]:
-        return _mcp_proxy.read_chunked_body(self, max_bytes=max_bytes)
-
-    def do_OPTIONS(self) -> None:
-        try:
-            path = urllib.parse.urlparse(self.path).path
-        except ValueError:
-            return _security._send_json(self, 400, {"error": "invalid_request"})
-        if path.startswith("/internal/"):
-            rejected = _security._check_internal_admin_request(self)
-            if rejected is not None:
-                return _security._send_json(self, rejected[0], rejected[1])
-        elif not _security._valid_host(self):
-            return _security._send_json(self, 403, {"error": "forbidden_host"})
-        self.send_response(204)
-        if path not in ("/oauth/authorize", "/oauth/authorize/status", "/oauth/register", "/oauth/token") and not path.startswith("/internal/"):
-            _security._cors(self)
-        self.send_header("Content-Length", "0")
-        self.end_headers()
-
-    def do_HEAD(self) -> None: _mcp_proxy.handle_head(self)
-    def do_GET(self) -> None: self._route()
-    def do_POST(self) -> None: self._route()
-    def do_DELETE(self) -> None: self._route()
-    def do_PUT(self) -> None: self._route()
-    def do_PATCH(self) -> None: self._route()
-
-    def _route(self) -> None:
-        try:
-            self._dispatch()
-        except _store.StoreCorruptError as e:
-            _security._log(f"{self.address_string()} store error: {e}")
-            _security._send_json(self, 500, {"error": "server_error", "error_description": "store file is unreadable"})
-        except _routing._RegistryError as e:
-            _security._log(f"{self.address_string()} registry error: {e}")
-            _security._send_json(self, 500, {"error": "server_error", "error_description": "registry file is unreadable"})
-
-    def _dispatch(self) -> None:
-        try:
-            parsed = urllib.parse.urlparse(self.path)
-        except ValueError:
-            return _security._send_json(self, 400, {"error": "invalid_request"})
-        if parsed.path.startswith("/internal/"):
-            return self._handle_internal(parsed)
-        req_origin = _origin._resolve_request_context(self)
-        if req_origin is None:
-            return _security._send_json(self, 403, {"error": "forbidden_host"})
-        _mcp_proxy.dispatch_route(self, parsed, req_origin=req_origin)
-
-    def _dcr(self) -> None: _oauth.handle_dcr(self)
-    def _authorize_form(self, parsed: urllib.parse.ParseResult) -> None: _oauth.handle_authorize_form(self, parsed)
-    def _authorize_status(self, parsed: urllib.parse.ParseResult) -> None: _oauth.handle_authorize_status(self, parsed)
-    def _authorize_submit(self) -> None: _oauth.handle_authorize_submit(self)
-    def _client_auth(self, form: Dict[str, List[str]]) -> Tuple[str, bool]: return _oauth.authenticate_client(self, form)
-    def _token(self) -> None: _oauth.handle_token(self)
-    def _issue_access(self, data: Dict[str, Any], client_id: str, scope: str, resource: Optional[str] = None) -> str: return _oauth.issue_access_token(data, client_id, scope, resource=resource)
-    def _issue_refresh(self, data: Dict[str, Any], client_id: str, scope: str, resource: Optional[str] = None) -> str: return _oauth.issue_refresh_token(data, client_id, scope, resource=resource)
-    def _grant_code(self, form: Dict[str, List[str]], g: Callable[[str], str]) -> None: _oauth.handle_grant_code(self, form, g)
-    def _grant_refresh(self, form: Dict[str, List[str]], g: Callable[[str], str]) -> None: _oauth.handle_grant_refresh(self, form, g)
-    def _handle_internal(self, parsed: urllib.parse.ParseResult) -> None: _internal_api.handle_internal(self, parsed)
-    def _proxy_mcp(self, parsed: urllib.parse.ParseResult, route: _routing._McpRoute) -> None: _mcp_proxy.proxy_mcp(self, parsed, route)
-
-
-class ProxyServer(BoundedThreadingHTTPServer):
-    def __init__(
-        self,
-        server_address: Tuple[str, int],
-        handler_cls: Type[BaseHTTPRequestHandler],
-        max_connections: Optional[int] = None,
-    ) -> None:
-        cap = int(_config.get_setting("MAX_CONNECTIONS")) if max_connections is None else max(1, int(max_connections))
-        self._overload_sem: threading.BoundedSemaphore = threading.BoundedSemaphore(max(4, min(32, cap)))
-        super().__init__(
-            server_address,
-            handler_cls,
-            max_connections=cap,
-            overload_handler=lambda srv, req: _errors.dispatch_overload_503(srv, req, self._overload_sem),
-        )
-
-
-def main(argv: Optional[Sequence[str]] = None) -> int:
-    parser = _cli.build_parser()
-    args = parser.parse_args(argv)
-    if args.check_config:
-        return _cli.emit_check_config(as_json=bool(args.json), conf_dir=args.conf_dir)
-    try:
-        effective_env = _cli.prepare_startup_env(args.conf_dir)
-        _config.reload_config(env=effective_env)
-        _store.reset_state()
-        _security.reset_state()
-        listen_host = str(_config.get_setting("LISTEN_HOST"))
-        listen_port = int(_config.get_setting("LISTEN_PORT"))
-        _security._validate_bind_host(listen_host)
-        srv = ProxyServer((listen_host, listen_port), Handler)
-    except (ValueError, SystemExit) as exc:
-        _emit_startup_error("proxy", str(exc), as_json=bool(args.json), prog=parser.prog)
-        return 1
-    except OSError as exc:
-        _emit_startup_error("proxy", f"Error binding proxy server: {exc}", as_json=bool(args.json), prog=parser.prog)
-        return 1
-
-    log_file = str(_config.get_setting("LOG_FILE"))
-    if log_file:
-        log_fh = RotatingLogStream(log_file, max_bytes=int(_config.get_setting("LOG_MAX_BYTES")))
-        sys.stdout = log_fh
-        sys.stderr = log_fh
-    conf_dir = str(_config.get_setting("CONF_DIR"))
-    os.makedirs(conf_dir, mode=0o700, exist_ok=True)
-    try:
-        os.chmod(conf_dir, 0o700)
-    except OSError:
-        pass
-    for key in ("MASTER_BEARER_FILE", "OWNER_CODE_FILE", "COOKIE_SECRET_FILE", "BRIDGE_TOKEN_FILE"):
-        name = str(_config.get_setting(key))
-        _, created = _store._ensure_secret_file(name)
-        if created:
-            _security._log(f"generated {name}")
-    with _store._lock, _store.store_file_lock():
-        _store._save_store(_store._load_store())
-    _security._log(
-        f"mcp-auth-proxy listening on {listen_host}:{listen_port} -> upstream "
-        f"{_config.get_setting('UPSTREAM_HOST')}:{_config.get_setting('UPSTREAM_PORT')}"
-        f"{_config.get_setting('UPSTREAM_PATH')}"
-    )
-    srv.serve_forever()
-    return 0
 
 
 if __name__ == "__main__":
