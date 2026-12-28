@@ -262,8 +262,16 @@ def _find_undeclared_sibling_private_refs(modules: dict[str, str]) -> list[str]:
 class TestWave17BAdminUI(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
+        import sys
+        if str(ROOT_DIR / "src") not in sys.path:
+            sys.path.insert(0, str(ROOT_DIR / "src"))
+        import admin as admin_mod
+
         cls.html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
-        cls.css = (STATIC_DIR / "app.css").read_text(encoding="utf-8")
+        cls.css = "\n".join(
+            (STATIC_DIR / "css" / mod).read_text(encoding="utf-8")
+            for mod in admin_mod._CSS_MODULES
+        )
         cls.modules: dict[str, str] = {
             "app.js": (STATIC_DIR / "app.js").read_text(encoding="utf-8"),
         }

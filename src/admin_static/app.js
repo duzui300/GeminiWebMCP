@@ -24,7 +24,7 @@ import {
 } from "./js/tester.js";
 import { initSimpleMode, setSimpleMode } from "./js/simple.js";
 
-function activateTab(target, { focusTab = false } = {}) {
+export function activateTab(target, { focusTab = false } = {}) {
   if (target !== "home" && state.simpleMode !== false) {
     setSimpleMode(false, { activateDefaultTab: false });
   }
@@ -53,7 +53,7 @@ function activateTab(target, { focusTab = false } = {}) {
   }
 }
 
-function initEventListeners() {
+export function initEventListeners() {
   initToastControls();
   setTabActivator((tab) => activateTab(tab, { focusTab: false }));
   setLogsTabActivator((tab) => activateTab(tab, { focusTab: false }));
@@ -223,7 +223,9 @@ function initEventListeners() {
   });
 }
 
-document.addEventListener("DOMContentLoaded", () => {
-  initEventListeners();
-  checkSession();
-});
+if (typeof document !== "undefined" && !globalThis.__ASTROLABE_TEST_MODE__) {
+  document.addEventListener("DOMContentLoaded", () => {
+    initEventListeners();
+    checkSession();
+  });
+}

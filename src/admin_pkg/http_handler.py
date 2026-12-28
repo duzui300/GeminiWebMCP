@@ -69,16 +69,23 @@ _JS_MODULES: Tuple[str, ...] = (
     "simple.js",
 )
 
+_CSS_MODULES: Tuple[str, ...] = (
+    "tokens.css",
+    "layout.css",
+    "astrolabe.css",
+    "components.css",
+    "panels.css",
+    "modals.css",
+    "responsive.css",
+)
+
 _STATIC_DIR = os.path.join(_SRC_DIR, "admin_static")
 _STATIC_FILES: Dict[str, Tuple[str, str]] = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/index.html": ("index.html", "text/html; charset=utf-8"),
-    "/static/app.css": ("app.css", "text/css; charset=utf-8"),
     "/static/app.js": ("app.js", "application/javascript; charset=utf-8"),
-    **{
-        f"/static/js/{mod}": (f"js/{mod}", "application/javascript; charset=utf-8")
-        for mod in _JS_MODULES
-    },
+    **{f"/static/css/{mod}": (f"css/{mod}", "text/css; charset=utf-8") for mod in _CSS_MODULES},
+    **{f"/static/js/{mod}": (f"js/{mod}", "application/javascript; charset=utf-8") for mod in _JS_MODULES},
 }
 
 
@@ -572,6 +579,7 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
 
 __all__ = [
     "AdminRequestHandler",
+    "_CSS_MODULES",
     "_JS_MODULES",
     "_STATIC_DIR",
     "_STATIC_FILES",

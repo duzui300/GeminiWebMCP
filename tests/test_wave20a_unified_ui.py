@@ -13,8 +13,16 @@ JS = STATIC / "js"
 
 class Wave20AUnifiedUiContracts(unittest.TestCase):
     def setUp(self) -> None:
+        import sys
+        if str(ROOT / "src") not in sys.path:
+            sys.path.insert(0, str(ROOT / "src"))
+        import admin as admin_mod
+
         self.html = (STATIC / "index.html").read_text(encoding="utf-8")
-        self.css = (STATIC / "app.css").read_text(encoding="utf-8")
+        self.css = "\n".join(
+            (STATIC / "css" / mod).read_text(encoding="utf-8")
+            for mod in admin_mod._CSS_MODULES
+        )
         self.app_js = (STATIC / "app.js").read_text(encoding="utf-8")
         self.auth_js = (JS / "auth.js").read_text(encoding="utf-8")
         self.simple_js = (JS / "simple.js").read_text(encoding="utf-8")

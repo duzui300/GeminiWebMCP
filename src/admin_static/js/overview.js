@@ -91,10 +91,22 @@ export function updateSetupReadinessBanner() {
   banner.classList.remove("hidden");
 }
 
-export function renderTopBar(ov) {
-  const iso = ov.isolation || {};
-  const oauth = ov.oauth || {};
-  const proxyAuthError = oauth.proxy_auth_error || "";
+function setProxyTopBarBadge(iso, proxyBind, proxyPort, proxyAuthError) {
+  let text = `${proxyPort} ISOLATED`;
+  let title = `Port ${proxyPort} Tunnel Isolated (${proxyBind})`;
+  if (!iso.proxy_reachable) {
+    text = `${proxyPort} OFFLINE`;
+    title = `Port ${proxyPort} Offline (${proxyBind})`;
+  } else if (proxyAuthError) {
+    text = `${proxyPort} AUTH ERR`;
+    title = `Port ${proxyPort} Auth Error (${proxyBind}): ${proxyAuthError}`;
+  }
+  $("badge-proxy-text").textContent = text;
+  if ($("badge-tunnel-isolated")) $("badge-tunnel-isolated").title = title;
+  $("dot-proxy").className = "badge-dot " + (iso.proxy_reachable && !proxyAuthError ? "dot-brass" : "dot-eclipse");
+}
+
+function renderTopBarBadges(iso, proxyAuthError) {
   const adminBind = iso.admin_bind || "127.0.0.1:8030";
   const proxyBind = iso.proxy_bind || "127.0.0.1:8020";
   const bridgeBind = iso.bridge_bind || "127.0.0.1:8010";
@@ -103,49 +115,41 @@ export function renderTopBar(ov) {
   const bridgePort = bridgeBind.split(":").pop();
 
   $("badge-admin-text").textContent = `SEALED :${adminPort}`;
-  const adminBadge = $("badge-admin-sealed");
-  if (adminBadge) {
-    adminBadge.title = `SEALED ${adminBind} Local Only`;
-  }
+  if ($("badge-admin-sealed")) $("badge-admin-sealed").title = `SEALED ${adminBind} Local Only`;
+  setProxyTopBarBadge(iso, proxyBind, proxyPort, proxyAuthError);
 
-  $("badge-proxy-text").textContent = !iso.proxy_reachable
-    ? `${proxyPort} OFFLINE`
-    : (proxyAuthError ? `${proxyPort} AUTH ERR` : `${proxyPort} ISOLATED`);
-  const proxyBadge = $("badge-tunnel-isolated");
-  if (proxyBadge) {
-    proxyBadge.title = !iso.proxy_reachable
-      ? `Port ${proxyPort} Offline (${proxyBind})`
-      : (proxyAuthError
-        ? `Port ${proxyPort} Auth Error (${proxyBind}): ${proxyAuthError}`
-        : `Port ${proxyPort} Tunnel Isolated (${proxyBind})`);
-  }
-  const dotProxy = $("dot-proxy");
-  dotProxy.className = "badge-dot " + (iso.proxy_reachable && !proxyAuthError ? "dot-brass" : "dot-eclipse");
+  const bridgeOk = Boolean(iso.bridge_reachable);
+  $("badge-bridge-text").textContent = `${bridgePort} ${bridgeOk ? "OK" : "OFFLINE"}`;
+  if ($("badge-bridge-health")) $("badge-bridge-health").title = `BRIDGE ${bridgeBind} ${bridgeOk ? "SEALED" : "OFFLINE"}`;
+  $("dot-bridge").className = `badge-dot ${bridgeOk ? "dot-brass" : "dot-eclipse"}`;
 
-  $("badge-bridge-text").textContent = iso.bridge_reachable
-    ? `${bridgePort} OK`
-    : `${bridgePort} OFFLINE`;
-  const bridgeBadge = $("badge-bridge-health");
-  if (bridgeBadge) {
-    bridgeBadge.title = iso.bridge_reachable
-      ? `BRIDGE ${bridgeBind} SEALED`
-      : `BRIDGE ${bridgeBind} OFFLINE`;
-  }
-  const dotBridge = $("dot-bridge");
-  dotBridge.className = "badge-dot " + (iso.bridge_reachable ? "dot-brass" : "dot-eclipse");
+  const faultCount = (!iso.proxy_reachable || proxyAuthError ? 1 : 0) + (bridgeOk ? 0 : 1);
+  if ($("status-summary-dot")) $("status-summary-dot").className = `badge-dot ${faultCount === 0 ? "dot-brass" : "dot-eclipse"}`;
+  if ($("status-summary-text")) $("status-summary-text").textContent = faultCount === 0 ? "ALL OK" : `${faultCount} FAULT${faultCount > 1 ? "S" : ""}`;
+}
 
-  // Mobile/widget aggregate health summary button
-  const faultCount = (!iso.proxy_reachable || proxyAuthError ? 1 : 0) + (iso.bridge_reachable ? 0 : 1);
-  const summaryDot = $("status-summary-dot");
-  const summaryText = $("status-summary-text");
-  if (summaryDot) {
-    summaryDot.className = "badge-dot " + (faultCount === 0 ? "dot-brass" : "dot-eclipse");
-  }
-  if (summaryText) {
-    summaryText.textContent = faultCount === 0 ? "ALL OK" : `${faultCount} FAULT${faultCount > 1 ? "S" : ""}`;
-  }
+function reconcileSwitcherOptions(switcher, desiredOpts) {
+  const existingOpts = Array.from(switcher.options);
+  const unchanged =
+    existingOpts.length === desiredOpts.length &&
+    desiredOpts.every((d, i) => existingOpts[i].value === d.value && existingOpts[i].textContent === d.text);
+  if (unchanged) return;
+  const existingByVal = new Map(existingOpts.map((o) => [o.value, o]));
+  const desiredVals = new Set(desiredOpts.map((d) => d.value));
+  existingOpts.forEach((o) => { if (!desiredVals.has(o.value)) o.remove(); });
+  desiredOpts.forEach((d, idx) => {
+    let opt = existingByVal.get(d.value);
+    if (!opt) {
+      opt = document.createElement("option");
+      opt.value = d.value;
+    }
+    if (opt.textContent !== d.text) opt.textContent = d.text;
+    const refNode = switcher.options[idx] || null;
+    if (opt !== refNode) switcher.insertBefore(opt, refNode);
+  });
+}
 
-  // Populate server selector (aggregated /mcp, individual servers, and virtual bundles)
+function renderServerSwitcher(ov) {
   const switcher = $("mcp-switcher");
   const servers = ov.servers || [];
   const bundles = ov.bundles || [];
@@ -153,7 +157,7 @@ export function renderTopBar(ov) {
   const effectiveMode = String(ov.effective_aggregate_mode || ov.aggregate_mode || "auto").toLowerCase();
   const showAggregated = typeof ov.aggregate_active === "boolean"
     ? ov.aggregate_active
-    : (effectiveMode === "default" ? false : (effectiveMode === "aggregated" || enabledCount >= 2));
+    : (effectiveMode !== "default" && (effectiveMode === "aggregated" || enabledCount >= 2));
 
   const validValues = new Set(servers.map((s) => s.id));
   if (showAggregated) validValues.add("__aggregate__");
@@ -167,57 +171,24 @@ export function renderTopBar(ov) {
       resetTesterServerState();
     }
   }
-  const prevVal = state.selectedServerId;
 
   const desiredOpts = [];
-  if (showAggregated) {
-    desiredOpts.push({ value: "__aggregate__", text: "/mcp (aggregated)" });
-  }
-  if (servers.length === 0) {
-    desiredOpts.push({ value: "default", text: "/mcp/default" });
-  } else {
-    servers.forEach((srv) => {
-      desiredOpts.push({
-        value: srv.id,
-        text: `/mcp/${srv.id}${srv.is_default ? " (default)" : ""}`,
-      });
-    });
-  }
-  bundles.forEach((b) => {
-    desiredOpts.push({ value: b.id, text: `/mcp/${b.id} (bundle)` });
-  });
+  if (showAggregated) desiredOpts.push({ value: "__aggregate__", text: "/mcp (aggregated)" });
+  if (servers.length === 0) desiredOpts.push({ value: "default", text: "/mcp/default" });
+  else servers.forEach((srv) => desiredOpts.push({ value: srv.id, text: `/mcp/${srv.id}${srv.is_default ? " (default)" : ""}` }));
+  bundles.forEach((b) => desiredOpts.push({ value: b.id, text: `/mcp/${b.id} (bundle)` }));
 
-  const existingOpts = Array.from(switcher.options);
-  const unchanged =
-    existingOpts.length === desiredOpts.length &&
-    desiredOpts.every((d, i) => existingOpts[i].value === d.value && existingOpts[i].textContent === d.text);
-  if (!unchanged) {
-    const existingByVal = new Map(existingOpts.map((o) => [o.value, o]));
-    const desiredVals = new Set(desiredOpts.map((d) => d.value));
-    existingOpts.forEach((o) => {
-      if (!desiredVals.has(o.value)) o.remove();
-    });
-    desiredOpts.forEach((d, idx) => {
-      let opt = existingByVal.get(d.value);
-      if (!opt) {
-        opt = document.createElement("option");
-        opt.value = d.value;
-      }
-      if (opt.textContent !== d.text) {
-        opt.textContent = d.text;
-      }
-      const refNode = switcher.options[idx] || null;
-      if (opt !== refNode) {
-        switcher.insertBefore(opt, refNode);
-      }
-    });
-  }
-  if (switcher.value !== prevVal) {
-    switcher.value = prevVal;
-  }
+  reconcileSwitcherOptions(switcher, desiredOpts);
+  if (switcher.value !== state.selectedServerId) switcher.value = state.selectedServerId;
+}
 
-  // Pending OAuth badge on tab
-  const pendingCount = (ov.oauth && ov.oauth.pending_count) || 0;
+export function renderTopBar(ov) {
+  const iso = ov.isolation || {};
+  const oauth = ov.oauth || {};
+  renderTopBarBadges(iso, oauth.proxy_auth_error || "");
+  renderServerSwitcher(ov);
+
+  const pendingCount = oauth.pending_count || 0;
   const badge = $("tab-oauth-badge");
   badge.textContent = String(pendingCount);
   badge.classList.toggle("hidden", pendingCount === 0);
@@ -328,182 +299,142 @@ export function selectWorkerSlot(workerKey, { scrollIntoView = true } = {}) {
 }
 
 
-export function renderWorkersAndSessions(ov) {
-  const srvHealth = getSelectedServerHealth(ov);
-  const workersTbody = $("workers-tbody");
-  const sessionsTbody = $("sessions-tbody");
+function createBridgeUnreachableRow(headText) {
+  const tr = document.createElement("tr");
+  tr.dataset.emptyState = "unreachable";
+  const td = document.createElement("td");
+  td.colSpan = 9;
+  td.className = "empty-cell bridge-unreachable-cell";
+  const wrap = document.createElement("div");
+  wrap.className = "bridge-unreachable-box";
+  const head = document.createElement("div");
+  head.className = "text-eclipse bridge-unreachable-head";
+  head.textContent = headText;
+  const hint = document.createElement("div");
+  hint.className = "bridge-unreachable-hint text-muted";
+  hint.textContent = "Next steps: Start the local bridge (`python3 src/bridge.py`), check port 8010 parity, or run Readiness & Doctor.";
+  const actions = document.createElement("div");
+  actions.className = "action-row";
+  const diagBtn = document.createElement("button");
+  diagBtn.type = "button";
+  diagBtn.className = "btn btn-brass-outline-sm mono";
+  diagBtn.textContent = "Open Readiness & Doctor";
+  diagBtn.addEventListener("click", () => { if (tabActivator) tabActivator("diagnostics"); });
+  actions.appendChild(diagBtn);
+  wrap.appendChild(head);
+  wrap.appendChild(hint);
+  wrap.appendChild(actions);
+  td.appendChild(wrap);
+  tr.appendChild(td);
+  return tr;
+}
 
-  const isCombined = Boolean(srvHealth && srvHealth.combined);
-  const workers = (srvHealth && Array.isArray(srvHealth.workers)) ? srvHealth.workers : [];
-  const poolSize = (srvHealth && srvHealth.pool_size) || workers.length;
-  const routeLabel = state.selectedServerId === "__aggregate__"
-    ? "/mcp (aggregated)"
-    : `/mcp/${state.selectedServerId}`;
-  $("workers-meta").textContent = `${routeLabel} · ${poolSize} slots`;
-
-  let workerItems;
-  if (!ov.isolation || !ov.isolation.bridge_reachable) {
-    const bridgeBind = (ov.isolation && ov.isolation.bridge_bind) || "127.0.0.1:8010";
-    workerItems = [{
-      _placeholder: "unreachable",
-      headText: `Bridge unreachable at ${bridgeBind} (${ov.bridge_error || "connection refused"})`,
-    }];
-  } else if (workers.length === 0) {
-    workerItems = [{ _placeholder: "empty" }];
-  } else {
-    workerItems = workers;
+function createWorkerRow(w, idx) {
+  if (w._placeholder === "unreachable") return createBridgeUnreachableRow(w.headText);
+  const tr = document.createElement("tr");
+  if (w._placeholder === "empty") {
+    tr.dataset.emptyState = "empty";
+    const td = document.createElement("td");
+    td.colSpan = 9;
+    td.className = "empty-cell";
+    td.textContent = "No worker slots spawned yet (lazy pool).";
+    tr.appendChild(td);
+    return tr;
   }
-
-  reconcileKeyedRows(workersTbody, workerItems, {
-    getKey: (w, idx) => {
-      if (w._placeholder) return `__placeholder__:${w._placeholder}`;
-      const slotNum = w.slot !== undefined ? w.slot : idx;
-      return w._worker_key || `${w._server_id || state.selectedServerId}:${slotNum}`;
-    },
-    createRow: (w, idx) => {
-      const tr = document.createElement("tr");
-      if (w._placeholder === "unreachable") {
-        tr.dataset.emptyState = "unreachable";
-        const td = document.createElement("td");
-        td.colSpan = 9;
-        td.className = "empty-cell bridge-unreachable-cell";
-
-        const wrap = document.createElement("div");
-        wrap.className = "bridge-unreachable-box";
-
-        const head = document.createElement("div");
-        head.className = "text-eclipse bridge-unreachable-head";
-        head.textContent = w.headText;
-
-        const hint = document.createElement("div");
-        hint.className = "bridge-unreachable-hint text-muted";
-        hint.textContent = "Next steps: Start the local bridge (`python3 src/bridge.py`), check port 8010 parity, or run Readiness & Doctor.";
-
-        const actions = document.createElement("div");
-        actions.className = "action-row";
-        const diagBtn = document.createElement("button");
-        diagBtn.type = "button";
-        diagBtn.className = "btn btn-brass-outline-sm mono";
-        diagBtn.textContent = "Open Readiness & Doctor";
-        diagBtn.addEventListener("click", () => {
-          if (tabActivator) tabActivator("diagnostics");
-        });
-        actions.appendChild(diagBtn);
-
-        wrap.appendChild(head);
-        wrap.appendChild(hint);
-        wrap.appendChild(actions);
-        td.appendChild(wrap);
-        tr.appendChild(td);
-        return tr;
-      }
-      if (w._placeholder === "empty") {
-        tr.dataset.emptyState = "empty";
-        const td = document.createElement("td");
-        td.colSpan = 9;
-        td.className = "empty-cell";
-        td.textContent = "No worker slots spawned yet (lazy pool).";
-        tr.appendChild(td);
-        return tr;
-      }
-
-      const slotNum = w.slot !== undefined ? w.slot : idx;
-      const workerKey = w._worker_key || `${w._server_id || state.selectedServerId}:${slotNum}`;
-      tr.dataset.workerKey = workerKey;
-      tr.dataset.slot = String(slotNum);
-      for (let c = 0; c < 9; c++) {
-        const td = document.createElement("td");
-        if (c === 2) {
-          const span = document.createElement("span");
-          span.className = "state-pill";
-          td.appendChild(span);
-        }
-        tr.appendChild(td);
-      }
-      const onJump = () => {
-        if (tr.dataset.fault === "1") {
-          const sNum = Number(tr.dataset.slot);
-          const pVal = tr.dataset.pid ? Number(tr.dataset.pid) : null;
-          jumpToFaultLogs(sNum, pVal);
-        }
-      };
-      tr.addEventListener("click", onJump);
-      tr.addEventListener("keydown", (evt) => {
-        if (tr.dataset.fault === "1" && (evt.key === "Enter" || evt.key === " ")) {
-          evt.preventDefault();
-          onJump();
-        }
-      });
-      return tr;
-    },
-    updateRow: (tr, w, idx) => {
-      if (w._placeholder === "unreachable") {
-        const headEl = tr.querySelector(".bridge-unreachable-head");
-        if (headEl && headEl.textContent !== w.headText) {
-          headEl.textContent = w.headText;
-        }
-        return;
-      }
-      if (w._placeholder) return;
-
-      const slotNum = w.slot !== undefined ? w.slot : idx;
-      const workerKey = w._worker_key || `${w._server_id || state.selectedServerId}:${slotNum}`;
-      tr.dataset.workerKey = workerKey;
-      tr.dataset.slot = String(slotNum);
-      tr.dataset.pid = w.pid ? String(w.pid) : "";
-      tr.classList.toggle("is-selected", state.selectedWorkerSlot === workerKey);
-
-      const isBusy = (w.in_flight || 0) > 0 || (w.active_streams || 0) > 0;
-      const isFault = Boolean(!w.alive && w.pid);
-      const stateText = isFault ? "FAULT" : (isBusy ? "BUSY" : (w.alive ? (w.initialized ? "IDLE" : "INIT") : "COLD"));
-      const pillClass = isFault ? "state-pill is-error" : (isBusy ? "state-pill is-busy" : "state-pill");
-      const slotDisplay = isCombined && w._server_id
-        ? `${w._server_id} · SLOT_${String(slotNum).padStart(2, "0")}`
-        : `SLOT_${String(slotNum).padStart(2, "0")}`;
-
-      tr.dataset.fault = isFault ? "1" : "0";
-      tr.classList.toggle("is-fault-row", isFault);
-      if (isFault) {
-        if (tr.getAttribute("tabindex") !== "0") tr.setAttribute("tabindex", "0");
-        if (tr.getAttribute("role") !== "button") tr.setAttribute("role", "button");
-        const aria = `Inspect bridge error logs for faulted ${slotDisplay}`;
-        if (tr.getAttribute("aria-label") !== aria) tr.setAttribute("aria-label", aria);
-        tr.title = "Click or press Enter to filter Wire Log to Bridge · ERROR";
-      } else {
-        tr.removeAttribute("tabindex");
-        tr.removeAttribute("role");
-        tr.removeAttribute("aria-label");
-        tr.removeAttribute("title");
-      }
-
-      const cells = [
-        slotDisplay,
-        w.pid ? String(w.pid) : "—",
-        isFault ? "FAULT · LOGS" : stateText,
-        String(w.in_flight || 0),
-        String(w.active_streams || 0),
-        w.last_rpc_age_s !== null && w.last_rpc_age_s !== undefined ? `${Number(w.last_rpc_age_s).toFixed(1)}s` : "—",
-        String(w.total_requests || 0),
-        String(w.restarts || 0),
-        w.protocol_version || "—",
-      ];
-      cells.forEach((val, cellIdx) => {
-        const td = tr.children[cellIdx];
-        if (!td) return;
-        if (cellIdx === 2) {
-          const span = td.firstElementChild;
-          if (span) {
-            if (span.className !== pillClass) span.className = pillClass;
-            if (span.textContent !== val) span.textContent = val;
-          }
-        } else if (td.textContent !== val) {
-          td.textContent = val;
-        }
-      });
-    },
+  const slotNum = w.slot !== undefined ? w.slot : idx;
+  tr.dataset.workerKey = w._worker_key || `${w._server_id || state.selectedServerId}:${slotNum}`;
+  tr.dataset.slot = String(slotNum);
+  for (let c = 0; c < 9; c++) {
+    const td = document.createElement("td");
+    if (c === 2) {
+      const span = document.createElement("span");
+      span.className = "state-pill";
+      td.appendChild(span);
+    }
+    tr.appendChild(td);
+  }
+  const onJump = () => {
+    if (tr.dataset.fault === "1") jumpToFaultLogs(Number(tr.dataset.slot), tr.dataset.pid ? Number(tr.dataset.pid) : null);
+  };
+  tr.addEventListener("click", onJump);
+  tr.addEventListener("keydown", (evt) => {
+    if (tr.dataset.fault === "1" && (evt.key === "Enter" || evt.key === " ")) { evt.preventDefault(); onJump(); }
   });
+  return tr;
+}
 
-  const sessions = (srvHealth && Array.isArray(srvHealth.sessions)) ? srvHealth.sessions : [];
+function applyFaultRowAccessibility(tr, isFault, slotDisplay) {
+  tr.dataset.fault = isFault ? "1" : "0";
+  tr.classList.toggle("is-fault-row", isFault);
+  if (isFault) {
+    if (tr.getAttribute("tabindex") !== "0") tr.setAttribute("tabindex", "0");
+    if (tr.getAttribute("role") !== "button") tr.setAttribute("role", "button");
+    const aria = `Inspect bridge error logs for faulted ${slotDisplay}`;
+    if (tr.getAttribute("aria-label") !== aria) tr.setAttribute("aria-label", aria);
+    tr.title = "Click or press Enter to filter Wire Log to Bridge · ERROR";
+  } else {
+    tr.removeAttribute("tabindex");
+    tr.removeAttribute("role");
+    tr.removeAttribute("aria-label");
+    tr.removeAttribute("title");
+  }
+}
+
+function computeWorkerRowCells(w, slotDisplay, isFault, isBusy) {
+  let stateText = "COLD";
+  if (isFault) stateText = "FAULT · LOGS";
+  else if (isBusy) stateText = "BUSY";
+  else if (w.alive) stateText = w.initialized ? "IDLE" : "INIT";
+  const pillClass = isFault ? "state-pill is-error" : (isBusy ? "state-pill is-busy" : "state-pill");
+  const ageText = w.last_rpc_age_s != null ? `${Number(w.last_rpc_age_s).toFixed(1)}s` : "—";
+  const cells = [
+    slotDisplay,
+    w.pid ? String(w.pid) : "—",
+    stateText,
+    String(w.in_flight || 0),
+    String(w.active_streams || 0),
+    ageText,
+    String(w.total_requests || 0),
+    String(w.restarts || 0),
+    w.protocol_version || "—",
+  ];
+  return { cells, pillClass };
+}
+
+function updateWorkerRow(tr, w, idx, isCombined) {
+  if (w._placeholder) {
+    if (w._placeholder === "unreachable") {
+      const headEl = tr.querySelector(".bridge-unreachable-head");
+      if (headEl && headEl.textContent !== w.headText) headEl.textContent = w.headText;
+    }
+    return;
+  }
+  const slotNum = w.slot !== undefined ? w.slot : idx;
+  const workerKey = w._worker_key || `${w._server_id || state.selectedServerId}:${slotNum}`;
+  tr.dataset.workerKey = workerKey;
+  tr.dataset.slot = String(slotNum);
+  tr.dataset.pid = w.pid ? String(w.pid) : "";
+  tr.classList.toggle("is-selected", state.selectedWorkerSlot === workerKey);
+
+  const isBusy = (w.in_flight || 0) > 0 || (w.active_streams || 0) > 0;
+  const isFault = Boolean(!w.alive && w.pid);
+  const slotDisplay = isCombined && w._server_id ? `${w._server_id} · SLOT_${String(slotNum).padStart(2, "0")}` : `SLOT_${String(slotNum).padStart(2, "0")}`;
+  applyFaultRowAccessibility(tr, isFault, slotDisplay);
+
+  const { cells, pillClass } = computeWorkerRowCells(w, slotDisplay, isFault, isBusy);
+  cells.forEach((val, cellIdx) => {
+    const td = tr.children[cellIdx];
+    if (!td) return;
+    if (cellIdx === 2 && td.firstElementChild) {
+      if (td.firstElementChild.className !== pillClass) td.firstElementChild.className = pillClass;
+      if (td.firstElementChild.textContent !== val) td.firstElementChild.textContent = val;
+    } else if (td.textContent !== val) {
+      td.textContent = val;
+    }
+  });
+}
+
+function renderSessionsTable(sessionsTbody, sessions, isCombined) {
   $("sessions-meta").textContent = `${sessions.length} active`;
   sessionsTbody.textContent = "";
   if (sessions.length === 0) {
@@ -514,27 +445,47 @@ export function renderWorkersAndSessions(ov) {
     td.textContent = "No active virtual sessions.";
     tr.appendChild(td);
     sessionsTbody.appendChild(tr);
-  } else {
-    sessions.forEach((s) => {
-      const tr = document.createElement("tr");
-      const slotLabel = s.worker_id !== undefined
-        ? (isCombined && s._server_id
-          ? `${s._server_id} · SLOT_${String(s.worker_id).padStart(2, "0")}`
-          : `SLOT_${String(s.worker_id).padStart(2, "0")}`)
-        : (isCombined && s._server_id ? s._server_id : "—");
-      const vals = [
-        s.session_id || s.id || "***",
-        slotLabel,
-        s.age_s !== undefined ? `${Number(s.age_s).toFixed(1)}s` : "—",
-        s.idle_s !== undefined ? `${Number(s.idle_s).toFixed(1)}s` : "—",
-        String(s.sse_queues !== undefined ? s.sse_queues : (s.active_streams || 0)),
-      ];
-      vals.forEach((v) => {
-        const td = document.createElement("td");
-        td.textContent = v;
-        tr.appendChild(td);
-      });
-      sessionsTbody.appendChild(tr);
-    });
+    return;
   }
+  sessions.forEach((s) => {
+    const tr = document.createElement("tr");
+    const slotLabel = s.worker_id !== undefined
+      ? (isCombined && s._server_id ? `${s._server_id} · SLOT_${String(s.worker_id).padStart(2, "0")}` : `SLOT_${String(s.worker_id).padStart(2, "0")}`)
+      : (isCombined && s._server_id ? s._server_id : "—");
+    const vals = [
+      s.session_id || s.id || "***",
+      slotLabel,
+      s.age_s !== undefined ? `${Number(s.age_s).toFixed(1)}s` : "—",
+      s.idle_s !== undefined ? `${Number(s.idle_s).toFixed(1)}s` : "—",
+      String(s.sse_queues !== undefined ? s.sse_queues : (s.active_streams || 0)),
+    ];
+    vals.forEach((v) => { const td = document.createElement("td"); td.textContent = v; tr.appendChild(td); });
+    sessionsTbody.appendChild(tr);
+  });
+}
+
+export function renderWorkersAndSessions(ov) {
+  const srvHealth = getSelectedServerHealth(ov);
+  const isCombined = Boolean(srvHealth && srvHealth.combined);
+  const workers = (srvHealth && Array.isArray(srvHealth.workers)) ? srvHealth.workers : [];
+  const poolSize = (srvHealth && srvHealth.pool_size) || workers.length;
+  const routeLabel = state.selectedServerId === "__aggregate__" ? "/mcp (aggregated)" : `/mcp/${state.selectedServerId}`;
+  $("workers-meta").textContent = `${routeLabel} · ${poolSize} slots`;
+
+  let workerItems;
+  if (!ov.isolation || !ov.isolation.bridge_reachable) {
+    const bridgeBind = (ov.isolation && ov.isolation.bridge_bind) || "127.0.0.1:8010";
+    workerItems = [{ _placeholder: "unreachable", headText: `Bridge unreachable at ${bridgeBind} (${ov.bridge_error || "connection refused"})` }];
+  } else {
+    workerItems = workers.length === 0 ? [{ _placeholder: "empty" }] : workers;
+  }
+
+  reconcileKeyedRows($("workers-tbody"), workerItems, {
+    getKey: (w, idx) => (w._placeholder ? `__placeholder__:${w._placeholder}` : (w._worker_key || `${w._server_id || state.selectedServerId}:${w.slot !== undefined ? w.slot : idx}`)),
+    createRow: createWorkerRow,
+    updateRow: (tr, w, idx) => updateWorkerRow(tr, w, idx, isCombined),
+  });
+
+  const sessions = (srvHealth && Array.isArray(srvHealth.sessions)) ? srvHealth.sessions : [];
+  renderSessionsTable($("sessions-tbody"), sessions, isCombined);
 }

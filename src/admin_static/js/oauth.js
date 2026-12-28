@@ -26,138 +26,122 @@ export async function loadOAuthState() {
   renderOAuthState(res.data);
 }
 
+function createEmptyTableRow(colSpan, text) {
+  const tr = document.createElement("tr");
+  tr.dataset.emptyRow = "1";
+  const td = document.createElement("td");
+  td.colSpan = colSpan;
+  td.className = "empty-cell";
+  td.textContent = text;
+  tr.appendChild(td);
+  return tr;
+}
+
+function createOAuthClientRow(cli) {
+  if (cli._empty) return createEmptyTableRow(5, "No registered OAuth clients.");
+  const tr = document.createElement("tr");
+  const cid = String(cli.client_id || "");
+  tr.setAttribute("data-client-id", cid);
+  for (let i = 0; i < 4; i++) tr.appendChild(document.createElement("td"));
+  const actTd = document.createElement("td");
+  const revBtn = document.createElement("button");
+  revBtn.type = "button";
+  revBtn.className = "btn btn-eclipse-sm mono";
+  revBtn.textContent = "Revoke Client";
+  revBtn.addEventListener("click", () => revokeClient(cid, revBtn));
+  actTd.appendChild(revBtn);
+  tr.appendChild(actTd);
+  return tr;
+}
+
+function updateOAuthClientRow(tr, cli) {
+  if (cli._empty) return;
+  const vals = [
+    `${cli.client_name || "Unnamed"} (${cli.client_id})`,
+    cli.auth_method || "—",
+    cli.has_secret ? "CONFIGURED" : "PUBLIC",
+    (cli.redirect_uris || []).join(", ") || "—",
+  ];
+  vals.forEach((v, idx) => {
+    const td = tr.children[idx];
+    if (td && td.textContent !== v) td.textContent = v;
+  });
+}
+
+function createOAuthTokenRow(tok) {
+  if (tok._empty) return createEmptyTableRow(7, "No active access or refresh tokens.");
+  const tr = document.createElement("tr");
+  const tid = String(tok.token_id || "");
+  tr.setAttribute("data-token-id", tid);
+  for (let i = 0; i < 6; i++) tr.appendChild(document.createElement("td"));
+  const actTd = document.createElement("td");
+  const revBtn = document.createElement("button");
+  revBtn.type = "button";
+  revBtn.className = "btn btn-eclipse-sm mono";
+  revBtn.textContent = "Revoke";
+  revBtn.addEventListener("click", () => revokeSingleToken(tid, revBtn));
+  actTd.appendChild(revBtn);
+  tr.appendChild(actTd);
+  return tr;
+}
+
+function updateOAuthTokenRow(tr, tok) {
+  if (tok._empty) return;
+  const expiryLabel = tok.non_expiring ? "NON-EXPIRING" : formatRemaining(tok.expires_at);
+  const vals = [
+    tok.token_preview || "***",
+    (tok.type || "").toUpperCase(),
+    tok.client_id || "—",
+    tok.resource || "/mcp",
+    tok.scope || "—",
+    expiryLabel,
+  ];
+  vals.forEach((v, idx) => {
+    const td = tr.children[idx];
+    if (!td) return;
+    if (idx === 5 && tok.non_expiring) {
+      const existingPill = td.querySelector(".state-pill");
+      if (!existingPill || existingPill.textContent !== "NON-EXPIRING") {
+        td.textContent = "";
+        const pill = document.createElement("span");
+        pill.className = "state-pill is-busy";
+        pill.textContent = "NON-EXPIRING";
+        td.appendChild(pill);
+      }
+    } else if (td.querySelector(".state-pill") || td.textContent !== v) {
+      td.textContent = v;
+    }
+  });
+}
+
+function disarmRowButton(tr) {
+  const btn = tr.querySelector("button");
+  if (btn) disarmButton(btn);
+}
+
 export function renderOAuthState(data) {
-  const sourceBadge = $("oauth-source-badge");
   const isProxy = data.source === "proxy";
-  sourceBadge.textContent = isProxy ? "SOURCE: LIVE PROXY" : "SOURCE: OFFLINE STORE";
+  $("oauth-source-badge").textContent = isProxy ? "SOURCE: LIVE PROXY" : "SOURCE: OFFLINE STORE";
 
   const pending = data.pending || [];
   const clients = data.clients || [];
   const tokens = data.tokens || [];
-
   $("oauth-pending-count").textContent = `${pending.length} pending`;
   $("oauth-clients-count").textContent = `${clients.length} clients`;
   $("oauth-tokens-count").textContent = `${tokens.length} tokens`;
 
-  // Pending Tarot Covenant cards (keyed reconciliation by request_id)
-  const grid = $("oauth-pending-grid");
-  reconcilePendingCovenants(grid, pending, handlePendingAction);
-
-  // Registered Clients (keyed reconciliation by client_id)
-  const cTbody = $("oauth-clients-tbody");
-  const clientItems = clients.length === 0 ? [{ _empty: true }] : clients;
-  reconcileKeyedRows(cTbody, clientItems, {
+  reconcilePendingCovenants($("oauth-pending-grid"), pending, handlePendingAction);
+  reconcileKeyedRows($("oauth-clients-tbody"), clients.length === 0 ? [{ _empty: true }] : clients, {
     getKey: (cli) => (cli._empty ? "__empty__" : String(cli.client_id || "")),
-    createRow: (cli) => {
-      const tr = document.createElement("tr");
-      if (cli._empty) {
-        tr.dataset.emptyRow = "1";
-        const td = document.createElement("td");
-        td.colSpan = 5;
-        td.className = "empty-cell";
-        td.textContent = "No registered OAuth clients.";
-        tr.appendChild(td);
-        return tr;
-      }
-      const cid = String(cli.client_id || "");
-      tr.setAttribute("data-client-id", cid);
-      for (let i = 0; i < 4; i++) {
-        tr.appendChild(document.createElement("td"));
-      }
-      const actTd = document.createElement("td");
-      const revBtn = document.createElement("button");
-      revBtn.type = "button";
-      revBtn.className = "btn btn-eclipse-sm mono";
-      revBtn.textContent = "Revoke Client";
-      revBtn.addEventListener("click", () => revokeClient(cid, revBtn));
-      actTd.appendChild(revBtn);
-      tr.appendChild(actTd);
-      return tr;
-    },
-    updateRow: (tr, cli) => {
-      if (cli._empty) return;
-      const vals = [
-        `${cli.client_name || "Unnamed"} (${cli.client_id})`,
-        cli.auth_method || "—",
-        cli.has_secret ? "CONFIGURED" : "PUBLIC",
-        (cli.redirect_uris || []).join(", ") || "—",
-      ];
-      vals.forEach((v, cellIdx) => {
-        const td = tr.children[cellIdx];
-        if (td && td.textContent !== v) {
-          td.textContent = v;
-        }
-      });
-    },
-    onRemove: (tr) => {
-      const btn = tr.querySelector("button");
-      if (btn) disarmButton(btn);
-    },
+    createRow: createOAuthClientRow,
+    updateRow: updateOAuthClientRow,
+    onRemove: disarmRowButton,
   });
-
-  // Active Tokens (keyed reconciliation by token_id)
-  const tTbody = $("oauth-tokens-tbody");
-  const tokenItems = tokens.length === 0 ? [{ _empty: true }] : tokens;
-  reconcileKeyedRows(tTbody, tokenItems, {
+  reconcileKeyedRows($("oauth-tokens-tbody"), tokens.length === 0 ? [{ _empty: true }] : tokens, {
     getKey: (tok) => (tok._empty ? "__empty__" : String(tok.token_id || "")),
-    createRow: (tok) => {
-      const tr = document.createElement("tr");
-      if (tok._empty) {
-        tr.dataset.emptyRow = "1";
-        const td = document.createElement("td");
-        td.colSpan = 7;
-        td.className = "empty-cell";
-        td.textContent = "No active access or refresh tokens.";
-        tr.appendChild(td);
-        return tr;
-      }
-      const tid = String(tok.token_id || "");
-      tr.setAttribute("data-token-id", tid);
-      for (let i = 0; i < 6; i++) {
-        tr.appendChild(document.createElement("td"));
-      }
-      const actTd = document.createElement("td");
-      const revBtn = document.createElement("button");
-      revBtn.type = "button";
-      revBtn.className = "btn btn-eclipse-sm mono";
-      revBtn.textContent = "Revoke";
-      revBtn.addEventListener("click", () => revokeSingleToken(tid, revBtn));
-      actTd.appendChild(revBtn);
-      tr.appendChild(actTd);
-      return tr;
-    },
-    updateRow: (tr, tok) => {
-      if (tok._empty) return;
-      const expiryLabel = tok.non_expiring ? "NON-EXPIRING" : formatRemaining(tok.expires_at);
-      const vals = [
-        tok.token_preview || "***",
-        (tok.type || "").toUpperCase(),
-        tok.client_id || "—",
-        tok.resource || "/mcp",
-        tok.scope || "—",
-        expiryLabel,
-      ];
-      vals.forEach((v, cellIdx) => {
-        const td = tr.children[cellIdx];
-        if (!td) return;
-        if (cellIdx === 5 && tok.non_expiring) {
-          const existingPill = td.querySelector(".state-pill");
-          if (!existingPill || existingPill.textContent !== "NON-EXPIRING") {
-            td.textContent = "";
-            const pill = document.createElement("span");
-            pill.className = "state-pill is-busy";
-            pill.textContent = "NON-EXPIRING";
-            td.appendChild(pill);
-          }
-        } else if (td.querySelector(".state-pill") || td.textContent !== v) {
-          td.textContent = v;
-        }
-      });
-    },
-    onRemove: (tr) => {
-      const btn = tr.querySelector("button");
-      if (btn) disarmButton(btn);
-    },
+    createRow: createOAuthTokenRow,
+    updateRow: updateOAuthTokenRow,
+    onRemove: disarmRowButton,
   });
 }
 

@@ -161,7 +161,7 @@ All Admin requests require a single loopback `Host` header and reject forwarding
 
 | Method(s) | Route | Auth / CSRF | Purpose |
 | --- | --- | --- | --- |
-| `GET`, `HEAD` | `/`, `/index.html`, `/static/app.css`, `/static/app.js`, `/static/js/*.js` | Loopback boundary | Serves the Astrolabe Local Admin GUI static assets. |
+| `GET`, `HEAD` | `/`, `/index.html`, `/static/css/*.css`, `/static/app.js`, `/static/js/*.js` | Loopback boundary | Serves the Astrolabe Local Admin GUI static assets. |
 | `GET`, `HEAD` | `/favicon.ico` | Loopback boundary | Returns `204 No Content` with security headers to prevent browser 404 console errors. |
 | `GET`, `HEAD` | `/api/health` | Loopback boundary | Unauthenticated loopback health check (`ok`, ports, `owner_code_configured`). |
 | `GET` | `/api/auth/session` | Loopback boundary | Returns `{"authenticated": false}` or `{"authenticated": true, "csrf_token", "expires_at"}`. |
