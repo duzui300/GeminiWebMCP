@@ -421,6 +421,18 @@ class PoolRegistry:
                 tool_filter_bundles.append(bid)
         return changed_servers, tool_filter_servers, changed_bundles, tool_filter_bundles
 
+    def update_reload_context(
+        self,
+        *,
+        env: Optional[Mapping[str, str]] = None,
+        config: Optional[BridgeConfig] = None,
+    ) -> None:
+        """Update registry env/config used by subsequent hot reloads."""
+        if env is not None:
+            self._registry_env = dict(env)
+        if config is not None:
+            self._config = config
+
     def reload(self, configs: Any = None, default_server: Optional[str] = None) -> Dict[str, Any]:
         """Atomically update server configs, stopping removed/modified pools and keeping unchanged ones."""
         if configs is None:

@@ -565,8 +565,131 @@
         </div>
       </section>
 
-      <!-- Right Pane: 5 Administration Tabs -->
+      <!-- Right Pane: Simple Mode (default) + Advanced Administration Console -->
       <section class="pane pane-right" aria-label="Administration Console">
+        <div id="simple-workspace" class="simple-workspace" aria-label="Simple mode">
+          <div class="simple-hero card-panel">
+            <div class="simple-hero-top">
+              <div>
+                <div class="simple-eyebrow mono">ASTROLABE · SIMPLE MODE</div>
+                <h2 class="simple-title">Connect Gemini in 30 seconds</h2>
+                <p class="simple-sub">Copy the connect URL and finish setup in Gemini. Approval requests appear right here, with no CLI needed.</p>
+              </div>
+              <div class="simple-hero-actions">
+                <div id="simple-status-pill" class="simple-status-pill is-busy" role="status" aria-live="polite">
+                  <span id="simple-status-dot" class="badge-dot dot-muted"></span>
+                  <span id="simple-status-text" class="mono">Connecting…</span>
+                </div>
+                <button id="mode-toggle-btn" type="button" class="btn btn-outline-sm mono" aria-pressed="false" aria-controls="advanced-console">Advanced settings</button>
+              </div>
+            </div>
+          </div>
+
+          <section id="simple-pending-card" class="card-panel simple-pending hidden" aria-live="assertive" aria-label="Pending OAuth authorization">
+            <div class="simple-pending-head">
+              <div>
+                <div class="simple-eyebrow mono">AUTHORIZATION REQUESTS</div>
+                <h3 class="simple-pending-title">A new connection is waiting for your approval</h3>
+              </div>
+              <span id="simple-pending-count" class="pill-count mono">0</span>
+            </div>
+            <div id="simple-pending-list" class="simple-pending-list"></div>
+          </section>
+
+          <section class="card-panel simple-connect-card" aria-label="Gemini connection">
+            <div class="simple-section-head">
+              <h3 class="ceremonial-label">Connect Gemini</h3>
+              <span class="badge-tag mono">STEP 1</span>
+            </div>
+            <p class="help-text mono">Copy the URL below into a custom MCP connector in Gemini Web. The public URL automatically uses your active HTTPS / Tailscale hostname.</p>
+            <div class="simple-url-row">
+              <code id="simple-gemini-url" class="simple-url mono">Loading connect URL…</code>
+              <button id="simple-copy-url-btn" type="button" class="btn btn-brass ceremonial">Copy Gemini URL</button>
+            </div>
+            <div id="simple-host-hint" class="help-text mono"></div>
+            <div id="simple-host-fix-row" class="action-row hidden">
+              <button id="simple-host-fix-btn" type="button" class="btn btn-brass-outline-sm mono">Enable detected Tailscale hostname</button>
+            </div>
+            <ol class="simple-steps mono">
+              <li>Copy the URL into the MCP connector settings in Gemini.</li>
+              <li>Come back here. If Gemini requests authorization, an Approve connection card appears at the top.</li>
+              <li>Click Approve connection and Gemini finishes connecting automatically. Use Test connection anytime to re-check.</li>
+            </ol>
+          </section>
+
+          <section class="card-panel simple-tools-card" aria-label="My tools">
+            <div class="simple-section-head">
+              <div>
+                <h3 class="ceremonial-label">My Tools (MCP Servers)</h3>
+                <p class="help-text mono">Manage tools like an app list. Paste an npx / uvx command or standard MCP JSON to add one.</p>
+              </div>
+              <span id="simple-tools-count" class="badge-tag mono">0 tools</span>
+            </div>
+            <div class="simple-add-row">
+              <label class="sr-only" for="simple-add-input">Paste npx or uvx command or MCP JSON</label>
+              <textarea id="simple-add-input" class="textarea-field mono" rows="3" placeholder="npx -y @modelcontextprotocol/server-filesystem C:\path&#10;or paste {&quot;mcpServers&quot;: {...}} JSON"></textarea>
+              <button id="simple-add-btn" type="button" class="btn btn-brass ceremonial">Add tool</button>
+            </div>
+            <div id="simple-add-error" class="banner is-error hidden mono" role="alert"></div>
+            <div id="simple-tools-list" class="simple-tools-list"></div>
+          </section>
+
+          <section class="card-panel simple-health-card" aria-label="One-click health check">
+            <div class="simple-section-head">
+              <div>
+                <h3 class="ceremonial-label">One-click health check &amp; repair</h3>
+                <p class="help-text mono">Automatically checks local processes, public HTTPS reachability, OAuth state, and every MCP tool.</p>
+              </div>
+              <button id="simple-test-btn" type="button" class="btn btn-brass-outline-sm ceremonial">Test connection</button>
+            </div>
+            <div id="simple-health-summary" class="simple-health-summary mono">Not checked yet. Click Test connection to start.</div>
+            <div id="simple-health-results" class="simple-health-results" aria-live="polite"></div>
+          </section>
+
+          <div class="simple-footer">
+            <span class="mono text-muted">Technical details are folded into Advanced settings</span>
+            <button id="simple-open-advanced-btn" type="button" class="btn btn-outline-sm mono">Advanced settings / Developer mode</button>
+          </div>
+        </div>
+
+        <!-- Right Pane: 5 Administration Tabs -->
+        <div id="advanced-console" class="advanced-console hidden">
+        <div class="advanced-return-bar">
+          <span class="mono text-muted">Advanced settings / Developer mode</span>
+          <button id="advanced-simple-toggle-btn" type="button" class="btn btn-brass-outline-sm mono">Back to Simple mode</button>
+        </div>
+        <section id="unified-settings-card" class="card-panel unified-settings-card" aria-label="Unified configuration">
+          <div class="section-head">
+            <div>
+              <h4 class="ceremonial-label">UNIFIED CONFIGURATION</h4>
+              <p class="help-text mono">Single config source: writes &lt;conf&gt;/env, host files, and mcp_servers.json; saving hot-reloads Bridge and Proxy immediately and Admin reads it live.</p>
+            </div>
+            <span id="settings-source-badge" class="badge-tag mono">LOADING</span>
+          </div>
+          <div class="form-grid">
+            <div class="form-group">
+              <label class="field-label mono" for="settings-public-host">Public HTTPS Host</label>
+              <input id="settings-public-host" type="text" class="input-field mono" placeholder="box.tail.ts.net" autocomplete="off">
+            </div>
+            <div class="form-group">
+              <label class="field-label mono" for="settings-base-domain">Public Base Domain</label>
+              <input id="settings-base-domain" type="text" class="input-field mono" placeholder="tail.ts.net" autocomplete="off">
+            </div>
+            <div class="form-group">
+              <label class="field-label mono" for="settings-aggregate-mode">Aggregate Mode</label>
+              <select id="settings-aggregate-mode" class="select-field mono">
+                <option value="auto">auto (2+ enabled servers)</option>
+                <option value="aggregated">aggregated (merge enabled servers)</option>
+                <option value="default">default (pin default server)</option>
+              </select>
+            </div>
+          </div>
+          <div class="action-row">
+            <button id="btn-settings-save" type="button" class="btn btn-brass-sm ceremonial">Save &amp; hot-reload</button>
+            <button id="btn-settings-detect" type="button" class="btn btn-outline-sm mono">Auto-detect Tailscale</button>
+            <span id="settings-status" class="help-text mono" role="status" aria-live="polite"></span>
+          </div>
+        </section>
         <div class="tab-bar-wrap" id="tab-bar-wrap">
           <nav class="tab-bar" id="admin-tab-bar" role="tablist" aria-label="Administration Tabs">
             <button id="tab-workers" class="tab-btn active ceremonial" role="tab" aria-selected="true" aria-controls="panel-workers" tabindex="0" data-tab="workers" type="button">Workers &amp; Wire Log</button>
@@ -1164,6 +1287,7 @@
           <div id="diag-groups-container" class="diag-groups-grid">
             <div class="empty-cell mono">Click "Run Diagnostics" to run all 15 setup readiness checks.</div>
           </div>
+        </div>
         </div>
       </section>
     </main>

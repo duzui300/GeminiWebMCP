@@ -21,6 +21,7 @@ from . import (
     oauth_service,
     rpc_client,
     servers_service,
+    simple_api,
 )
 from .config import (
     DEFAULT_CLIENT_SOCKET_TIMEOUT,
@@ -59,6 +60,13 @@ _JS_MODULES: Tuple[str, ...] = (
     "oauth.js",
     "tester.js",
     "diagnostics.js",
+    "simple_dom.js",
+    "simple_logic.js",
+    "simple_home.js",
+    "simple_tools.js",
+    "simple_health.js",
+    "simple_settings.js",
+    "simple.js",
 )
 
 _STATIC_DIR = os.path.join(_SRC_DIR, "admin_static")
@@ -304,6 +312,20 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
 
     def _dispatch_api(self, parsed: urllib.parse.ParseResult) -> None:
         parts = [urllib.parse.unquote(p) for p in parsed.path.split("/") if p]
+        if parts == ["api", "home"]:
+            return self._route_method("GET", self._handle_home)
+        if parts == ["api", "settings"]:
+            if self.command == "GET":
+                return self._send_json(*self._handle_settings(parsed.query))
+            if self.command == "POST":
+                return self._route_with_body(self._handle_settings_update)
+            return self._send_json(405, {"error": "method_not_allowed"})
+        if parts == ["api", "health-check"]:
+            return self._route_method("GET", self._handle_health_check)
+        if parts == ["api", "health-check", "repair"]:
+            if self.command != "POST":
+                return self._send_json(405, {"error": "method_not_allowed"})
+            return self._route_with_body(self._handle_health_repair)
         if parts == ["api", "overview"]:
             return self._route_method("GET", self._handle_overview)
         if parts == ["api", "diagnostics"]:
@@ -388,6 +410,24 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
             proxy_caller=self._proxy_call,
         )
 
+    def _handle_home(self) -> Tuple[int, Dict[str, Any]]:
+        return simple_api.handle_home(self.server, self._bridge_call, self._proxy_call)
+
+    def _handle_settings(self, query: str) -> Tuple[int, Dict[str, Any]]:
+        return simple_api.handle_settings(self.server, query, self._bridge_call, self._proxy_call)
+
+    def _handle_settings_update(self, body: Any) -> Tuple[int, Dict[str, Any]]:
+        return simple_api.handle_settings_update(self.server, body, self._bridge_call, self._proxy_call)
+
+    def _handle_health_check(self) -> Tuple[int, Dict[str, Any]]:
+        return simple_api.handle_health_check(self.server, self._bridge_call, self._proxy_call)
+
+    def _handle_health_repair(self, body: Any) -> Tuple[int, Dict[str, Any]]:
+        return simple_api.handle_health_repair(self.server, body, self._bridge_call, self._proxy_call)
+
+    def _handle_quick_add(self, body: Any) -> Tuple[int, Dict[str, Any]]:
+        return simple_api.handle_quick_add(self.server, body, self._bridge_call, self._proxy_call)
+
     def _handle_mcp_test(self, body: Any) -> Tuple[int, Dict[str, Any]]:
         return mcp_tester.run_mcp_test(
             body,
@@ -422,6 +462,8 @@ class AdminRequestHandler(http.server.BaseHTTPRequestHandler):
                     lambda b: servers_service.create_server(b, **self._server_kwargs())
                 )
             return self._send_json(405, {"error": "method_not_allowed"})
+        if self.command == "POST" and parts == ["api", "servers", "quick-add"]:
+            return self._route_with_body(self._handle_quick_add)
         if self.command == "POST" and parts == ["api", "servers", "validate"]:
             return self._route_with_body(lambda b: servers_service.validate_server(
                 b,

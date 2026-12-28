@@ -19,6 +19,7 @@ import { updateSetupReadinessBanner, renderTopBar, setTabActivator } from "../..
 import { updateOuterOAuthArc, setAstrolabeHandlers, renderAstrolabe } from "../../src/admin_static/js/astrolabe.js";
 import { setImportCallbacks, runImport } from "../../src/admin_static/js/servers_import.js";
 import { loadOAuthState, revokeClient, revokeSingleToken, revokeAllTokens } from "../../src/admin_static/js/oauth.js";
+import { statusMeta, formatSecondsLeft, pendingClientLabel, hostHintText, summarizeToolCounts } from "../../src/admin_static/js/simple_logic.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const STATIC_DIR = path.resolve(__dirname, "../../src/admin_static");
@@ -722,3 +723,15 @@ test("astrolabe: setAstrolabeHandlers injects fault log jump and worker selectio
   });
 });
 
+
+test("simple_logic: status, pending, host hint, and tool count labels are human-readable", () => {
+  assert.deepEqual(statusMeta("ready"), { key: "ready", label: "Ready", pillClass: "is-ready", dotClass: "dot-brass" });
+  assert.equal(statusMeta("waiting_auth").label, "Waiting for authorization");
+  assert.equal(statusMeta("needs_action").label, "Needs attention");
+  assert.equal(formatSecondsLeft(1000 + 45, 1000000), "45s");
+  assert.equal(formatSecondsLeft(1000 + 180, 1000000), "3 min");
+  assert.equal(pendingClientLabel({ client_name: "Gemini Web", client_id: "cid" }), "Gemini Web");
+  assert.equal(hostHintText({ public_host_source: "configured", public_host: "box.tail.ts.net" }).includes("box.tail.ts.net"), true);
+  assert.equal(hostHintText({ public_host_source: "tailscale_detected", detected_public_host: "det.tail.ts.net" }).includes("Detected Tailscale"), true);
+  assert.equal(summarizeToolCounts([{ enabled: true }, { enabled: false }]), "2 tools · 1 enabled");
+});

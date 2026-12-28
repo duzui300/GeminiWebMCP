@@ -5,9 +5,12 @@ Python 3.9+ standard library only.
 from __future__ import annotations
 
 import json
+import os
 import time
 import urllib.parse
 from typing import Any, Dict, Tuple
+
+from common.envfile import bootstrap_runtime_env
 
 from . import config, oauth_approval, routing, security, store, target_binding
 
@@ -18,6 +21,10 @@ def handle_internal(handler: Any, parsed: urllib.parse.ParseResult) -> None:
     if rejected is not None:
         return security._send_json(handler, rejected[0], rejected[1])
     parts = [urllib.parse.unquote(p) for p in parsed.path.split("/") if p]
+    if parts == ["internal", "reload"]:
+        if handler.command != "POST":
+            return security._send_json(handler, 405, {"error": "method_not_allowed"})
+        return handle_internal_reload(handler)
     if parts == ["internal", "logs"]:
         if handler.command != "GET":
             return security._send_json(handler, 405, {"error": "method_not_allowed"})
@@ -53,6 +60,29 @@ def handle_internal(handler: Any, parsed: urllib.parse.ParseResult) -> None:
             return security._send_json(handler, 405, {"error": "method_not_allowed"})
         return handle_internal_oauth_tokens_revoke(handler)
     return security._send_json(handler, 404, {"error": "not_found"})
+
+
+def handle_internal_reload(handler: Any) -> None:
+    """Re-read the unified env file and hot-reload proxy configuration globals."""
+    conf_dir = str(config.get_setting("CONF_DIR") or "").strip()
+    if not conf_dir:
+        return security._send_json(handler, 400, {"error": "conf_dir_unset"})
+    try:
+        _, effective_env, _ = bootstrap_runtime_env(conf_dir, base_env=os.environ)
+        values = config.reload_config(env=effective_env)
+    except (ValueError, OSError) as exc:
+        return security._send_json(handler, 400, {"error": "reload_failed", "detail": str(exc)})
+    security._log(
+        f"{handler.address_string()} reloaded proxy config "
+        f"public_host={values.get('PUBLIC_HOST', '')}"
+    )
+    return security._send_json(handler, 200, {
+        "ok": True,
+        "reloaded": True,
+        "public_host": values.get("PUBLIC_HOST", ""),
+        "public_base_domain": values.get("PUBLIC_BASE_DOMAIN", ""),
+        "aggregate_mode": values.get("AGGREGATE_MODE", ""),
+    })
 
 
 def handle_internal_logs(handler: Any, parsed: urllib.parse.ParseResult) -> None:

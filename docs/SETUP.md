@@ -10,7 +10,18 @@ This guide walks through installing GeminiWebMCP, exposing the OAuth proxy over 
 
 ## 1. Install and Start Local Services
 
-All three OS installers copy the full modular `src/` runtime (`bridge.py`, `bridge_pkg/`, `server.py`, `proxy/`, `admin.py`, `admin_pkg/`, `admin_static/`, `common/`, `registry.py`, `doctor.py`, `approve_latest.py`, `approve_redirect.py`) into `~/services/mcp-auth-proxy`, tighten permissions on `~/.config/mcp-auth-proxy`, preserve existing `mcp_servers.json` and custom overrides in `<MCP_PROXY_CONF>/env` across upgrades, and register three loopback services:
+### Quickest path: one-click launcher
+
+```bash
+python3 src/launch.py
+# optional explicit host or read-only plan check:
+python3 src/launch.py --public-host your-host.your-tailnet.ts.net
+python3 src/launch.py --check --json
+```
+
+The launcher probes `tailscale status --json` when no public host is configured, writes the detected host through the unified config source (`<MCP_PROXY_CONF>/env` plus the legacy `public_host` file), starts and supervises the Bridge, Proxy, and Admin processes with automatic restart, and opens `http://127.0.0.1:8030`. Sign in with the local `owner_code`; Simple mode then shows the copy-ready Gemini URL, pinned OAuth approval card, tool cards, and one-click health check. All GUI Advanced settings writes hot-reload Bridge and Proxy immediately and are read live by Admin (single config source).
+
+All three OS installers copy the full modular `src/` runtime (`bridge.py`, `bridge_pkg/`, `server.py`, `proxy/`, `admin.py`, `admin_pkg/`, `admin_static/`, `common/`, `registry.py`, `launch.py`, `doctor.py`, `approve_latest.py`, `approve_redirect.py`) into `~/services/mcp-auth-proxy`, tighten permissions on `~/.config/mcp-auth-proxy`, preserve existing `mcp_servers.json` and custom overrides in `<MCP_PROXY_CONF>/env` across upgrades, and register three loopback services:
 - **Bridge** (`127.0.0.1:8010`) — **never expose**
 - **OAuth Proxy** (`127.0.0.1:8020`) — **only port exposed via HTTPS**
 - **Local Admin GUI** (`http://127.0.0.1:8030`) — **strictly loopback-only, never expose**
