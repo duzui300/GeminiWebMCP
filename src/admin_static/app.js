@@ -22,6 +22,7 @@ import {
   renderInspector,
   initTesterListeners,
 } from "./js/tester.js";
+import { initSimpleMode } from "./js/simple.js";
 
 function activateTab(target, { focusTab = false } = {}) {
   setState("activeTab", target);
@@ -56,6 +57,7 @@ function initEventListeners() {
   initDiagnosticsListeners();
   initTesterListeners();
   initLogsListeners();
+  initSimpleMode();
 
   $("login-form").addEventListener("submit", submitLogin);
   $("logout-btn").addEventListener("click", logout);

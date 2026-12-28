@@ -10,8 +10,14 @@ import os
 import secrets
 import socket
 import threading
+import time
 from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Tuple, Type
 
+from common.config_source import (
+    detect_tailscale_host,
+    resolve_live_public_base_domain,
+    resolve_live_public_host,
+)
 from common.http_server import BoundedThreadingHTTPServer
 from common.net import format_http_host
 
@@ -78,6 +84,8 @@ class AdminServer(BoundedThreadingHTTPServer):
         self._registry_lock = threading.RLock()
         self._diagnostics_lock = threading.Lock()
         self._diagnostics_cache: Dict[Any, Tuple[float, Dict[str, Any]]] = {}
+        self._probe_cache: Dict[str, Dict[str, Any]] = {}
+        self._host_detect_cache: Tuple[float, str] = (0.0, "")
         self._login_rate_limiter = (
             login_rate_limiter if login_rate_limiter is not None else admin_auth.LoginRateLimiter()
         )
@@ -104,21 +112,50 @@ class AdminServer(BoundedThreadingHTTPServer):
     def get_master_bearer(self) -> str:
         return _read_secret_file(os.path.join(self.conf_dir, "master_bearer"))
 
+    def detect_public_host_cached(self, *, force: bool = False, ttl: float = 20.0) -> str:
+        now = time.monotonic()
+        cached_at, cached_host = self._host_detect_cache
+        if not force and cached_at and (now - cached_at) < ttl:
+            return cached_host
+        host = detect_tailscale_host()
+        self._host_detect_cache = (now, host)
+        return host
+
     def get_public_host(self) -> str:
         if self.public_host_override is not None:
             return self.public_host_override.strip()
+        env_path = os.path.join(self.conf_dir, "env")
+        legacy_path = os.path.join(self.conf_dir, "public_host")
+        if os.path.exists(env_path) or os.path.exists(legacy_path):
+            live, _ = resolve_live_public_host(self.conf_dir)
+            raw = str(self._runtime_env().get("MCP_PUBLIC_HOST", "")).strip()
+            if raw and live == "":
+                env_val = str(os.environ.get("MCP_PUBLIC_HOST", "")).strip()
+                if env_val.lower().rstrip(".") == raw.lower().rstrip(".") and env_val:
+                    return raw
+            return live
         env_host = self._runtime_env().get("MCP_PUBLIC_HOST", "").strip()
         if env_host:
             return env_host
-        return _read_secret_file(os.path.join(self.conf_dir, "public_host"))
+        return _read_secret_file(legacy_path)
 
     def get_public_base_domain(self) -> str:
         if self.public_base_domain_override is not None:
             return self.public_base_domain_override.strip().lower().rstrip(".")
+        env_path = os.path.join(self.conf_dir, "env")
+        legacy_path = os.path.join(self.conf_dir, "public_base_domain")
+        if os.path.exists(env_path) or os.path.exists(legacy_path):
+            live, _ = resolve_live_public_base_domain(self.conf_dir)
+            raw = str(self._runtime_env().get("MCP_PUBLIC_BASE_DOMAIN", "")).strip()
+            if raw and live == "":
+                env_val = str(os.environ.get("MCP_PUBLIC_BASE_DOMAIN", "")).strip()
+                if env_val.lower().rstrip(".") == raw.lower().rstrip(".") and env_val:
+                    return raw.lower().rstrip(".")
+            return live
         env_domain = self._runtime_env().get("MCP_PUBLIC_BASE_DOMAIN", "").strip().lower().rstrip(".")
         if env_domain:
             return env_domain
-        return _read_secret_file(os.path.join(self.conf_dir, "public_base_domain")).lower().rstrip(".")
+        return _read_secret_file(legacy_path).lower().rstrip(".")
 
     def _collect_registry_env_secrets(self) -> List[str]:
         collected: List[str] = []

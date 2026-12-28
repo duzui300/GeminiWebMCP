@@ -7,6 +7,7 @@ import { loadOverview, startDialTimer, stopDialTimer } from "./overview.js";
 import { loadLogs } from "./logs.js";
 import { loadServers } from "./servers.js";
 import { loadOAuthState, stopPendingCountdownTimer } from "./oauth.js";
+import { startSimplePolling, stopSimplePolling } from "./simple.js";
 
 export function handleSessionExpired() {
   setState("authenticated", false);
@@ -16,6 +17,7 @@ export function handleSessionExpired() {
   stopPolling();
   stopDialTimer();
   stopPendingCountdownTimer();
+  stopSimplePolling();
 
   closeConnectDrawer({ restoreFocus: false });
   const drawer = $("connect-drawer");
@@ -188,6 +190,7 @@ export function enterApp() {
   refreshAll();
   startPolling();
   startDialTimer();
+  startSimplePolling();
 }
 
 function scheduleNextPoll(gen) {

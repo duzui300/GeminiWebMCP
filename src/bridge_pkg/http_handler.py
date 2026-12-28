@@ -7,11 +7,13 @@ from __future__ import annotations
 import http
 from http.server import BaseHTTPRequestHandler
 import json
+import os
 import threading
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Type
 import urllib.parse
 
+from common.envfile import bootstrap_runtime_env
 from common.http_body import (
     read_chunked_body as _common_read_chunked_body,
     read_request_body as _common_read_request_body,
@@ -433,6 +435,13 @@ class BridgeHandler(BaseHTTPRequestHandler):
         if mcp_registry is not None:
             reload_err_types = (mcp_registry.RegistryError,) + reload_err_types
         try:
+            conf_dir = str(self.server.config.conf_dir or "")
+            env_path = os.path.join(conf_dir, "env") if conf_dir else ""
+            if env_path and os.path.exists(env_path):
+                _, effective_env, _ = bootstrap_runtime_env(conf_dir, base_env=os.environ)
+                fresh_cfg = BridgeConfig.from_env(env=effective_env)
+                self.server.config = fresh_cfg
+                self.server.registry.update_reload_context(env=effective_env, config=fresh_cfg)
             summary = self.server.registry.reload()
         except reload_err_types as e:
             _log(f"registry reload failed: {e}", level="ERROR")

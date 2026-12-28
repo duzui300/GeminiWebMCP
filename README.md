@@ -15,7 +15,7 @@ GeminiWebMCP bridges that gap with **three** localhost-only Python services:
 2. **OAuth 2.0 Auth Proxy (`src/server.py`, `127.0.0.1:8020`)**
    Terminates OAuth 2.0 discovery (`/.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server`, `/.well-known/openid-configuration`), Dynamic Client Registration (`/oauth/register`), owner-approved authorization (`/oauth/authorize` + `/oauth/authorize/status`), and PKCE S256 token issuance (`/oauth/token`). The consent page polls `/oauth/authorize/status`, so approving in either the browser page or the Local Admin GUI updates the same pending state and redirects the browser automatically (replayed browser approval is idempotent). If a client reuses a cached `mcp_cli_*` registration that was lost (e.g. after a store reset), `GET /oauth/authorize` auto-restores it for a valid PKCE S256 request under the DCR rate limit; otherwise it returns `invalid_client` with `reregister_required` and the `/oauth/register` endpoint in the hint. Supports path routing (`/mcp`, `/mcp/<id>`) and per-server subdomain routing (`https://<host_alias>.<base_domain>/mcp`). Only authenticated Bearer requests with valid scopes are forwarded to the bridge on `127.0.0.1:8010`.
 3. **Local Admin GUI (`src/admin.py`, `127.0.0.1:8030`)**
-   Standalone Astrolabe web dashboard (`http://127.0.0.1:8030`) bound strictly to loopback (refuses non-loopback addresses even if `MCP_ALLOW_REMOTE=1`). Manage `mcp_servers.json` servers and virtual bundles, view redacted logs, run `src/doctor.py` diagnostics, approve/deny pending OAuth requests, revoke clients/tokens, copy client and reverse-proxy snippets (Cloudflare Tunnel, Caddy, Nginx), and run interactive MCP tool probes. The Astrolabe overview includes live bridge/worker telemetry, a celestial almanac, and a compact widget view.
+   Standalone Astrolabe web dashboard (`http://127.0.0.1:8030`) bound strictly to loopback (refuses non-loopback addresses even if `MCP_ALLOW_REMOTE=1`). Defaults to a non-technical **Simple mode** (**Connect Gemini in 30 seconds**): one-click copy of the correct public HTTPS/Tailscale connect URL, a pinned top approval card for pending OAuth requests (**Approve connection** / **Deny**), an app-style **My Tools** list with switch toggles, human statuses, command/JSON quick-add and inline API-key entry, plus **One-click health check & repair** for local processes, public HTTPS, OAuth, and every MCP tool. All technical controls (servers, bundles, OAuth clients/tokens, raw logs, endpoint tester, diagnostics) stay available behind the **Advanced settings / Developer mode** toggle. The Astrolabe overview includes live bridge/worker telemetry, a celestial almanac, and a compact widget view. GUI settings, `.env`, legacy host files, and `mcp_servers.json` share one live config source and hot-reload Bridge and Proxy immediately.
 
 Expose **only** `127.0.0.1:8020` over HTTPS using **Tailscale Funnel**, **Cloudflare Tunnel**, **Caddy**, or **Nginx**. **Never expose port `8010` or port `8030`.**
 
@@ -46,9 +46,10 @@ GeminiWebMCP/
 │   ├── server.py               # OAuth 2.0 + PKCE + DCR auth proxy entrypoint (127.0.0.1:8020)
 │   ├── proxy/                  # Proxy config, CLI, OAuth, consent, routing, store, internal API
 │   ├── admin.py                # Strictly loopback-only Local Admin GUI entrypoint (127.0.0.1:8030)
-│   ├── admin_pkg/              # Admin auth/CSRF, server/bundle CRUD, OAuth, logs, diagnostics, tester
-│   ├── admin_static/           # Astrolabe Local Admin GUI HTML/CSS/JS (including reverse-proxy snippets)
-│   ├── common/                 # Shared env, files, net, logging, child_cmd, HTTP server helpers
+│   ├── admin_pkg/              # Admin auth/CSRF, server/bundle CRUD, OAuth, logs, diagnostics, tester, unified settings/home/health services
+│   ├── admin_static/           # Astrolabe Local Admin GUI HTML/CSS/JS (Simple mode + Advanced console + reverse-proxy snippets)
+│   ├── common/                 # Shared env, config source, files, net, logging, child_cmd, HTTP server helpers
+│   ├── launch.py               # One-click launcher: detects Tailscale host, supervises all 3 services, opens console
 │   ├── registry.py             # Multi-MCP schema validation, import, and client snippets CLI
 │   ├── doctor.py               # Read-only, secret-safe cross-OS diagnostics CLI
 │   ├── approve_latest.py       # Local CLI fallback to approve the latest OAuth request
@@ -68,6 +69,14 @@ GeminiWebMCP/
 ```
 
 ## Quick Start
+
+### One-click launcher (any OS)
+
+```bash
+python3 src/launch.py
+```
+
+`src/launch.py` auto-detects the local Tailscale hostname (or accepts `--public-host your-host.your-tailnet.ts.net`), persists it to the unified `<MCP_PROXY_CONF>/env` and legacy host files, starts and supervises Bridge (`8010`), OAuth Proxy (`8020`), and Local Admin (`8030`) together with crash restart, then opens `http://127.0.0.1:8030`. Use `--no-open` to skip the browser, or `--check --json` for a read-only launch-plan check. Start the Supervisor from a terminal or system login item; installed background services remain available through the OS installers below.
 
 ### Windows (Task Scheduler, zero console window)
 

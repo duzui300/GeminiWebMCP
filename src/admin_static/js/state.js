@@ -51,6 +51,13 @@ function createInitialState() {
     diagnosticsLoading: false,
     discoveredTools: [],
     testerArgsDirty: false,
+    simpleMode: true,
+    simpleHome: null,
+    simplePollTimer: null,
+    simpleHomeInFlight: false,
+    simplePendingBusy: false,
+    simpleHealthData: null,
+    simpleHealthLoading: false,
   };
 }
 
