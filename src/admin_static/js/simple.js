@@ -1,6 +1,6 @@
 import { state, $, setState } from "./state.js";
 import { apiFetch, formatApiError } from "./api.js";
-import { copyTextWithToast } from "./dom_utils.js";
+import { copyTextWithToast, prefersReducedMotion } from "./dom_utils.js";
 import { showToast, updateTabBarOverflow } from "./ui_helpers.js";
 import { renderSimpleHome, renderSimpleHomeOffline } from "./simple_home.js";
 import {
@@ -19,36 +19,40 @@ import {
 import { initUnifiedSettingsListeners, loadUnifiedSettings } from "./simple_settings.js";
 
 let simpleInitialized = false;
-let simplePollTimer = null;
+let tabActivator = null;
 
-function applySimpleMode() {
-  const simpleEl = $("simple-workspace");
+function applySimpleMode({ activateDefaultTab = true } = {}) {
   const advancedEl = $("advanced-console");
   const isSimple = state.simpleMode !== false;
-  if (simpleEl) simpleEl.classList.toggle("hidden", !isSimple);
   if (advancedEl) advancedEl.classList.toggle("hidden", isSimple);
-  const shell = $("app-shell");
-  if (shell) shell.classList.toggle("simple-mode", isSimple);
-  const workspace = $("workspace");
-  if (workspace) workspace.classList.toggle("simple-mode", isSimple);
+  document.querySelectorAll(".tab-btn-advanced").forEach((btn) => {
+    btn.classList.toggle("hidden", isSimple);
+  });
   const toggleBtn = $("mode-toggle-btn");
   if (toggleBtn) {
     toggleBtn.textContent = isSimple ? "Advanced settings" : "Back to Simple mode";
     toggleBtn.setAttribute("aria-pressed", isSimple ? "false" : "true");
   }
-  if (!isSimple && typeof updateTabBarOverflow === "function") {
+  if (activateDefaultTab && typeof tabActivator === "function") {
+    if (isSimple) {
+      tabActivator("home");
+    } else if (state.activeTab === "home") {
+      tabActivator("workers");
+    }
+  }
+  if (typeof updateTabBarOverflow === "function") {
     window.requestAnimationFrame(updateTabBarOverflow);
   }
 }
 
-function setMode(isSimple) {
+export function setSimpleMode(isSimple, { activateDefaultTab = true } = {}) {
   setState("simpleMode", Boolean(isSimple));
   try {
     window.localStorage.setItem("astrolabe_mode", isSimple ? "simple" : "advanced");
   } catch (_) {
     // localStorage may be unavailable in hardened contexts; mode still applies in memory.
   }
-  applySimpleMode();
+  applySimpleMode({ activateDefaultTab });
   if (isSimple) {
     refreshSimpleHome();
   } else if (state.authenticated) {
@@ -56,7 +60,10 @@ function setMode(isSimple) {
   }
 }
 
-export function initSimpleMode() {
+export function initSimpleMode({ activateTab = null } = {}) {
+  if (typeof activateTab === "function") {
+    tabActivator = activateTab;
+  }
   if (simpleInitialized) return;
   simpleInitialized = true;
   let stored = "simple";
@@ -67,15 +74,15 @@ export function initSimpleMode() {
   }
   setState("simpleMode", stored !== "advanced");
   initUnifiedSettingsListeners();
-  applySimpleMode();
+  applySimpleMode({ activateDefaultTab: true });
   window.addEventListener("astrolabe:settings-updated", () => refreshSimpleHome());
 
   const modeToggle = $("mode-toggle-btn");
-  if (modeToggle) modeToggle.addEventListener("click", () => setMode(!state.simpleMode));
+  if (modeToggle) modeToggle.addEventListener("click", () => setSimpleMode(!state.simpleMode));
   const openAdv = $("simple-open-advanced-btn");
-  if (openAdv) openAdv.addEventListener("click", () => setMode(false));
+  if (openAdv) openAdv.addEventListener("click", () => setSimpleMode(false));
   const backSimple = $("advanced-simple-toggle-btn");
-  if (backSimple) backSimple.addEventListener("click", () => setMode(true));
+  if (backSimple) backSimple.addEventListener("click", () => setSimpleMode(true));
 
   const copyBtn = $("simple-copy-url-btn");
   if (copyBtn) {
@@ -130,28 +137,13 @@ export function initSimpleMode() {
 }
 
 export function startSimplePolling() {
+  // Polling is consolidated in auth.js pollTelemetryAndLogs; perform one-shot settings sync only.
   stopSimplePolling();
   if (!state.authenticated) return;
   if (state.simpleMode === false) loadUnifiedSettings();
-  const gen = state.sessionGen;
-  const tick = async () => {
-    if (!state.authenticated || gen !== state.sessionGen) return;
-    await refreshSimpleHome();
-    if (state.authenticated && gen === state.sessionGen) {
-      simplePollTimer = setTimeout(tick, 3000);
-      setState("simplePollTimer", simplePollTimer);
-    }
-  };
-  refreshSimpleHome();
-  simplePollTimer = setTimeout(tick, 3000);
-  setState("simplePollTimer", simplePollTimer);
 }
 
 export function stopSimplePolling() {
-  if (simplePollTimer) {
-    clearTimeout(simplePollTimer);
-    simplePollTimer = null;
-  }
   if (state.simplePollTimer) {
     clearTimeout(state.simplePollTimer);
   }
@@ -195,6 +187,14 @@ async function runPendingAction(btn) {
   } finally {
     setState("simplePendingBusy", false);
     await refreshSimpleHome();
+    const pendingList = $("simple-pending-list");
+    const nextAction = pendingList ? pendingList.querySelector("[data-simple-pending-action]") : null;
+    if (nextAction && typeof nextAction.focus === "function") {
+      nextAction.focus();
+    } else {
+      const fallback = $("simple-copy-url-btn") || $("mode-toggle-btn");
+      if (fallback && typeof fallback.focus === "function") fallback.focus();
+    }
     if (state.simpleHealthData) runSimpleHealthFlow();
   }
 }
@@ -329,7 +329,9 @@ async function runHealthRepair(btn) {
   const serverId = btn.dataset.serverId || "";
   if (action === "approve_pending") {
     const pendingCard = $("simple-pending-card");
-    if (pendingCard) pendingCard.scrollIntoView({ block: "start", behavior: "smooth" });
+    if (pendingCard) {
+      pendingCard.scrollIntoView({ block: "start", behavior: prefersReducedMotion() ? "auto" : "smooth" });
+    }
     return;
   }
   if (action === "focus_key") {

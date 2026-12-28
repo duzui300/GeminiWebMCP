@@ -194,7 +194,11 @@ async function main() {
     const clientId = JSON.parse(dcr.body).client_id;
     assert(clientId, "DCR did not return client_id");
 
-    browser = await chromium.launch({ headless: true });
+    const launchOpts = { headless: true };
+    if (process.env.PLAYWRIGHT_CHROME_PATH) {
+      launchOpts.executablePath = process.env.PLAYWRIGHT_CHROME_PATH;
+    }
+    browser = await chromium.launch(launchOpts);
     const context = await browser.newContext();
     await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin: adminOrigin });
     const page = await context.newPage();
@@ -218,8 +222,15 @@ async function main() {
     await page.fill("#owner-code-input", ownerCode);
     await page.click("#login-form button[type='submit']");
     await page.waitForSelector("#app-shell:not(.hidden)");
+    await page.waitForSelector("#panel-home:not(.hidden)");
     await page.waitForSelector("#simple-workspace:not(.hidden)");
+    assert(await page.isVisible(".pane-left"), "Left Astrolabe pane must remain visible in unified Home view");
+    assert(await page.isVisible("#astrolabe-svg"), "Concentric Astrolabe SVG must remain visible in unified Home view");
+    assert(await page.isVisible(".topbar-center"), "Topbar telemetry strip must remain visible in unified Home view");
+    assert(await page.isVisible("#mcp-switcher"), "Topbar server switcher must remain visible in unified Home view");
+    assert(await page.isVisible("#tab-home"), "Home / Quick Connect tab must be visible in unified tab bar");
     assert(await page.locator("#advanced-console").evaluate((el) => el.classList.contains("hidden")), "Advanced console must be hidden by default");
+    assert(await page.locator("#tab-servers").evaluate((el) => el.classList.contains("hidden")), "Advanced tabs must be hidden by default");
     assert((await page.textContent("#simple-gemini-url")).trim() === `${proxyOrigin}/mcp`, "Auto-selected public HTTPS URL mismatch");
     const inlineStyles = await page.evaluate(() => document.querySelectorAll("[style]").length);
     assert(inlineStyles === 0, "Inline style attributes found under strict CSP");
@@ -269,7 +280,11 @@ async function main() {
     await page.waitForSelector("#simple-pending-card:not(.hidden)", { timeout: 10000 });
     const pendingText = await page.textContent("#simple-pending-card");
     assert(pendingText.includes("Gemini Web Playwright"), "Pending card missing client name");
+    assert(pendingText.includes("gemini.google.com"), "Pending card must visibly display redirect host without hover");
     assert(await page.isVisible("#simple-pending-card .btn-brass"), "Approve button not visible");
+    if (process.env.SCREENSHOT_DIR) {
+      await page.screenshot({ path: path.join(process.env.SCREENSHOT_DIR, "wave20a-home-pending.png"), fullPage: false });
+    }
     const pendingState = await page.evaluate(async () => (await fetch("/api/oauth/state")).json());
     assert(pendingState.pending.length >= 1, "Pending OAuth state missing");
     const requestId = pendingState.pending[0].request_id;
@@ -305,25 +320,63 @@ async function main() {
     const cardAfterHealth = await page.textContent(".simple-tool-card[data-server-id='playwright_tool']");
     assert(cardAfterHealth.includes("Connected · 2 tools"), "Tool card did not show human connected label");
 
-    // 5. Advanced toggle reveals technical console and returns to Simple mode.
+    // 5. Advanced toggle reveals technical console & tabs inside the same Astrolabe shell and returns to Home.
+    if (process.env.SCREENSHOT_DIR) {
+      await page.screenshot({ path: path.join(process.env.SCREENSHOT_DIR, "wave20a-home.png"), fullPage: false });
+    }
     await page.click("#mode-toggle-btn");
     await page.waitForSelector("#advanced-console:not(.hidden)");
-    assert(await page.locator("#simple-workspace").evaluate((el) => el.classList.contains("hidden")), "Simple workspace should hide in Advanced mode");
+    assert(await page.isVisible(".pane-left"), "Left Astrolabe pane must remain visible in Advanced mode");
+    assert(await page.isVisible("#astrolabe-svg"), "Astrolabe SVG must remain visible in Advanced mode");
+    assert(await page.locator("#panel-home").evaluate((el) => el.classList.contains("hidden")), "Home panel should hide when technical tab is active");
+    assert(await page.isVisible("#tab-home"), "Home tab must remain accessible in unified tab bar");
     assert(await page.isVisible("#tab-servers"), "Advanced tabs not visible");
     await page.waitForFunction(() => {
       const host = document.getElementById("settings-public-host");
       return host && host.value === "box.tail.ts.net";
     }, null, { timeout: 10000 });
+    if (process.env.SCREENSHOT_DIR) {
+      await page.screenshot({ path: path.join(process.env.SCREENSHOT_DIR, "wave20a-advanced.png"), fullPage: false });
+    }
     await page.click("#btn-settings-save");
     await page.waitForFunction(() => {
       const status = document.getElementById("settings-status");
       return status && status.textContent.includes("hot-reloaded");
     }, null, { timeout: 10000 });
     await page.click("#advanced-simple-toggle-btn");
+    await page.waitForSelector("#panel-home:not(.hidden)");
     await page.waitForSelector("#simple-workspace:not(.hidden)");
     assert(await page.locator("#advanced-console").evaluate((el) => el.classList.contains("hidden")), "Advanced console should hide again");
 
-    // 6. Responsive mobile viewport still shows Simple mode actions.
+    // 6. Responsive tablet viewport (768px) activates status drawer toggle without topbar overlap.
+    await page.setViewportSize({ width: 768, height: 900 });
+    await page.waitForTimeout(100);
+    assert(await page.isVisible("#status-drawer-toggle"), "Status drawer toggle must activate at 768px tablet width");
+    const tabletLayout = await page.evaluate(() => {
+      const rects = ["#mcp-switcher", "#status-drawer-toggle", "#mode-toggle-btn"].map((sel) => {
+        const el = document.querySelector(sel);
+        const r = el ? el.getBoundingClientRect() : null;
+        return r ? { sel, left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width } : null;
+      }).filter(Boolean);
+      let overlaps = [];
+      for (let i = 0; i < rects.length; i++) {
+        for (let j = i + 1; j < rects.length; j++) {
+          const a = rects[i], b = rects[j];
+          const horiz = a.left < b.right - 1 && b.left < a.right - 1;
+          const vert = a.top < b.bottom - 1 && b.top < a.bottom - 1;
+          if (horiz && vert) overlaps.push(`${a.sel}<->${b.sel}`);
+        }
+      }
+      const switcher = rects.find((r) => r.sel === "#mcp-switcher");
+      return { overlaps, switcherWidth: switcher ? switcher.width : 0 };
+    });
+    assert(tabletLayout.overlaps.length === 0, `Topbar overlap at 768px: ${tabletLayout.overlaps.join(", ")}`);
+    assert(tabletLayout.switcherWidth >= 100, `MCP switcher crushed at 768px: ${tabletLayout.switcherWidth}px`);
+    if (process.env.SCREENSHOT_DIR) {
+      await page.screenshot({ path: path.join(process.env.SCREENSHOT_DIR, "wave20a-tablet-768.png"), fullPage: false });
+    }
+
+    // 7. Responsive mobile viewport still shows Home actions.
     await page.setViewportSize({ width: 390, height: 844 });
     await page.waitForTimeout(100);
     assert(await page.isVisible("#simple-copy-url-btn"), "Copy button missing on mobile viewport");

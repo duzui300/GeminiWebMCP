@@ -1,5 +1,5 @@
 import { state, $, setState } from "./state.js";
-import { apiFetch } from "./api.js";
+import { apiFetch, formatApiError } from "./api.js";
 import { showToast, createFocusTrap } from "./ui_helpers.js";
 
 let drawerFocusTrap = null;
@@ -36,9 +36,18 @@ export function renderConnectDrawerContent() {
   const warningBanner = $("connect-drawer-warning-banner");
   if (warningBanner) {
     const isDisabledBundle = data.has_enabled_member === false;
+    const matchedServer = kind === "server" && state.serversData && Array.isArray(state.serversData.servers)
+      ? state.serversData.servers.find((s) => s.id === (data.server_id || state.connectDrawerServerId))
+      : null;
+    const isDisabledServer =
+      data.enabled === false ||
+      Boolean(data.server && data.server.enabled === false) ||
+      Boolean(matchedServer && matchedServer.enabled === false);
     const warningMsg = isDisabledBundle
       ? (data.warning || "This virtual bundle has no enabled member servers. Enable at least one member server before connecting clients.")
-      : (data.warning || "");
+      : isDisabledServer
+        ? (data.warning || "This MCP server is currently disabled. Enable it before connecting clients.")
+        : (data.warning || "");
     if (warningMsg) {
       warningBanner.textContent = warningMsg;
       warningBanner.classList.remove("hidden");
@@ -121,7 +130,7 @@ export async function openConnectDrawer(targetId, triggerEl = null, kind = "serv
   }
   const res = await apiFetch(endpoint);
   if (!res.ok || !res.data) {
-    showToast((res.data && (res.data.detail || res.data.error)) || "Failed to load client snippets", true);
+    showToast(formatApiError(res, "Failed to load client snippets"), true);
     return;
   }
   setState("connectDrawerServerId", targetId);
@@ -129,6 +138,8 @@ export async function openConnectDrawer(targetId, triggerEl = null, kind = "serv
   setState("connectDrawerClient", "gemini_web");
   renderConnectDrawerContent();
 
+  const appShell = $("app-shell");
+  if (appShell) appShell.setAttribute("inert", "");
   $("connect-drawer-backdrop").classList.remove("hidden");
   const drawer = $("connect-drawer");
   drawer.classList.remove("hidden");
@@ -147,6 +158,8 @@ export async function openConnectDrawer(targetId, triggerEl = null, kind = "serv
 export function closeConnectDrawer({ restoreFocus = true } = {}) {
   const drawer = $("connect-drawer");
   const backdrop = $("connect-drawer-backdrop");
+  const appShell = $("app-shell");
+  if (appShell) appShell.removeAttribute("inert");
   if (drawer) drawer.classList.add("hidden");
   if (backdrop) backdrop.classList.add("hidden");
   if (drawerFocusTrap) {

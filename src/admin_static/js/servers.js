@@ -1,7 +1,7 @@
 import { state, $, MASKED_PLACEHOLDER, setState } from "./state.js";
-import { apiFetch } from "./api.js";
+import { apiFetch, formatApiError } from "./api.js";
 import { showToast, armOrConfirmAction } from "./ui_helpers.js";
-import { copyTextWithToast, getPrimaryEndpointUrl, isSharedHostUrl } from "./dom_utils.js";
+import { copyTextWithToast, getPrimaryEndpointUrl, isSharedHostUrl, prefersReducedMotion } from "./dom_utils.js";
 import { loadOverview, updateSetupReadinessBanner } from "./overview.js";
 import {
   renderBundlesList,
@@ -44,7 +44,7 @@ setServerEditCallback((srv) => {
   const aliasInput = $("srv-host-alias");
   if (aliasInput) {
     aliasInput.focus();
-    aliasInput.scrollIntoView({ behavior: "smooth", block: "center" });
+    aliasInput.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "center" });
   }
 });
 
@@ -122,6 +122,15 @@ export function renderServersList(data) {
     info.appendChild(title);
     info.appendChild(sub);
 
+    const disabledNotice = srv.warning || (srv.enabled === false ? "Disabled — clients cannot connect until this server is enabled." : "");
+    if (disabledNotice) {
+      const warnEl = document.createElement("div");
+      warnEl.className = "server-disabled-warning mono";
+      warnEl.setAttribute("role", "status");
+      warnEl.textContent = disabledNotice;
+      info.appendChild(warnEl);
+    }
+
     const actions = document.createElement("div");
     actions.className = "action-row";
 
@@ -139,7 +148,13 @@ export function renderServersList(data) {
     copyBtn.dataset.copyServer = srv.id;
     copyBtn.addEventListener("click", () => {
       const urlToCopy = getPrimaryEndpointUrl(srv);
-      copyTextWithToast(urlToCopy);
+      if (srv.enabled === false) {
+        copyTextWithToast(urlToCopy, "", {
+          onSuccess: () => showToast(`Copied URL for disabled server ${srv.id} — enable it before connecting`, true),
+        });
+      } else {
+        copyTextWithToast(urlToCopy);
+      }
       if (enabledCount >= 2 && isSharedHostUrl(srv, urlToCopy)) {
         showGeminiConflictWarning(srv.id, data);
       }
@@ -183,6 +198,7 @@ export function addEnvRow(key = "", value = "", isMaskedExisting = false) {
   kInput.type = "text";
   kInput.className = "input-field mono env-key-input";
   kInput.placeholder = "ENV_KEY";
+  kInput.setAttribute("aria-label", "Environment variable name");
   kInput.value = key;
   kInput.addEventListener("input", scheduleServerPreflight);
 
@@ -190,6 +206,7 @@ export function addEnvRow(key = "", value = "", isMaskedExisting = false) {
   vInput.type = "text";
   vInput.className = "input-field mono env-val-input";
   vInput.placeholder = isMaskedExisting ? "Unchanged (masked)" : "value";
+  vInput.setAttribute("aria-label", key ? `Environment variable value for ${key}` : "Environment variable value");
   vInput.value = isMaskedExisting ? MASKED_PLACEHOLDER : value;
   vInput.addEventListener("input", () => {
     if (vInput.value !== MASKED_PLACEHOLDER) {
@@ -202,6 +219,7 @@ export function addEnvRow(key = "", value = "", isMaskedExisting = false) {
   rmBtn.type = "button";
   rmBtn.className = "btn btn-eclipse-sm mono";
   rmBtn.textContent = "Remove";
+  rmBtn.setAttribute("aria-label", key ? `Remove environment variable ${key}` : "Remove environment variable");
   rmBtn.addEventListener("click", () => {
     row.remove();
     scheduleServerPreflight();
@@ -305,13 +323,13 @@ export async function saveServerForm(evt) {
     renderPreflightWarnings(res.data.warnings || []);
     showReloadBanner(res.data.reload, isEdit ? `Updated /mcp/${payload.id}` : `Created /mcp/${payload.id}`);
     showToast(isEdit ? `Server ${payload.id} saved` : `Server ${payload.id} created`);
-    if (!isEdit && res.data.server) {
+    if (res.data.server) {
       populateServerForm(res.data.server);
     }
     await Promise.all([loadServers(), loadOverview()]);
   } else {
     const errs = (res.data && Array.isArray(res.data.errors)) ? res.data.errors : [];
-    const fallback = (res.data && (res.data.detail || res.data.error)) || "Failed to save server";
+    const fallback = formatApiError(res, "Failed to save server");
     renderFormErrors(errs, fallback);
   }
 }
@@ -325,7 +343,7 @@ export async function deleteServer(id, buttonEl = null) {
       if (state.editingServerId === id) resetServerForm();
       await Promise.all([loadServers(), loadOverview()]);
     } else {
-      showToast((res.data && (res.data.detail || res.data.error)) || "Delete failed", true);
+      showToast(formatApiError(res, "Delete failed"), true);
     }
   };
   if (buttonEl) {

@@ -25,6 +25,25 @@ export function setAstrolabeHandlers({
   setRuneHandlers({ selectWorkerSlot, setWorkerRowHover, jumpToFaultLogs });
 }
 
+export function syncAstrolabeUnifiedStatus(status) {
+  const svg = $("astrolabe-svg");
+  if (!svg) return;
+  svg.classList.remove("is-status-ready", "is-status-waiting", "is-status-needs-action");
+  if (!status) {
+    svg.removeAttribute("data-unified-status");
+    return;
+  }
+  const normalized = String(status);
+  svg.setAttribute("data-unified-status", normalized);
+  if (normalized === "ready") {
+    svg.classList.add("is-status-ready");
+  } else if (normalized === "waiting_auth") {
+    svg.classList.add("is-status-waiting");
+  } else {
+    svg.classList.add("is-status-needs-action");
+  }
+}
+
 export function updateOuterOAuthArc(ov = state.overview) {
   if (!ov) return;
   const iso = ov.isolation || {};
@@ -144,7 +163,7 @@ function ensureAstrolabeTicks() {
     el.setAttribute("x", tx.toFixed(1));
     el.setAttribute("y", ty.toFixed(1));
     el.setAttribute("text-anchor", "middle");
-    el.setAttribute("fill", "#4A4228");
+    el.setAttribute("fill", "#B8A258");
     el.setAttribute("class", "svg-degree-mark");
     el.textContent = text;
     ticksGroup.appendChild(el);
@@ -237,5 +256,8 @@ export function renderAstrolabe(ov) {
   pollKpi.classList.toggle("text-brass", !state.pollingPaused);
   pollKpi.classList.toggle("text-muted", state.pollingPaused);
 
+  if (state.simpleHome && state.simpleHome.status) {
+    syncAstrolabeUnifiedStatus(state.simpleHome.status);
+  }
   renderCelestialAlmanac(ov);
 }

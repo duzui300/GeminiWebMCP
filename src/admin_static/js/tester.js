@@ -1,5 +1,5 @@
 import { state, $, setState } from "./state.js";
-import { apiFetch } from "./api.js";
+import { apiFetch, formatApiError } from "./api.js";
 import { showToast } from "./ui_helpers.js";
 import { copyWithDownloadFallback } from "./dom_utils.js";
 
@@ -22,6 +22,8 @@ export function updateTesterEndpointPreview() {
 export function resetTesterServerState() {
   setState("discoveredTools", []);
   setState("testerArgsDirty", false);
+  setState("testResult", null);
+  setState("selectedStepIdx", 0);
   const countEl = $("tester-tools-count");
   if (countEl) countEl.textContent = "0 tools discovered";
   const sel = $("tester-tool-select");
@@ -44,40 +46,107 @@ export function resetTesterServerState() {
   if (argsEl) argsEl.value = "{}";
   const confirmEl = $("tester-confirm-call");
   if (confirmEl) confirmEl.checked = false;
+  const cleanupBadge = $("tester-cleanup-badge");
+  if (cleanupBadge) cleanupBadge.classList.add("hidden");
+  const stepsList = $("tester-steps-list");
+  if (stepsList) {
+    stepsList.textContent = "";
+    const empty = document.createElement("div");
+    empty.className = "empty-cell";
+    empty.textContent = 'Click "Run Smoke Test" to execute MCP handshake & cleanup.';
+    stepsList.appendChild(empty);
+  }
+  renderHintBanner("");
+  const inspectorBody = $("tester-inspector-body");
+  if (inspectorBody) {
+    inspectorBody.textContent = "Select a lifecycle step to inspect redacted payloads and headers.";
+  }
+  const curlBtn = $("btn-copy-curl");
+  if (curlBtn) curlBtn.disabled = true;
+  const traceBtn = $("btn-copy-trace");
+  if (traceBtn) traceBtn.disabled = true;
+}
+
+function pickPreferredUnionBranch(branches) {
+  if (!Array.isArray(branches) || branches.length === 0) return null;
+  const nonNull = branches.find((b) => {
+    if (!b || typeof b !== "object") return false;
+    if (b.type === "null") return false;
+    if (Array.isArray(b.type) && b.type.every((t) => t === "null")) return false;
+    return true;
+  });
+  return nonNull || branches[0];
 }
 
 function defaultValueForSchema(propSchema, depth = 0) {
-  if (!propSchema || typeof propSchema !== "object" || depth > 3) return "";
+  if (!propSchema || typeof propSchema !== "object" || depth > 4) return "";
   if (Object.prototype.hasOwnProperty.call(propSchema, "default")) {
     return propSchema.default;
+  }
+  if (Object.prototype.hasOwnProperty.call(propSchema, "const")) {
+    return propSchema.const;
   }
   if (Array.isArray(propSchema.enum) && propSchema.enum.length > 0) {
     return propSchema.enum[0];
   }
-  const rawType = Array.isArray(propSchema.type) ? propSchema.type[0] : propSchema.type;
+  if (Array.isArray(propSchema.anyOf) && propSchema.anyOf.length > 0) {
+    return defaultValueForSchema(pickPreferredUnionBranch(propSchema.anyOf), depth + 1);
+  }
+  if (Array.isArray(propSchema.oneOf) && propSchema.oneOf.length > 0) {
+    return defaultValueForSchema(pickPreferredUnionBranch(propSchema.oneOf), depth + 1);
+  }
+  const rawType = Array.isArray(propSchema.type)
+    ? (propSchema.type.find((t) => t !== "null") || propSchema.type[0])
+    : propSchema.type;
+  if (rawType === "null") return null;
   if (rawType === "boolean") return false;
   if (rawType === "integer" || rawType === "number") return 0;
   if (rawType === "array") {
     return propSchema.items ? [defaultValueForSchema(propSchema.items, depth + 1)] : [];
   }
-  if (rawType === "object") {
+  if (
+    rawType === "object" ||
+    (!rawType && propSchema.properties && typeof propSchema.properties === "object") ||
+    (!rawType && Array.isArray(propSchema.allOf))
+  ) {
     return buildStarterArgsFromSchema(propSchema, depth + 1);
   }
   return "";
 }
 
 export function buildStarterArgsFromSchema(schema, depth = 0) {
-  if (!schema || typeof schema !== "object" || depth > 3) return {};
-  const props = schema.properties && typeof schema.properties === "object" ? schema.properties : {};
+  if (!schema || typeof schema !== "object" || depth > 4) return {};
+  if (!schema.properties && Array.isArray(schema.anyOf) && schema.anyOf.length > 0) {
+    return buildStarterArgsFromSchema(pickPreferredUnionBranch(schema.anyOf), depth + 1);
+  }
+  if (!schema.properties && Array.isArray(schema.oneOf) && schema.oneOf.length > 0) {
+    return buildStarterArgsFromSchema(pickPreferredUnionBranch(schema.oneOf), depth + 1);
+  }
+  const mergedProps = {};
   const requiredSet = new Set(Array.isArray(schema.required) ? schema.required : []);
+  if (Array.isArray(schema.allOf)) {
+    schema.allOf.forEach((sub) => {
+      if (sub && typeof sub === "object") {
+        if (sub.properties && typeof sub.properties === "object") {
+          Object.assign(mergedProps, sub.properties);
+        }
+        if (Array.isArray(sub.required)) {
+          sub.required.forEach((r) => requiredSet.add(r));
+        }
+      }
+    });
+  }
+  if (schema.properties && typeof schema.properties === "object") {
+    Object.assign(mergedProps, schema.properties);
+  }
   const out = {};
-  const keys = Object.keys(props);
+  const keys = Object.keys(mergedProps);
   // Always populate required properties first; if none required, include up to 4 optional keys as a starter.
   const targetKeys = requiredSet.size > 0
     ? keys.filter((k) => requiredSet.has(k))
     : keys.slice(0, 4);
   targetKeys.forEach((k) => {
-    out[k] = defaultValueForSchema(props[k], depth + 1);
+    out[k] = defaultValueForSchema(mergedProps[k], depth + 1);
   });
   return out;
 }
@@ -268,7 +337,7 @@ export async function runEndpointTest(withToolCall) {
   try {
     const res = await apiFetch("/api/mcp-test/run", { method: "POST", body: payload });
     if (!res.ok || !res.data) {
-      const errMsg = (res.data && (res.data.detail || res.data.error)) || `Test failed (HTTP ${res.status})`;
+      const errMsg = formatApiError(res, "Test failed");
       renderHintBanner((res.data && res.data.hint) || errMsg);
       showToast(errMsg, true);
       return;

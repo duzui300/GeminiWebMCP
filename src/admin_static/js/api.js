@@ -102,19 +102,43 @@ export function formatApiError(res, fallback = "Request failed") {
   const data = res && res.data && typeof res.data === "object" ? res.data : null;
   const primary = data && (data.detail || data.error);
   const hint = data && data.hint;
+  const rawErrors = data && Array.isArray(data.errors) ? data.errors : [];
+  const errMsgs = rawErrors
+    .map((e) => (e && typeof e === "object" ? (e.message || e.detail || "") : String(e || "")))
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const retryAfter = data && Number(data.retry_after);
+  const retryText = Number.isFinite(retryAfter) && retryAfter > 0
+    ? `Retry in ${Math.ceil(retryAfter)}s.`
+    : "";
+
+  let base = "";
   if (primary && hint) {
     const p = String(primary).trim();
     const sep = /[.!?]$/.test(p) ? " " : " — ";
-    return `${p}${sep}${hint}`;
+    base = `${p}${sep}${hint}`;
+  } else if (primary) {
+    base = String(primary);
+  } else if (errMsgs.length > 0) {
+    base = errMsgs.join("; ");
+  } else if (hint) {
+    base = String(hint);
+  } else if (res && res.status) {
+    base = `${fallback} (HTTP ${res.status})`;
+  } else {
+    base = fallback;
   }
-  if (primary) {
-    return String(primary);
+
+  if (errMsgs.length > 0 && primary) {
+    const joined = errMsgs.join("; ");
+    if (!base.includes(joined)) {
+      const sep = /[.!?]$/.test(base.trim()) ? " " : " — ";
+      base = `${base.trim()}${sep}${joined}`;
+    }
   }
-  if (hint) {
-    return String(hint);
+  if (retryText && !/\bretry\b/i.test(base)) {
+    const sep = /[.!?]$/.test(base.trim()) ? " " : " ";
+    base = `${base.trim()}${sep}${retryText}`;
   }
-  if (res && res.status) {
-    return `${fallback} (HTTP ${res.status})`;
-  }
-  return fallback;
+  return base;
 }

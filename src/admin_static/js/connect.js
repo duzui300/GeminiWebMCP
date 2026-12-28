@@ -1,6 +1,6 @@
 import { state, $, setState } from "./state.js";
 import { initRovingTablist, registerEscapeHandler } from "./ui_helpers.js";
-import { copyTextWithToast, getPrimaryEndpointUrl } from "./dom_utils.js";
+import { copyTextWithToast, getPrimaryEndpointUrl, prefersReducedMotion } from "./dom_utils.js";
 import {
   renderBundleMemberCheckboxes,
   renderBundlesList,
@@ -98,10 +98,20 @@ export function dismissGeminiConflictWarning() {
   if (banner) banner.classList.add("hidden");
 }
 
-function getEffectiveBaseDomain(data = state.serversData) {
-  const typed = (state.customBaseDomain || "").trim().toLowerCase().replace(/\.+$/, "");
+export function normalizeBaseDomain(raw) {
+  let val = String(raw || "").trim().toLowerCase();
+  if (!val) return "";
+  val = val.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "");
+  val = val.split(/[/?#]/)[0];
+  val = val.replace(/:\d+$/, "");
+  val = val.replace(/^\.+|\.+$/g, "");
+  return val;
+}
+
+export function getEffectiveBaseDomain(data = state.serversData) {
+  const typed = normalizeBaseDomain(state.customBaseDomain);
   if (typed) return typed;
-  const fromApi = (data && data.public_base_domain) ? String(data.public_base_domain).trim().toLowerCase() : "";
+  const fromApi = normalizeBaseDomain(data && data.public_base_domain);
   if (fromApi) return fromApi;
   return "";
 }
@@ -396,7 +406,7 @@ export function renderGeminiConnectPanel(data = state.serversData) {
               const aliasEl = $("bundle-host-alias");
               if (aliasEl) {
                 aliasEl.focus();
-                aliasEl.scrollIntoView({ behavior: "smooth", block: "center" });
+                aliasEl.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "center" });
               }
             })
           );

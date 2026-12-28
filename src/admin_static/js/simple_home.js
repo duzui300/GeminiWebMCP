@@ -1,5 +1,6 @@
 import { state, $, setState } from "./state.js";
 import { clearNode, makeEl, setHidden, setText, setDotClass } from "./simple_dom.js";
+import { syncAstrolabeUnifiedStatus } from "./astrolabe.js";
 import {
   statusMeta,
   formatSecondsLeft,
@@ -8,6 +9,16 @@ import {
   pendingScopeLabel,
   hostHintText,
 } from "./simple_logic.js";
+
+function extractRedirectHost(redirectUri) {
+  const raw = String(redirectUri || "").trim();
+  if (!raw) return "";
+  try {
+    return new URL(raw).host || raw;
+  } catch (_) {
+    return raw;
+  }
+}
 
 export function renderSimpleStatus(home) {
   const pill = $("simple-status-pill");
@@ -18,6 +29,7 @@ export function renderSimpleStatus(home) {
   }
   setDotClass("simple-status-dot", meta.dotClass);
   setText("simple-status-text", meta.label);
+  syncAstrolabeUnifiedStatus(home && home.status ? meta.key : "");
 }
 
 export function renderSimpleConnect(home) {
@@ -53,10 +65,12 @@ export function renderSimplePending(pendingList) {
     const item = makeEl("article", "simple-pending-item");
     const body = makeEl("div", "simple-pending-body");
     body.appendChild(makeEl("div", "simple-pending-client", pendingClientLabel(req)));
+    const redirectHost = extractRedirectHost(req && req.redirect_uri);
+    const trustLabel = req && req.redirect_host_trusted === false ? "Unverified redirect host" : "Trusted redirect host";
     const meta = [
       `Resource ${pendingResourceLabel(req)}`,
       `Scope ${pendingScopeLabel(req)}`,
-      req && req.redirect_host_trusted === false ? "Unverified redirect host" : "Trusted redirect host",
+      redirectHost ? `Redirect ${redirectHost} (${trustLabel})` : trustLabel,
     ];
     if (req && req.expires_at) {
       const left = formatSecondsLeft(req.expires_at);
@@ -105,4 +119,5 @@ export function renderSimpleHomeOffline() {
   setDotClass("simple-status-dot", "dot-eclipse");
   setText("simple-status-text", "Needs attention");
   setText("simple-host-hint", "Local Admin cannot read status right now. Make sure the services are running.");
+  syncAstrolabeUnifiedStatus("needs_action");
 }

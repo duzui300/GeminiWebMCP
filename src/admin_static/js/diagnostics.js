@@ -1,7 +1,9 @@
 import { state, $, setState } from "./state.js";
-import { apiFetch } from "./api.js";
+import { apiFetch, formatApiError } from "./api.js";
 import { showToast, updateTabBarOverflow } from "./ui_helpers.js";
 import { copyTextWithToast } from "./dom_utils.js";
+
+let diagnosticsReqSeq = 0;
 
 const DEFAULT_CATEGORIES = [
   { id: "runtime_registry", label: "Runtime & Registry" },
@@ -9,6 +11,47 @@ const DEFAULT_CATEGORIES = [
   { id: "service_health", label: "Service Health" },
   { id: "public_exposure", label: "Public Exposure" },
 ];
+
+const COMMAND_PREFIX_RE = /^(?:python3?|py|node|npx|uvx|npm|chmod|chown|curl|tailscale|systemctl|launchctl|cloudflared|caddy|nginx|export|set|mcp-auth-proxy|\.\/|\/)/i;
+
+function isLikelyCommand(candidate) {
+  const s = String(candidate || "").trim();
+  if (!s) return false;
+  if (/\s/.test(s) || s.includes("/") || s.includes("\\")) return true;
+  if (COMMAND_PREFIX_RE.test(s)) return true;
+  if (/^[A-Z0-9_]+=\S+/.test(s)) return true;
+  return false;
+}
+
+export function extractCopyableCommand(remediation) {
+  const text = String(remediation || "").trim();
+  if (!text) return "";
+  const matches = Array.from(text.matchAll(/`([^`]+)`/g)).map((m) => m[1].trim()).filter(Boolean);
+  if (matches.length > 0) {
+    const cmds = matches.filter(isLikelyCommand);
+    return cmds.join(" && ");
+  }
+  const looksLikeSentence = /[.!?]$/.test(text) && !COMMAND_PREFIX_RE.test(text);
+  if (!looksLikeSentence && COMMAND_PREFIX_RE.test(text)) {
+    return text;
+  }
+  return "";
+}
+
+function appendFormattedRemediation(container, remediation) {
+  const text = String(remediation || "");
+  const parts = text.split(/(`[^`]+`)/g);
+  parts.forEach((part) => {
+    if (!part) return;
+    if (part.startsWith("`") && part.endsWith("`") && part.length >= 2) {
+      const code = document.createElement("code");
+      code.textContent = part.slice(1, -1);
+      container.appendChild(code);
+    } else {
+      container.appendChild(document.createTextNode(part));
+    }
+  });
+}
 
 function copyCommandText(text, btn) {
   const onCopied = () => {
@@ -21,35 +64,29 @@ function copyCommandText(text, btn) {
     }
     showToast("Copied remediation command");
   };
-  return copyTextWithToast(text, "", { onSuccess: onCopied });
-}
-
-function extractCopyableCommand(remediation) {
-  const text = String(remediation || "").trim();
-  const match = text.match(/`([^`]+)`/);
-  return match ? match[1] : text;
+  return copyTextWithToast(text, "remediation command", { onSuccess: onCopied });
 }
 
 export async function loadDiagnostics({ refresh = false } = {}) {
-  if (state.diagnosticsLoading) return state.diagnosticsData;
+  const seq = ++diagnosticsReqSeq;
+  const reqLocalOnly = Boolean(state.diagnosticsLocalOnly);
   setState("diagnosticsLoading", true);
   const runBtn = $("btn-run-diagnostics");
-  const origLabel = runBtn ? runBtn.textContent : "Run Diagnostics";
   if (runBtn) {
     runBtn.disabled = true;
     runBtn.textContent = "Running...";
   }
   try {
     const params = new URLSearchParams();
-    if (state.diagnosticsLocalOnly) params.set("local_only", "1");
+    if (reqLocalOnly) params.set("local_only", "1");
     if (refresh) params.set("refresh", "1");
     const qs = params.toString();
     const res = await apiFetch(`/api/diagnostics${qs ? `?${qs}` : ""}`);
+    if (seq !== diagnosticsReqSeq || reqLocalOnly !== Boolean(state.diagnosticsLocalOnly)) {
+      return null;
+    }
     if (!res.ok || !res.data) {
-      showToast(
-        (res.data && (res.data.detail || res.data.error)) || `Diagnostics failed (HTTP ${res.status})`,
-        true
-      );
+      showToast(formatApiError(res, "Diagnostics failed"), true);
       return null;
     }
     setState("diagnosticsData", res.data);
@@ -64,10 +101,12 @@ export async function loadDiagnostics({ refresh = false } = {}) {
     }
     return res.data;
   } finally {
-    setState("diagnosticsLoading", false);
-    if (runBtn) {
-      runBtn.disabled = false;
-      runBtn.textContent = origLabel;
+    if (seq === diagnosticsReqSeq) {
+      setState("diagnosticsLoading", false);
+      if (runBtn) {
+        runBtn.disabled = false;
+        runBtn.textContent = "Run Diagnostics";
+      }
     }
   }
 }
@@ -241,21 +280,30 @@ export function renderDiagnostics(report) {
 
       if (chk.remediation) {
         const remBox = document.createElement("div");
-        remBox.className = "diag-remediation-box mono";
+        remBox.className = "diag-remediation-box";
 
-        const codeEl = document.createElement("code");
-        codeEl.className = "diag-remediation-text";
-        codeEl.textContent = chk.remediation;
-
-        const copyBtn = document.createElement("button");
-        copyBtn.type = "button";
-        copyBtn.className = "btn btn-outline-sm mono diag-copy-btn";
-        copyBtn.textContent = "Copy";
         const copyVal = extractCopyableCommand(chk.remediation);
-        copyBtn.addEventListener("click", () => copyCommandText(copyVal, copyBtn));
+        const isPureCommand = Boolean(copyVal && copyVal === String(chk.remediation).trim());
+        if (isPureCommand) {
+          const codeEl = document.createElement("code");
+          codeEl.className = "diag-remediation-text mono";
+          codeEl.textContent = chk.remediation;
+          remBox.appendChild(codeEl);
+        } else {
+          const proseEl = document.createElement("div");
+          proseEl.className = "diag-remediation-prose";
+          appendFormattedRemediation(proseEl, chk.remediation);
+          remBox.appendChild(proseEl);
+        }
 
-        remBox.appendChild(codeEl);
-        remBox.appendChild(copyBtn);
+        if (copyVal) {
+          const copyBtn = document.createElement("button");
+          copyBtn.type = "button";
+          copyBtn.className = "btn btn-outline-sm mono diag-copy-btn";
+          copyBtn.textContent = "Copy";
+          copyBtn.addEventListener("click", () => copyCommandText(copyVal, copyBtn));
+          remBox.appendChild(copyBtn);
+        }
         row.appendChild(remBox);
       }
 
