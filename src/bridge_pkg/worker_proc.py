@@ -51,6 +51,36 @@ def extract_progress_token(msg: Mapping[str, Any]) -> Any:
     return meta.get("progressToken")
 
 
+def make_request_id_key(
+    session_id: Optional[str],
+    req_id: Any,
+) -> Optional[Tuple[str, type, Any]]:
+    """Build a collision-free lookup key for an in-flight ``(session_id, request_id)``."""
+    if not session_id:
+        return None
+    if isinstance(req_id, bool) or not isinstance(req_id, (int, str)):
+        return None
+    return (session_id, type(req_id), req_id)
+
+
+def extract_cancel_request_id(msg: Mapping[str, Any]) -> Any:
+    """Extract ``params.requestId`` from a ``notifications/cancelled`` message."""
+    params = msg.get("params")
+    if not isinstance(params, Mapping):
+        return None
+    return params.get("requestId")
+
+
+def build_remapped_cancel(msg: Mapping[str, Any], internal_id: int) -> Dict[str, Any]:
+    """Return a copy of a ``notifications/cancelled`` message with remapped ``requestId``."""
+    params = msg.get("params")
+    new_params = dict(params) if isinstance(params, Mapping) else {}
+    new_params["requestId"] = internal_id
+    out = dict(msg)
+    out["params"] = new_params
+    return out
+
+
 def warn_protocol_mismatch(
     log_prefix: str,
     client_params: Optional[Dict[str, Any]],
@@ -292,6 +322,13 @@ def prepare_outgoing_rpc(
     return out_msg, remapped_pt, orig_pt
 
 
+def fail_pending_entries(items: Sequence[PendingEntry], reason: str) -> None:
+    """Resolve every pending RPC entry with a -32002 error response."""
+    for ev, box, orig_id, _ in items:
+        box["resp"] = {"jsonrpc": "2.0", "id": orig_id, "error": {"code": -32002, "message": reason}}
+        ev.set()
+
+
 def format_worker_stats(
     slot_id: int,
     proc: Optional[subprocess.Popen[bytes]],
@@ -340,11 +377,14 @@ __all__ = [
     "PendingEntry",
     "RequestContext",
     "build_initialize_params",
+    "build_remapped_cancel",
     "build_server_request_reply",
     "cleanup_exited_proc",
+    "extract_cancel_request_id",
     "extract_progress_token",
     "format_worker_stats",
     "kill_stalled_proc",
+    "make_request_id_key",
     "prepare_outgoing_rpc",
     "run_stderr_loop",
     "run_stdout_loop",

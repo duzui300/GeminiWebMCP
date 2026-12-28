@@ -11,8 +11,17 @@ from typing import Set, Any, Dict, List, Optional, Tuple
 
 from .config import BridgeConfig, _log, resolve_cfg_value
 from .multiplex_pagination import MAX_DISCOVERY_PAGES, fetch_paginated_list
+from .multiplex_routing import (
+    InFlightTracker,
+    merge_prompts_discovery,
+    merge_tools_discovery,
+    prepare_completion_dispatch,
+    resolve_prompt_owner,
+    resolve_tool_owner,
+)
 from .multiplex_sessions import MultiplexSessionManager, _ForwardingSSEQueue
 from .worker import RequestContext, extract_progress_token
+from .worker_proc import extract_cancel_request_id
 from .tool_filters import (
     BundlePoolConfig,
     RouteTarget,
@@ -40,6 +49,7 @@ class AggregatedRouter:
         self._config = config
         self._bind_locks_guard = threading.Lock()
         self._bind_locks: Dict[Tuple[str, str], Tuple[threading.Lock, int]] = {}
+        self._in_flight = InFlightTracker()
 
     def _effective_filter(self, route: RouteTarget, server_id: str) -> Optional[ToolFilter]:
         server_filt: Optional[ToolFilter] = self._registry.server_tool_filter(server_id)
@@ -170,10 +180,14 @@ class AggregatedRouter:
             server_id=srv_id, session_id=child_sid, client_id=client_id,
             orig_req_id=msg.get("id"), orig_progress_token=extract_progress_token(msg),
         )
-        return fetch_paginated_list(
-            worker=worker, ctx=ctx, msg=msg, deadline=deadline,
-            target_id=route.target_id, srv_id=srv_id, log_fn=_log, max_pages=MAX_DISCOVERY_PAGES,
-        )
+        req_key = self._in_flight.register(sid, msg.get("id"), srv_id, child_sid, worker)
+        try:
+            return fetch_paginated_list(
+                worker=worker, ctx=ctx, msg=msg, deadline=deadline,
+                target_id=route.target_id, srv_id=srv_id, log_fn=_log, max_pages=MAX_DISCOVERY_PAGES,
+            )
+        finally:
+            self._in_flight.unregister(req_key, srv_id, child_sid, worker)
 
     def _fanout_list(
         self,
@@ -237,32 +251,9 @@ class AggregatedRouter:
     ) -> Dict[str, Any]:
         self._warn_prefix_collisions(route)
         per_srv = self._fanout_list(route, sid, msg, client_id)
-        merged_tools: List[Any] = []
-        seen_names: Set[str] = set()
-        owners: Dict[str, Tuple[str, str]] = {}
-        ambiguous_names: Set[str] = set()
-        for srv_id in route.server_ids:
-            resp = per_srv.get(srv_id)
-            if resp is None:
-                continue
-            filt = self._effective_filter(route, srv_id)
-            prefix = self._effective_tool_prefix(route, srv_id)
-            filtered = filter_tools_list_response(resp, filt, default_prefix=prefix)
-            tools = (filtered.get("result") or {}).get("tools") or []
-            for item in tools:
-                if isinstance(item, dict) and isinstance(item.get("name"), str):
-                    exposed = item["name"]
-                    upstream = exposed[len(prefix):] if exposed.startswith(prefix) else exposed
-                    if exposed in owners and owners[exposed][0] != srv_id:
-                        ambiguous_names.add(exposed)
-                    elif exposed not in owners:
-                        owners[exposed] = (srv_id, upstream)
-                    if exposed in seen_names:
-                        continue
-                    seen_names.add(exposed)
-                merged_tools.append(item)
-        for dup in ambiguous_names:
-            owners.pop(dup, None)
+        merged_tools, owners = merge_tools_discovery(
+            route, per_srv, self._effective_filter, self._effective_tool_prefix
+        )
         self._sessions.record_tool_owners(sid, owners)
         return {"jsonrpc": "2.0", "id": msg["id"], "result": {"tools": merged_tools}}
 
@@ -273,30 +264,14 @@ class AggregatedRouter:
         *,
         sid: Optional[str] = None,
     ) -> Tuple[Optional[Tuple[str, str, Optional[ToolFilter]]], Optional[str]]:
-        if sid is not None:
-            recorded = self._sessions.lookup_tool_owner(sid, tool_name)
-            if recorded is not None and recorded[0] in route.server_ids:
-                r_srv, r_up = recorded
-                return (r_srv, r_up, self._effective_filter(route, r_srv)), None
-        candidates: List[Tuple[int, str, str, Optional[ToolFilter]]] = []
-        for srv_id in route.server_ids:
-            prefix = self._effective_tool_prefix(route, srv_id)
-            if tool_name.startswith(prefix) and len(tool_name) > len(prefix):
-                filt = self._effective_filter(route, srv_id)
-                candidates.append((len(prefix), srv_id, tool_name[len(prefix):], filt))
-        if not candidates:
-            return None, None
-        candidates.sort(key=lambda item: item[0], reverse=True)
-        top_len = candidates[0][0]
-        tied = [c for c in candidates if c[0] == top_len]
-        if len(tied) > 1:
-            allowed_tied = [c for c in tied if is_tool_allowed(c[2], c[3])]
-            if len(allowed_tied) == 1:
-                _, srv_id, upstream_name, filt = allowed_tied[0]
-                return (srv_id, upstream_name, filt), None
-            return None, f"Ambiguous tool prefix collision for {tool_name!r}"
-        _, srv_id, upstream_name, filt = tied[0]
-        return (srv_id, upstream_name, filt), None
+        return resolve_tool_owner(
+            route,
+            tool_name,
+            sid=sid,
+            sessions=self._sessions,
+            effective_prefix=self._effective_tool_prefix,
+            effective_filter=self._effective_filter,
+        )
 
     def _handle_tools_call(
         self,
@@ -372,7 +347,31 @@ class AggregatedRouter:
             sid, uri, allowed_servers=route.server_ids
         )
 
-    def _handle_resources_read(
+    def _resolve_resource_owner(
+        self,
+        route: RouteTarget,
+        sid: str,
+        uri: str,
+        client_id: Optional[str],
+    ) -> Optional[str]:
+        srv_id = self._lookup_resource_owner(route, sid, uri)
+        if srv_id is None:
+            self._handle_resources_list(
+                route, sid,
+                {"jsonrpc": "2.0", "id": "res-discover", "method": "resources/list", "params": {}},
+                client_id, key="resources",
+            )
+            srv_id = self._lookup_resource_owner(route, sid, uri)
+        if srv_id is None:
+            self._handle_resources_list(
+                route, sid,
+                {"jsonrpc": "2.0", "id": "res-tpl-discover", "method": "resources/templates/list", "params": {}},
+                client_id, key="resourceTemplates",
+            )
+            srv_id = self._lookup_resource_owner(route, sid, uri)
+        return srv_id
+
+    def _handle_resource_by_uri(
         self,
         route: RouteTarget,
         sid: str,
@@ -387,25 +386,7 @@ class AggregatedRouter:
                 "id": msg["id"],
                 "error": {"code": -32602, "message": "Invalid params: missing resource uri"},
             }
-        srv_id = self._lookup_resource_owner(route, sid, uri)
-        if srv_id is None:
-            self._handle_resources_list(
-                route,
-                sid,
-                {"jsonrpc": "2.0", "id": "res-discover", "method": "resources/list", "params": {}},
-                client_id,
-                key="resources",
-            )
-            srv_id = self._lookup_resource_owner(route, sid, uri)
-        if srv_id is None:
-            self._handle_resources_list(
-                route,
-                sid,
-                {"jsonrpc": "2.0", "id": "res-tpl-discover", "method": "resources/templates/list", "params": {}},
-                client_id,
-                key="resourceTemplates",
-            )
-            srv_id = self._lookup_resource_owner(route, sid, uri)
+        srv_id = self._resolve_resource_owner(route, sid, uri, client_id)
         if srv_id is None:
             return {
                 "jsonrpc": "2.0",
@@ -413,6 +394,26 @@ class AggregatedRouter:
                 "error": {"code": -32602, "message": f"Unknown resource uri {uri!r}"},
             }
         return self._dispatch_to_server(srv_id, sid, msg, client_id)
+
+    def _handle_completion_complete(
+        self,
+        route: RouteTarget,
+        sid: str,
+        msg: Dict[str, Any],
+        client_id: Optional[str],
+    ) -> Dict[str, Any]:
+        srv_id, sub_msg, err_resp = prepare_completion_dispatch(
+            route,
+            sid,
+            msg,
+            sessions=self._sessions,
+            sep=self._registry.tool_separator(),
+            resolve_resource_owner=lambda r, s, u: self._resolve_resource_owner(r, s, u, client_id),
+        )
+        if err_resp is not None or srv_id is None or sub_msg is None:
+            assert err_resp is not None
+            return err_resp
+        return self._dispatch_to_server(srv_id, sid, sub_msg, client_id)
 
     def _handle_prompts_list(
         self,
@@ -423,30 +424,7 @@ class AggregatedRouter:
     ) -> Dict[str, Any]:
         sep = self._registry.tool_separator()
         per_srv = self._fanout_list(route, sid, msg, client_id)
-        merged: List[Any] = []
-        seen_names: Set[str] = set()
-        owners: Dict[str, Tuple[str, str]] = {}
-        ambiguous_names: Set[str] = set()
-        for srv_id in route.server_ids:
-            resp = per_srv.get(srv_id)
-            if resp is None:
-                continue
-            for item in (resp.get("result") or {}).get("prompts") or []:
-                if isinstance(item, dict) and isinstance(item.get("name"), str):
-                    orig_name = item["name"]
-                    exposed = f"{srv_id}{sep}{orig_name}"
-                    if exposed in owners and owners[exposed][0] != srv_id:
-                        ambiguous_names.add(exposed)
-                    elif exposed not in owners:
-                        owners[exposed] = (srv_id, orig_name)
-                    if exposed in seen_names:
-                        continue
-                    seen_names.add(exposed)
-                    out_item = dict(item)
-                    out_item["name"] = exposed
-                    merged.append(out_item)
-        for dup in ambiguous_names:
-            owners.pop(dup, None)
+        merged, owners = merge_prompts_discovery(route, per_srv, sep)
         self._sessions.record_prompt_owners(sid, owners)
         return {"jsonrpc": "2.0", "id": msg["id"], "result": {"prompts": merged}}
 
@@ -466,19 +444,10 @@ class AggregatedRouter:
                 "id": msg["id"],
                 "error": {"code": -32602, "message": "Invalid params: missing prompt name"},
             }
-        recorded = self._sessions.lookup_prompt_owner(sid, raw_name)
-        if recorded is not None and recorded[0] in route.server_ids:
-            srv_id, orig_name = recorded
-        else:
-            candidates: List[Tuple[int, str, str]] = [
-                (len(f"{s}{sep}"), s, raw_name[len(f"{s}{sep}"):])
-                for s in route.server_ids
-                if raw_name.startswith(f"{s}{sep}") and len(raw_name) > len(f"{s}{sep}")
-            ]
-            if not candidates:
-                return {"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32602, "message": f"Unknown prompt {raw_name!r}"}}
-            candidates.sort(key=lambda item: item[0], reverse=True)
-            _, srv_id, orig_name = candidates[0]
+        owner = resolve_prompt_owner(route, raw_name, sid=sid, sessions=self._sessions, sep=sep)
+        if owner is None:
+            return {"jsonrpc": "2.0", "id": msg["id"], "error": {"code": -32602, "message": f"Unknown prompt {raw_name!r}"}}
+        srv_id, orig_name = owner
         new_params = dict(params) if isinstance(params, dict) else {}
         new_params["name"] = orig_name
         sub_msg = dict(msg)
@@ -508,14 +477,42 @@ class AggregatedRouter:
                 orig_req_id=msg.get("id"),
                 orig_progress_token=extract_progress_token(msg),
             )
-            resp: Dict[str, Any] = worker.request(msg, context=ctx)
-            return resp
+            req_key = self._in_flight.register(virtual_sid, msg.get("id"), srv_id, child_sid, worker)
+            try:
+                resp: Dict[str, Any] = worker.request(msg, context=ctx)
+                return resp
+            finally:
+                self._in_flight.unregister(req_key, srv_id, child_sid, worker)
         except Exception as e:
             return {
                 "jsonrpc": "2.0",
                 "id": msg.get("id"),
                 "error": {"code": -32002, "message": str(e)},
             }
+
+    def _dispatch_notification(
+        self,
+        route: RouteTarget,
+        sid: str,
+        msg: Dict[str, Any],
+        client_id: Optional[str],
+    ) -> None:
+        method = msg.get("method")
+        if not isinstance(method, str) or not method or method == "notifications/initialized":
+            return
+        if method == "notifications/cancelled":
+            req_id = extract_cancel_request_id(msg)
+            for srv_id, child_sid, worker in self._in_flight.lookup(sid, req_id):
+                ctx = RequestContext(server_id=srv_id, session_id=child_sid, client_id=client_id)
+                worker.notify(msg, context=ctx)
+            return
+        for srv_id in route.server_ids:
+            binding = self._sessions.get_child_binding(sid, srv_id)
+            if binding is not None:
+                entry = self._registry.get_existing(srv_id)
+                if entry is not None:
+                    ctx = RequestContext(server_id=srv_id, session_id=binding[0], client_id=client_id)
+                    entry[0].worker(binding[1]).notify(msg, context=ctx)
 
     def dispatch_one(
         self,
@@ -527,14 +524,7 @@ class AggregatedRouter:
         """Dispatch a single JSON-RPC message on an aggregated or bundle route."""
         method = msg.get("method")
         if "id" not in msg:
-            if isinstance(method, str) and method and method != "notifications/initialized":
-                for srv_id in route.server_ids:
-                    binding = self._sessions.get_child_binding(sid, srv_id)
-                    if binding is not None:
-                        entry = self._registry.get_existing(srv_id)
-                        if entry is not None:
-                            ctx = RequestContext(server_id=srv_id, session_id=binding[0], client_id=client_id)
-                            entry[0].worker(binding[1]).notify(msg, context=ctx)
+            self._dispatch_notification(route, sid, msg, client_id)
             return None
         if method is None and ("result" in msg or "error" in msg):
             return None
@@ -564,13 +554,14 @@ class AggregatedRouter:
             return self._handle_resources_list(route, sid, msg, client_id, key="resources")
         if method == "resources/templates/list":
             return self._handle_resources_list(route, sid, msg, client_id, key="resourceTemplates")
-        if method == "resources/read":
-            return self._handle_resources_read(route, sid, msg, client_id)
+        if method in ("resources/read", "resources/subscribe", "resources/unsubscribe"):
+            return self._handle_resource_by_uri(route, sid, msg, client_id)
         if method == "prompts/list":
             return self._handle_prompts_list(route, sid, msg, client_id)
         if method == "prompts/get":
             return self._handle_prompts_get(route, sid, msg, client_id)
-        # Forward non-multiplexed / custom methods to default_server (or first member).
+        if method == "completion/complete":
+            return self._handle_completion_complete(route, sid, msg, client_id)
         fallback = self._registry.default_server
         target_srv = fallback if fallback in route.server_ids else route.server_ids[0]
         return self._dispatch_to_server(target_srv, sid, msg, client_id)
