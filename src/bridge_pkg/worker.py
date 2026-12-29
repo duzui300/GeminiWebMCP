@@ -431,12 +431,9 @@ class MCPChildWorker:
         _kill_proc_tree(proc)
         with self._lifecycle_lock:
             with self._pending_lock:
-                stray = self._proc
                 self._proc = None
                 self._init_result = None
             self._transport.fail_all_pending("bridge shutting down")
-            if stray is not None and stray is not proc:
-                _kill_proc_tree(stray)
 
 
 __all__ = ["MCPChildWorker", "PendingEntry", "RequestContext", "extract_progress_token"]

@@ -178,7 +178,7 @@ def _try_restore_under_lock(
         if is_client_revoked(data, client_id):
             return "revoked", None
         restored = oauth_clients.restore_public_client(
-            data, client_id, redirect_uri, active.dcr_max_clients  # type: ignore[arg-type]
+            data, client_id, redirect_uri, active.dcr_max_clients
         )
         if not restored:
             return "full", None

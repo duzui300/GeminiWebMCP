@@ -203,6 +203,76 @@ def check_public_https_reachability(
     )
 
 
+def _extract_funnel_target_ports(combined: str) -> List[int]:
+    """Parse unique local target ports from `tailscale funnel status` output."""
+    target_ports: List[int] = []
+    for match in _FUNNEL_TARGET_RE.finditer(combined):
+        try:
+            pnum = int(match.group(1))
+        except ValueError:
+            continue
+        if pnum not in target_ports:
+            target_ports.append(pnum)
+    return target_ports
+
+
+def _evaluate_funnel_ports(
+    target_ports: List[int],
+    target_proxy_port: int,
+    internal_bridge_port: int,
+    internal_admin_port: int,
+) -> CheckResult:
+    """Evaluate discovered Tailscale Funnel ports against configured service ports."""
+    exposed_internal: List[str] = []
+    if internal_bridge_port != target_proxy_port and internal_bridge_port in target_ports:
+        exposed_internal.append(f"Bridge port {internal_bridge_port}")
+    if internal_admin_port != target_proxy_port and internal_admin_port in target_ports:
+        exposed_internal.append(f"Admin port {internal_admin_port}")
+    if exposed_internal:
+        return CheckResult(
+            id="tailscale_funnel",
+            status="fail",
+            message=(
+                "Tailscale Funnel exposes internal service port(s): "
+                + ", ".join(exposed_internal)
+                + "!"
+            ),
+            remediation=(
+                "Remove internal port routes from Tailscale Funnel immediately and only "
+                f"expose the auth proxy with `tailscale funnel --bg {target_proxy_port}`."
+            ),
+        )
+
+    if target_ports and target_proxy_port not in target_ports:
+        ports_desc = ", ".join(str(p) for p in target_ports)
+        return CheckResult(
+            id="tailscale_funnel",
+            status="warn",
+            message=(
+                f"Tailscale Funnel is active, but forwards to port(s) {ports_desc} "
+                f"instead of configured MCP_PROXY_PORT ({target_proxy_port})."
+            ),
+            remediation=f"Update Funnel to forward to the auth proxy: `tailscale funnel --bg {target_proxy_port}`.",
+        )
+
+    if target_proxy_port in target_ports:
+        return CheckResult(
+            id="tailscale_funnel",
+            status="pass",
+            message=f"Tailscale Funnel is active and forwarding to local port {target_proxy_port}.",
+        )
+
+    return CheckResult(
+        id="tailscale_funnel",
+        status="warn",
+        message=(
+            "Tailscale Funnel appears active, but no route targeting "
+            f"127.0.0.1:{target_proxy_port} or localhost:{target_proxy_port} was detected."
+        ),
+        remediation=f"Verify `tailscale funnel status` forwards to `http://127.0.0.1:{target_proxy_port}`.",
+    )
+
+
 def check_tailscale_funnel(
     *,
     local_only: bool = False,
@@ -273,61 +343,11 @@ def check_tailscale_funnel(
             ),
         )
 
-    target_ports: List[int] = []
-    for match in _FUNNEL_TARGET_RE.finditer(combined):
-        try:
-            pnum = int(match.group(1))
-        except ValueError:
-            continue
-        if pnum not in target_ports:
-            target_ports.append(pnum)
-
-    exposed_internal: List[str] = []
-    if internal_bridge_port != target_proxy_port and internal_bridge_port in target_ports:
-        exposed_internal.append(f"Bridge port {internal_bridge_port}")
-    if internal_admin_port != target_proxy_port and internal_admin_port in target_ports:
-        exposed_internal.append(f"Admin port {internal_admin_port}")
-    if exposed_internal:
-        return CheckResult(
-            id="tailscale_funnel",
-            status="fail",
-            message=(
-                "Tailscale Funnel exposes internal service port(s): "
-                + ", ".join(exposed_internal)
-                + "!"
-            ),
-            remediation=(
-                "Remove internal port routes from Tailscale Funnel immediately and only "
-                f"expose the auth proxy with `tailscale funnel --bg {target_proxy_port}`."
-            ),
-        )
-
-    if target_ports and target_proxy_port not in target_ports:
-        ports_desc = ", ".join(str(p) for p in target_ports)
-        return CheckResult(
-            id="tailscale_funnel",
-            status="warn",
-            message=(
-                f"Tailscale Funnel is active, but forwards to port(s) {ports_desc} "
-                f"instead of configured MCP_PROXY_PORT ({target_proxy_port})."
-            ),
-            remediation=f"Update Funnel to forward to the auth proxy: `tailscale funnel --bg {target_proxy_port}`.",
-        )
-
-    if target_proxy_port in target_ports:
-        return CheckResult(
-            id="tailscale_funnel",
-            status="pass",
-            message=f"Tailscale Funnel is active and forwarding to local port {target_proxy_port}.",
-        )
-
-    return CheckResult(
-        id="tailscale_funnel",
-        status="warn",
-        message=(
-            "Tailscale Funnel appears active, but no route targeting "
-            f"127.0.0.1:{target_proxy_port} or localhost:{target_proxy_port} was detected."
-        ),
-        remediation=f"Verify `tailscale funnel status` forwards to `http://127.0.0.1:{target_proxy_port}`.",
+    target_ports = _extract_funnel_target_ports(combined)
+    return _evaluate_funnel_ports(
+        target_ports,
+        target_proxy_port,
+        internal_bridge_port,
+        internal_admin_port,
     )
 

@@ -13,7 +13,7 @@ import hashlib
 import json
 import os
 import time
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Tuple, TypeVar
 
 from .files import atomic_write_json, write_secret_file
 from .net import ct_eq
@@ -30,6 +30,7 @@ from .types import (
 
 STORE_BUCKETS: Tuple[str, ...] = ("clients", "codes", "access", "refresh", "pending")
 MAX_REVOKED_CLIENTS: int = 1000
+_RecordT = TypeVar("_RecordT", bound=Mapping[str, Any])
 
 
 def token_id(kind: str, raw_token: Any) -> str:
@@ -77,10 +78,10 @@ def empty_store() -> OAuthStoreDict:
     }
 
 
-def read_store_file_locked(store_path: str) -> Dict[str, Any]:
+def read_store_file_locked(store_path: str) -> OAuthStoreDict:
     """Read and validate ``store.json`` (caller must hold the store file lock)."""
     if not os.path.exists(store_path):
-        return dict(empty_store())
+        return empty_store()
     with open(store_path, "r", encoding="utf-8") as fh:
         data = json.load(fh)
     if not isinstance(data, dict):
@@ -91,7 +92,16 @@ def read_store_file_locked(store_path: str) -> Dict[str, Any]:
             raise ValueError(f"store.json bucket '{bucket}' is not an object")
     if "revoked_clients" in data and not isinstance(data["revoked_clients"], dict):
         raise ValueError("store.json bucket 'revoked_clients' is not an object")
-    return data
+    store: OAuthStoreDict = {
+        "clients": data["clients"],
+        "codes": data["codes"],
+        "access": data["access"],
+        "refresh": data["refresh"],
+        "pending": data["pending"],
+    }
+    if "revoked_clients" in data:
+        store["revoked_clients"] = data["revoked_clients"]
+    return store
 
 
 def write_store_file_locked(store_path: str, data: Mapping[str, Any]) -> None:
@@ -240,7 +250,7 @@ def is_client_revoked(data: Mapping[str, Any], client_id: str) -> bool:
 
 
 def record_client_revoked(
-    data: Dict[str, Any],
+    data: OAuthStoreDict,
     client_id: str,
     *,
     now: Optional[float] = None,
@@ -264,8 +274,19 @@ def record_client_revoked(
             revoked.pop(old_cid, None)
 
 
+def _delete_client_records(bucket_map: Dict[str, _RecordT], client_id: str) -> int:
+    keys = [
+        k
+        for k, v in bucket_map.items()
+        if isinstance(v, dict) and v.get("client_id") == client_id
+    ]
+    for k in keys:
+        del bucket_map[k]
+    return len(keys)
+
+
 def revoke_client_in_store(
-    data: Dict[str, Any],
+    data: OAuthStoreDict,
     client_id: str,
 ) -> Optional[Dict[str, int]]:
     """Remove ``client_id``, record revocation history, and cascade-delete associated records."""
@@ -274,21 +295,15 @@ def revoke_client_in_store(
         return None
     del clients[client_id]
     record_client_revoked(data, client_id)
-    counts: Dict[str, int] = {}
-    for bucket in ("codes", "access", "refresh", "pending"):
-        bucket_map = data.setdefault(bucket, {})
-        keys = [
-            k
-            for k, v in bucket_map.items()
-            if isinstance(v, dict) and v.get("client_id") == client_id
-        ]
-        for k in keys:
-            del bucket_map[k]
-        counts[bucket] = len(keys)
-    return counts
+    return {
+        "codes": _delete_client_records(data.setdefault("codes", {}), client_id),
+        "access": _delete_client_records(data.setdefault("access", {}), client_id),
+        "refresh": _delete_client_records(data.setdefault("refresh", {}), client_id),
+        "pending": _delete_client_records(data.setdefault("pending", {}), client_id),
+    }
 
 
-def revoke_all_tokens_in_store(data: Dict[str, Any]) -> Dict[str, int]:
+def revoke_all_tokens_in_store(data: OAuthStoreDict) -> Dict[str, int]:
     """Clear all codes, access tokens, and refresh tokens from store data."""
     counts: Dict[str, int] = {
         "codes": len(data.get("codes", {})),
@@ -301,20 +316,26 @@ def revoke_all_tokens_in_store(data: Dict[str, Any]) -> Dict[str, int]:
     return counts
 
 
-def revoke_token_by_id_in_store(data: Dict[str, Any], target_token_id: str) -> Optional[str]:
+def _pop_matching_token(
+    kind: str,
+    bucket_map: Optional[Dict[str, OAuthTokenRecord]],
+    target_token_id: str,
+) -> bool:
+    if not isinstance(bucket_map, dict):
+        return False
+    for raw_tok in bucket_map:
+        if ct_eq(token_id(kind, raw_tok), target_token_id):
+            del bucket_map[raw_tok]
+            return True
+    return False
+
+
+def revoke_token_by_id_in_store(data: OAuthStoreDict, target_token_id: str) -> Optional[str]:
     """Revoke a single access or refresh token by its hashed token_id; return kind or None."""
-    for kind in ("access", "refresh"):
-        bucket_map = data.get(kind, {})
-        if not isinstance(bucket_map, dict):
-            continue
-        match_key: Optional[str] = None
-        for raw_tok in bucket_map:
-            if ct_eq(token_id(kind, raw_tok), target_token_id):
-                match_key = raw_tok
-                break
-        if match_key is not None:
-            del bucket_map[match_key]
-            return kind
+    if _pop_matching_token("access", data.get("access"), target_token_id):
+        return "access"
+    if _pop_matching_token("refresh", data.get("refresh"), target_token_id):
+        return "refresh"
     return None
 
 

@@ -126,6 +126,51 @@ def parse_mcp_servers_config(
     return normalized_servers, renamed_ids
 
 
+def _choose_import_default_server(
+    default_server: Optional[str],
+    mode: str,
+    existing_default: Optional[str],
+    imported_servers: Mapping[str, Mapping[str, Any]],
+    merged_servers: Mapping[str, Mapping[str, Any]],
+    renamed_ids: Mapping[str, str],
+) -> Optional[str]:
+    """Select the default server for an imported/merged registry."""
+    if default_server is not None:
+        if default_server in merged_servers:
+            return default_server
+        return renamed_ids.get(default_server, default_server)
+    if (
+        mode == "merge"
+        and existing_default is not None
+        and existing_default in merged_servers
+        and merged_servers[existing_default].get("enabled", True)
+    ):
+        return existing_default
+    for sid in imported_servers:
+        if merged_servers[sid].get("enabled", True):
+            return sid
+    for sid, spec_dict in merged_servers.items():
+        if spec_dict.get("enabled", True):
+            return sid
+    return None
+
+
+def _preserve_merged_snapshot_fields(
+    final_payload: Dict[str, Any],
+    existing_snapshot: RegistrySnapshot,
+    merged_servers: Mapping[str, Mapping[str, Any]],
+) -> None:
+    """Carry over aggregate_mode and still-valid bundles when merging."""
+    if existing_snapshot.aggregate_mode is not None:
+        final_payload["aggregate_mode"] = existing_snapshot.aggregate_mode
+    preserved_bundles: Dict[str, Dict[str, Any]] = {}
+    for bid, bundle in existing_snapshot.bundles.items():
+        if bid not in merged_servers and all(m in merged_servers for m in bundle.servers):
+            preserved_bundles[bid] = dict(bundle.to_dict())
+    if preserved_bundles:
+        final_payload["bundles"] = preserved_bundles
+
+
 def import_mcp_servers(
     source_path: str,
     *,
@@ -164,51 +209,18 @@ def import_mcp_servers(
             merged_servers[sid] = dict(spec.to_dict())
         existing_default = existing_snapshot.default_server
 
-    for sid, spec_dict in imported_servers.items():
-        merged_servers[sid] = spec_dict
+    merged_servers.update(imported_servers)
 
-    chosen_default: Optional[str] = None
-    if default_server is not None:
-        if default_server in merged_servers:
-            chosen_default = default_server
-        elif default_server in renamed_ids:
-            chosen_default = renamed_ids[default_server]
-        else:
-            chosen_default = default_server
-    elif (
-        mode == "merge"
-        and existing_default is not None
-        and existing_default in merged_servers
-        and merged_servers[existing_default].get("enabled", True)
-    ):
-        chosen_default = existing_default
-    else:
-        for sid in imported_servers:
-            if merged_servers[sid].get("enabled", True):
-                chosen_default = sid
-                break
-        if chosen_default is None:
-            for sid, spec_dict in merged_servers.items():
-                if spec_dict.get("enabled", True):
-                    chosen_default = sid
-                    break
-
+    chosen_default = _choose_import_default_server(
+        default_server, mode, existing_default, imported_servers, merged_servers, renamed_ids
+    )
     final_payload: Dict[str, Any] = {
         "version": SCHEMA_VERSION,
         "default_server": chosen_default or "",
         "servers": merged_servers,
     }
     if mode == "merge" and existing_snapshot is not None:
-        if existing_snapshot.aggregate_mode is not None:
-            final_payload["aggregate_mode"] = existing_snapshot.aggregate_mode
-        preserved_bundles: Dict[str, Dict[str, Any]] = {}
-        for bid, bundle in existing_snapshot.bundles.items():
-            if bid in merged_servers:
-                continue
-            if all(member in merged_servers for member in bundle.servers):
-                preserved_bundles[bid] = dict(bundle.to_dict())
-        if preserved_bundles:
-            final_payload["bundles"] = preserved_bundles
+        _preserve_merged_snapshot_fields(final_payload, existing_snapshot, merged_servers)
 
     # Always validate the final merged/replaced registry before writing.
     snapshot = validate_registry_data(final_payload, source_path=resolved_target, env=env)
@@ -263,6 +275,64 @@ def _looks_like_plaintext_secret(key: str, value: str) -> bool:
     return False
 
 
+def _preflight_warning(sid: str, field: str, code: str, message: str) -> Dict[str, Any]:
+    return {
+        "field": field,
+        "server_id": sid,
+        "code": code,
+        "severity": "warning",
+        "message": message,
+    }
+
+
+def _preflight_path_command(sid: str, cmd: str, warnings: List[Dict[str, Any]]) -> None:
+    expanded_cmd = os.path.expanduser(cmd)
+    low = expanded_cmd.lower()
+    if os.name == "nt" and low.endswith(".ps1"):
+        warnings.append(_preflight_warning(
+            sid, "command", "command_unlaunchable_ps1",
+            f"{sid}: command {cmd!r} is a .ps1 PowerShell script that cannot be spawned "
+            "directly; use a .cmd/.bat/.exe shim or invoke powershell.exe -File",
+        ))
+        return
+    if os.name == "nt" and low.endswith((".cmd", ".bat", ".exe", ".com")):
+        if not os.path.isfile(expanded_cmd):
+            warnings.append(_preflight_warning(
+                sid, "command", "command_not_found",
+                f"{sid}: command {cmd!r} not found or not executable",
+            ))
+        return
+    if not (os.path.isfile(expanded_cmd) and os.access(expanded_cmd, os.X_OK)):
+        warnings.append(_preflight_warning(
+            sid, "command", "command_not_found",
+            f"{sid}: command {cmd!r} not found or not executable",
+        ))
+
+
+def _preflight_bare_command(sid: str, cmd: str, warnings: List[Dict[str, Any]]) -> None:
+    if os.name == "nt":
+        if _which_executable(cmd) is not None:
+            return
+        raw_found = shutil.which(cmd) or shutil.which(f"{cmd}.ps1")
+        if raw_found and raw_found.lower().endswith(".ps1"):
+            warnings.append(_preflight_warning(
+                sid, "command", "command_unlaunchable_ps1",
+                f"{sid}: command {cmd!r} only resolved to PowerShell script {raw_found!r}, "
+                "which cannot be spawned directly; install a .cmd/.bat/.exe shim",
+            ))
+        else:
+            warnings.append(_preflight_warning(
+                sid, "command", "command_not_found",
+                f"{sid}: command {cmd!r} not found on PATH",
+            ))
+        return
+    if shutil.which(cmd) is None:
+        warnings.append(_preflight_warning(
+            sid, "command", "command_not_found",
+            f"{sid}: command {cmd!r} not found on PATH",
+        ))
+
+
 def preflight_server_spec(
     server_id: str,
     command: Optional[str],
@@ -285,93 +355,28 @@ def preflight_server_spec(
         cmd = command.strip()
         has_sep = cmd.startswith("~") or ("/" in cmd) or ("\\" in cmd) or (os.sep in cmd)
         if has_sep:
-            expanded_cmd = os.path.expanduser(cmd)
-            if os.name == "nt" and expanded_cmd.lower().endswith(".ps1"):
-                warnings.append({
-                    "field": "command",
-                    "server_id": sid,
-                    "code": "command_unlaunchable_ps1",
-                    "severity": "warning",
-                    "message": (
-                        f"{sid}: command {cmd!r} is a .ps1 PowerShell script that cannot be spawned "
-                        "directly; use a .cmd/.bat/.exe shim or invoke powershell.exe -File"
-                    ),
-                })
-            elif os.name == "nt" and expanded_cmd.lower().endswith((".cmd", ".bat", ".exe", ".com")):
-                if not os.path.isfile(expanded_cmd):
-                    warnings.append({
-                        "field": "command",
-                        "server_id": sid,
-                        "code": "command_not_found",
-                        "severity": "warning",
-                        "message": f"{sid}: command {cmd!r} not found or not executable",
-                    })
-            elif not (os.path.isfile(expanded_cmd) and os.access(expanded_cmd, os.X_OK)):
-                warnings.append({
-                    "field": "command",
-                    "server_id": sid,
-                    "code": "command_not_found",
-                    "severity": "warning",
-                    "message": f"{sid}: command {cmd!r} not found or not executable",
-                })
+            _preflight_path_command(sid, cmd, warnings)
         else:
-            if os.name == "nt":
-                launchable = _which_executable(cmd)
-                if launchable is None:
-                    raw_found = shutil.which(cmd) or shutil.which(f"{cmd}.ps1")
-                    if raw_found and raw_found.lower().endswith(".ps1"):
-                        warnings.append({
-                            "field": "command",
-                            "server_id": sid,
-                            "code": "command_unlaunchable_ps1",
-                            "severity": "warning",
-                            "message": (
-                                f"{sid}: command {cmd!r} only resolved to PowerShell script {raw_found!r}, "
-                                "which cannot be spawned directly; install a .cmd/.bat/.exe shim"
-                            ),
-                        })
-                    else:
-                        warnings.append({
-                            "field": "command",
-                            "server_id": sid,
-                            "code": "command_not_found",
-                            "severity": "warning",
-                            "message": f"{sid}: command {cmd!r} not found on PATH",
-                        })
-            elif shutil.which(cmd) is None:
-                warnings.append({
-                    "field": "command",
-                    "server_id": sid,
-                    "code": "command_not_found",
-                    "severity": "warning",
-                    "message": f"{sid}: command {cmd!r} not found on PATH",
-                })
+            _preflight_bare_command(sid, cmd, warnings)
 
     # 2. Working directory check
     if isinstance(cwd, str) and cwd.strip():
         cwd_clean = cwd.strip()
-        expanded_cwd = os.path.expanduser(cwd_clean)
-        if not os.path.isdir(expanded_cwd):
-            warnings.append({
-                "field": "cwd",
-                "server_id": sid,
-                "code": "cwd_not_found",
-                "severity": "warning",
-                "message": f"{sid}: cwd {cwd_clean!r} does not exist",
-            })
+        if not os.path.isdir(os.path.expanduser(cwd_clean)):
+            warnings.append(_preflight_warning(
+                sid, "cwd", "cwd_not_found",
+                f"{sid}: cwd {cwd_clean!r} does not exist",
+            ))
 
     # 3. Plaintext secret heuristic on env values (NEVER include raw value)
     if isinstance(env, Mapping):
         for key in sorted(env.keys()):
             val = env.get(key)
             if isinstance(key, str) and isinstance(val, str) and _looks_like_plaintext_secret(key, val):
-                warnings.append({
-                    "field": f"env.{key}",
-                    "server_id": sid,
-                    "code": "plaintext_secret",
-                    "severity": "warning",
-                    "message": f"{sid}: env.{key} looks like a plaintext secret (masked on save)",
-                })
+                warnings.append(_preflight_warning(
+                    sid, f"env.{key}", "plaintext_secret",
+                    f"{sid}: env.{key} looks like a plaintext secret (masked on save)",
+                ))
 
     return warnings
 

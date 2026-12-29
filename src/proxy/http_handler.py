@@ -8,6 +8,8 @@ from http.server import BaseHTTPRequestHandler
 import urllib.parse
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from common.types import OAuthStoreDict
+
 from . import (
     errors as _errors,
     internal_api as _internal_api,
@@ -142,7 +144,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _issue_access(
         self,
-        data: Dict[str, Any],
+        data: OAuthStoreDict,
         client_id: str,
         scope: str,
         resource: Optional[str] = None,
@@ -153,7 +155,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _issue_refresh(
         self,
-        data: Dict[str, Any],
+        data: OAuthStoreDict,
         client_id: str,
         scope: str,
         resource: Optional[str] = None,

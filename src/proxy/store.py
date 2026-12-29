@@ -47,6 +47,7 @@ from common.oauth_store import (
 
 from common.types import (
     OAuthStoreDict,
+    OAuthTokenRecord,
     SanitizedClientDict,
     SanitizedOAuthStateDict,
     SanitizedPendingDict,
@@ -137,7 +138,16 @@ def _validate_loaded_store(data: Any) -> OAuthStoreDict:
             raise StoreCorruptError(f"corrupt store.json: bucket '{bucket}' is not an object")
     if "revoked_clients" in data and not isinstance(data["revoked_clients"], dict):
         raise StoreCorruptError("corrupt store.json: bucket 'revoked_clients' is not an object")
-    return data  # type: ignore[return-value]
+    validated: OAuthStoreDict = {
+        "clients": data["clients"],
+        "codes": data["codes"],
+        "access": data["access"],
+        "refresh": data["refresh"],
+        "pending": data["pending"],
+    }
+    if "revoked_clients" in data:
+        validated["revoked_clients"] = data["revoked_clients"]
+    return validated
 
 
 class OAuthStore:
@@ -334,19 +344,36 @@ def _save_store(data: OAuthStoreDict, store_file: Optional[str] = None) -> None:
     _DEFAULT_STORE.save(data, store_file=store_file)
 
 
+def _purge_exp_bucket(bucket_map: Dict[str, Any], ts: float) -> bool:
+    expired = [
+        k for k, v in bucket_map.items()
+        if not v.get("non_expiring") and v.get("exp", 0) < ts
+    ]
+    for k in expired:
+        del bucket_map[k]
+    return bool(expired)
+
+
+def _purge_token_bucket(bucket_map: Dict[str, OAuthTokenRecord], ts: float) -> bool:
+    expired = [
+        k for k, v in bucket_map.items()
+        if not v.get("non_expiring") and v.get("exp", 0) < ts
+    ]
+    for k in expired:
+        del bucket_map[k]
+    return bool(expired)
+
+
 def _purge_expired(data: OAuthStoreDict, *, now: Optional[float] = None) -> bool:
     ts = time.time() if now is None else now
     changed = False
-    raw: Dict[str, Any] = data  # type: ignore[assignment]
-    for bucket in ("codes", "access", "refresh"):
-        bucket_map = raw.setdefault(bucket, {})
-        for k in [
-            k for k, v in bucket_map.items()
-            if not v.get("non_expiring") and v.get("exp", 0) < ts
-        ]:
-            del bucket_map[k]
-            changed = True
-    pending_map = raw.setdefault("pending", {})
+    if _purge_exp_bucket(data.setdefault("codes", {}), ts):
+        changed = True
+    if _purge_token_bucket(data.setdefault("access", {}), ts):
+        changed = True
+    if _purge_token_bucket(data.setdefault("refresh", {}), ts):
+        changed = True
+    pending_map = data.setdefault("pending", {})
     for k in [
         k for k, v in pending_map.items()
         if v.get("expires_at", 0) < ts

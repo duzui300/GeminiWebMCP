@@ -9,6 +9,7 @@ import time
 from typing import Any, Dict, Mapping, Optional, Tuple
 
 from common.net import ct_eq as _ct_eq
+from common.types import OAuthPendingRecord, OAuthStoreDict
 
 from . import config, store, target_binding
 
@@ -124,13 +125,13 @@ def _pending_matches_submission(
 
 
 def _locate_pending_record(
-    pending_map: Dict[str, Any],
+    pending_map: Dict[str, OAuthPendingRecord],
     *,
     request_id: str,
     csrf_token: str,
     one_click: bool,
     now: float,
-) -> Tuple[Optional[str], Optional[Dict[str, Any]], int, Optional[Dict[str, str]]]:
+) -> Tuple[Optional[str], Optional[OAuthPendingRecord], int, Optional[Dict[str, str]]]:
     if request_id:
         pend = pending_map.get(request_id)
         if pend is None or pend.get("expires_at", 0) < now:
@@ -154,7 +155,7 @@ def _locate_pending_record(
 
 
 def verify_pending_for_submit(
-    data: Dict[str, Any],
+    data: OAuthStoreDict,
     *,
     request_id: str,
     csrf_token: str,
