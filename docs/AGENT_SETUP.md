@@ -30,7 +30,9 @@ Use this runbook when an AI coding agent (Claude Code, Gemini CLI, Codex, or Des
    - Built-in secret-safe diagnostics:
      - `python3 src/doctor.py --json` (or `python3 src/doctor.py --local-only --json` before the public HTTPS tunnel is configured)
 4. Run verification:
-   - Unit & doc-contract suite: `python -m unittest discover -s tests -p "test_*.py" -v`
+   - Unit, modularity & doc-contract suite: `python -m unittest discover -s tests -p "test_*.py" -v`
+   - Static typing & typing-coverage gates: `mypy src/` and `python -m unittest tests/test_typing_coverage.py -v`
+   - Admin GUI JS syntax & unit tests: `node --input-type=module --check < src/admin_static/app.js`, `for f in src/admin_static/js/*.js; do node --input-type=module --check < "$f"; done`, and `node --test tests/js/*.test.mjs`
    - E2E flow: `python3 tests/flow_test.py http://127.0.0.1:8020`
 5. Ensure the HTTPS tunnel forwards **only** to `http://127.0.0.1:8020` (for Tailscale: `tailscale funnel --bg http://127.0.0.1:8020`).
 6. Report the MCP URL (`https://<host>/mcp`), the Local Admin GUI URL (`http://127.0.0.1:8030`), and the path to `owner_code` (`~/.config/mcp-auth-proxy/owner_code`) without printing any secret values.

@@ -624,3 +624,12 @@
 .horizon-star-alt {
   animation: celestial-star-twinkle 6.2s ease-in-out 1.6s infinite;
 }
+
+.astrolabe-svg.is-status-waiting #ring-outer-arc {
+  filter: url(#brass-glow);
+}
+
+.astrolabe-svg.is-status-needs-action #ring-core-pulse {
+  stroke: var(--eclipse-red);
+}
+

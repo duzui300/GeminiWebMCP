@@ -43,8 +43,7 @@ async function refreshCsrfToken() {
   }
 }
 
-export async function apiFetch(path, options = {}) {
-  const method = (options.method || "GET").toUpperCase();
+function buildApiRequestHeaders(method, path, options) {
   const headers = Object.assign({}, options.headers || {});
   if (method !== "GET" && method !== "HEAD") {
     headers["Content-Type"] = "application/json";
@@ -52,6 +51,27 @@ export async function apiFetch(path, options = {}) {
       headers["X-CSRF-Token"] = state.csrfToken;
     }
   }
+  return headers;
+}
+
+function shouldRetryCsrf(resp, method, path, options, data) {
+  if (resp.status !== 403 || options._csrfRetried) return false;
+  if (method === "GET" || method === "HEAD") return false;
+  if (path === "/api/auth/login" || path === "/api/auth/session") return false;
+  return Boolean(data && data.error === "invalid_csrf_token");
+}
+
+async function parseJsonSafe(resp) {
+  try {
+    return await resp.json();
+  } catch (_) {
+    return null;
+  }
+}
+
+export async function apiFetch(path, options = {}) {
+  const method = (options.method || "GET").toUpperCase();
+  const headers = buildApiRequestHeaders(method, path, options);
   let resp;
   try {
     resp = await fetch(path, {
@@ -63,22 +83,8 @@ export async function apiFetch(path, options = {}) {
   } catch (_) {
     return { ok: false, status: 0, networkError: true, data: null };
   }
-  let data = null;
-  try {
-    data = await resp.json();
-  } catch (_) {
-    data = null;
-  }
-  if (
-    resp.status === 403 &&
-    !options._csrfRetried &&
-    method !== "GET" &&
-    method !== "HEAD" &&
-    path !== "/api/auth/login" &&
-    path !== "/api/auth/session" &&
-    data &&
-    data.error === "invalid_csrf_token"
-  ) {
+  const data = await parseJsonSafe(resp);
+  if (shouldRetryCsrf(resp, method, path, options, data)) {
     const refreshed = await refreshCsrfToken();
     if (refreshed.ok && refreshed.csrfToken) {
       return apiFetch(path, Object.assign({}, options, { _csrfRetried: true }));
@@ -90,45 +96,42 @@ export async function apiFetch(path, options = {}) {
       data,
     };
   }
-  if (resp.status === 401 && path !== "/api/auth/login" && path !== "/api/auth/session") {
-    if (unauthorizedHandler) {
-      unauthorizedHandler();
-    }
+  if (resp.status === 401 && path !== "/api/auth/login" && path !== "/api/auth/session" && unauthorizedHandler) {
+    unauthorizedHandler();
   }
   return { ok: resp.ok, status: resp.status, networkError: false, data };
+}
+
+function extractErrorMessages(data) {
+  const rawErrors = data && Array.isArray(data.errors) ? data.errors : [];
+  return rawErrors
+    .map((e) => (e && typeof e === "object" ? (e.message || e.detail || "") : String(e || "")))
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function resolvePrimaryApiError(primary, hint, errMsgs, res, fallback) {
+  if (primary && hint) {
+    const p = String(primary).trim();
+    const sep = /[.!?]$/.test(p) ? " " : " — ";
+    return `${p}${sep}${hint}`;
+  }
+  if (primary) return String(primary);
+  if (errMsgs.length > 0) return errMsgs.join("; ");
+  if (hint) return String(hint);
+  if (res && res.status) return `${fallback} (HTTP ${res.status})`;
+  return fallback;
 }
 
 export function formatApiError(res, fallback = "Request failed") {
   const data = res && res.data && typeof res.data === "object" ? res.data : null;
   const primary = data && (data.detail || data.error);
   const hint = data && data.hint;
-  const rawErrors = data && Array.isArray(data.errors) ? data.errors : [];
-  const errMsgs = rawErrors
-    .map((e) => (e && typeof e === "object" ? (e.message || e.detail || "") : String(e || "")))
-    .map((s) => s.trim())
-    .filter(Boolean);
+  const errMsgs = extractErrorMessages(data);
   const retryAfter = data && Number(data.retry_after);
-  const retryText = Number.isFinite(retryAfter) && retryAfter > 0
-    ? `Retry in ${Math.ceil(retryAfter)}s.`
-    : "";
+  const retryText = Number.isFinite(retryAfter) && retryAfter > 0 ? `Retry in ${Math.ceil(retryAfter)}s.` : "";
 
-  let base = "";
-  if (primary && hint) {
-    const p = String(primary).trim();
-    const sep = /[.!?]$/.test(p) ? " " : " — ";
-    base = `${p}${sep}${hint}`;
-  } else if (primary) {
-    base = String(primary);
-  } else if (errMsgs.length > 0) {
-    base = errMsgs.join("; ");
-  } else if (hint) {
-    base = String(hint);
-  } else if (res && res.status) {
-    base = `${fallback} (HTTP ${res.status})`;
-  } else {
-    base = fallback;
-  }
-
+  let base = resolvePrimaryApiError(primary, hint, errMsgs, res, fallback);
   if (errMsgs.length > 0 && primary) {
     const joined = errMsgs.join("; ");
     if (!base.includes(joined)) {
@@ -137,8 +140,7 @@ export function formatApiError(res, fallback = "Request failed") {
     }
   }
   if (retryText && !/\bretry\b/i.test(base)) {
-    const sep = /[.!?]$/.test(base.trim()) ? " " : " ";
-    base = `${base.trim()}${sep}${retryText}`;
+    base = `${base.trim()} ${retryText}`;
   }
   return base;
 }

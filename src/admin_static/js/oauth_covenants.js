@@ -156,22 +156,7 @@ export function removeCovenantCardWithExit(card, grid) {
   setTimeout(finish, 360);
 }
 
-export function createCovenantCard(req, onPendingAction) {
-  const card = document.createElement("article");
-  card.className = "covenant-card";
-  card.dataset.requestId = req.request_id;
-
-  const inner = document.createElement("div");
-  inner.className = "covenant-inner";
-
-  ["star-tl", "star-tr", "star-bl", "star-br"].forEach((pos) => {
-    const star = document.createElement("span");
-    star.className = `covenant-star ${pos}`;
-    star.setAttribute("aria-hidden", "true");
-    star.textContent = "✦";
-    inner.appendChild(star);
-  });
-
+function buildCovenantHeader() {
   const header = document.createElement("div");
   header.className = "covenant-header";
   const hTitle = document.createElement("h5");
@@ -185,7 +170,10 @@ export function createCovenantCard(req, onPendingAction) {
   header.appendChild(hTitle);
   header.appendChild(cName);
   header.appendChild(untrustedCue);
+  return header;
+}
 
+function buildCovenantMeta() {
   const meta = document.createElement("div");
   meta.className = "covenant-meta mono";
   const rowKeys = [
@@ -209,7 +197,10 @@ export function createCovenantCard(req, onPendingAction) {
     kv.appendChild(kvv);
     meta.appendChild(kv);
   });
+  return meta;
+}
 
+function buildCovenantActions(card, req, onPendingAction) {
   const actions = document.createElement("div");
   actions.className = "covenant-actions";
 
@@ -239,65 +230,53 @@ export function createCovenantCard(req, onPendingAction) {
   denyBtn.dataset.covenantAction = "deny";
   denyBtn.textContent = "Deny";
   denyBtn.addEventListener("click", () => {
-    if (typeof onPendingAction === "function") {
-      onPendingAction(req.request_id, "deny");
-    }
+    if (typeof onPendingAction === "function") onPendingAction(req.request_id, "deny");
   });
 
   actions.appendChild(approveBtn);
   actions.appendChild(denyBtn);
+  return actions;
+}
 
-  inner.appendChild(header);
-  inner.appendChild(meta);
-  inner.appendChild(actions);
+export function createCovenantCard(req, onPendingAction) {
+  const card = document.createElement("article");
+  card.className = "covenant-card";
+  card.dataset.requestId = req.request_id;
+
+  const inner = document.createElement("div");
+  inner.className = "covenant-inner";
+  ["star-tl", "star-tr", "star-bl", "star-br"].forEach((pos) => {
+    const star = document.createElement("span");
+    star.className = `covenant-star ${pos}`;
+    star.setAttribute("aria-hidden", "true");
+    star.textContent = "✦";
+    inner.appendChild(star);
+  });
+
+  inner.appendChild(buildCovenantHeader());
+  inner.appendChild(buildCovenantMeta());
+  inner.appendChild(buildCovenantActions(card, req, onPendingAction));
   card.appendChild(inner);
   return card;
 }
 
-export function updateCovenantCard(card, req) {
-  const isTrusted = req.redirect_host_trusted !== false;
-  card.classList.toggle("is-untrusted", !isTrusted);
-  card.dataset.trusted = isTrusted ? "1" : "0";
+function setAriaIfChanged(el, label) {
+  if (el && el.getAttribute("aria-label") !== label) {
+    el.setAttribute("aria-label", label);
+  }
+}
 
-  const cName = card.querySelector(".covenant-client");
-  const nextClientName = req.client_name || req.client_id || "";
-  card.dataset.clientLabel = nextClientName;
-  if (cName && cName.textContent !== nextClientName) {
-    cName.textContent = nextClientName;
+function extractRedirectHost(redirectUri) {
+  if (!redirectUri) return "";
+  try {
+    return new URL(String(redirectUri)).host || String(redirectUri);
+  } catch (_) {
+    return String(redirectUri);
   }
+}
 
-  const cardAria = `OAuth Covenant for ${nextClientName}`;
-  if (card.getAttribute("aria-label") !== cardAria) {
-    card.setAttribute("aria-label", cardAria);
-  }
-  const approveBtn = card.querySelector(".btn-seal-approve");
-  if (approveBtn) {
-    const appAria = `Approve OAuth request for ${nextClientName}`;
-    if (approveBtn.getAttribute("aria-label") !== appAria) {
-      approveBtn.setAttribute("aria-label", appAria);
-    }
-  }
-  const denyBtn = card.querySelector("[data-covenant-action='deny']");
-  if (denyBtn) {
-    const denAria = `Deny OAuth request for ${nextClientName}`;
-    if (denyBtn.getAttribute("aria-label") !== denAria) {
-      denyBtn.setAttribute("aria-label", denAria);
-    }
-  }
-
-  const cue = card.querySelector(".covenant-untrusted-cue");
-  if (cue) {
-    cue.classList.toggle("hidden", isTrusted);
-  }
-
-  let redirectHost = "";
-  if (req.redirect_uri) {
-    try {
-      redirectHost = new URL(String(req.redirect_uri)).host || String(req.redirect_uri);
-    } catch (_) {
-      redirectHost = String(req.redirect_uri);
-    }
-  }
+function syncCovenantFields(card, req, isTrusted) {
+  const redirectHost = extractRedirectHost(req.redirect_uri);
   const trustTag = isTrusted ? "TRUSTED" : "UNTRUSTED";
   const fieldValues = {
     resource: req.resource || "/mcp",
@@ -311,9 +290,7 @@ export function updateCovenantCard(card, req) {
   Object.entries(fieldValues).forEach(([fieldKey, val]) => {
     const el = card.querySelector(`[data-field="${fieldKey}"]`);
     if (!el) return;
-    if (el.textContent !== val) {
-      el.textContent = val;
-    }
+    if (el.textContent !== val) el.textContent = val;
     if (fieldKey === "resource") {
       el.classList.add("text-brass");
     } else if (fieldKey === "redirect") {
@@ -324,7 +301,26 @@ export function updateCovenantCard(card, req) {
       el.classList.toggle("is-expired", val === "EXPIRED");
     }
   });
+}
 
+export function updateCovenantCard(card, req) {
+  const isTrusted = req.redirect_host_trusted !== false;
+  card.classList.toggle("is-untrusted", !isTrusted);
+  card.dataset.trusted = isTrusted ? "1" : "0";
+
+  const cName = card.querySelector(".covenant-client");
+  const nextClientName = req.client_name || req.client_id || "";
+  card.dataset.clientLabel = nextClientName;
+  if (cName && cName.textContent !== nextClientName) cName.textContent = nextClientName;
+
+  setAriaIfChanged(card, `OAuth Covenant for ${nextClientName}`);
+  setAriaIfChanged(card.querySelector(".btn-seal-approve"), `Approve OAuth request for ${nextClientName}`);
+  setAriaIfChanged(card.querySelector("[data-covenant-action='deny']"), `Deny OAuth request for ${nextClientName}`);
+
+  const cue = card.querySelector(".covenant-untrusted-cue");
+  if (cue) cue.classList.toggle("hidden", isTrusted);
+
+  syncCovenantFields(card, req, isTrusted);
   applyCardInFlightState(card, req.request_id);
 }
 

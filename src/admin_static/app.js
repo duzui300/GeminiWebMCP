@@ -53,15 +53,7 @@ export function activateTab(target, { focusTab = false } = {}) {
   }
 }
 
-export function initEventListeners() {
-  initToastControls();
-  setTabActivator((tab) => activateTab(tab, { focusTab: false }));
-  setLogsTabActivator((tab) => activateTab(tab, { focusTab: false }));
-  initDiagnosticsListeners();
-  initTesterListeners();
-  initLogsListeners();
-  initSimpleMode({ activateTab });
-
+function initTopbarControls() {
   $("login-form").addEventListener("submit", submitLogin);
   $("logout-btn").addEventListener("click", logout);
 
@@ -76,7 +68,6 @@ export function initEventListeners() {
     updateTesterEndpointPreview();
   });
 
-  // Mobile status drawer toggle
   const statusToggle = $("status-drawer-toggle");
   const statusDrawer = $("topbar-status-drawer");
   if (statusToggle && statusDrawer) {
@@ -86,79 +77,77 @@ export function initEventListeners() {
     });
   }
 
-  // Widget View toggle (updates both #app-shell and #workspace + aria-pressed)
-  $("widget-view-btn").addEventListener("click", () => {
-    toggleStateFlag("widgetMode");
-    $("app-shell").classList.toggle("widget-mode", state.widgetMode);
-    $("workspace").classList.toggle("widget-mode", state.widgetMode);
-    const btn = $("widget-view-btn");
-    btn.textContent = state.widgetMode ? "FULL VIEW" : "WIDGET VIEW";
-    btn.setAttribute("aria-pressed", state.widgetMode ? "true" : "false");
-    if (statusDrawer && statusToggle && state.widgetMode) {
-      statusDrawer.classList.remove("is-open");
-      statusToggle.setAttribute("aria-expanded", "false");
-    }
-    if (statusToggle) {
-      if (state.widgetMode) {
-        statusToggle.setAttribute("inert", "");
-        statusToggle.setAttribute("tabindex", "-1");
-        statusToggle.setAttribute("aria-hidden", "true");
-      } else {
-        statusToggle.removeAttribute("inert");
-        statusToggle.removeAttribute("tabindex");
-        statusToggle.removeAttribute("aria-hidden");
-      }
-    }
-    window.requestAnimationFrame(updateTabBarOverflow);
-  });
+  $("widget-view-btn").addEventListener("click", () => toggleWidgetMode(statusToggle, statusDrawer));
+}
 
-  // Right pane tabs: click + roving tabindex keyboard navigation (ArrowLeft/ArrowRight/Home/End)
-  const tabBtns = Array.from(document.querySelectorAll(".tab-btn"));
-  tabBtns.forEach((btn) => {
-    btn.addEventListener("click", () => {
-      activateTab(btn.dataset.tab, { focusTab: false });
-    });
-  });
-
-  // Tab bar roving keyboard navigation & overflow cues
-  const tabBar = $("admin-tab-bar");
-  if (tabBar) {
-    initRovingTablist(tabBar, {
-      tabSelector: ".tab-btn:not(.hidden)",
-      onActivate: (tabBtn) => activateTab(tabBtn.dataset.tab, { focusTab: true }),
-    });
-    tabBar.addEventListener("scroll", updateTabBarOverflow, { passive: true });
-    window.addEventListener("resize", updateTabBarOverflow);
-    if (typeof ResizeObserver !== "undefined") {
-      const ro = new ResizeObserver(() => updateTabBarOverflow());
-      ro.observe(tabBar);
-    }
-    window.requestAnimationFrame(updateTabBarOverflow);
+function toggleWidgetMode(statusToggle, statusDrawer) {
+  toggleStateFlag("widgetMode");
+  $("app-shell").classList.toggle("widget-mode", state.widgetMode);
+  $("workspace").classList.toggle("widget-mode", state.widgetMode);
+  const btn = $("widget-view-btn");
+  btn.textContent = state.widgetMode ? "FULL VIEW" : "WIDGET VIEW";
+  btn.setAttribute("aria-pressed", state.widgetMode ? "true" : "false");
+  if (statusDrawer && statusToggle && state.widgetMode) {
+    statusDrawer.classList.remove("is-open");
+    statusToggle.setAttribute("aria-expanded", "false");
   }
+  if (statusToggle) {
+    if (state.widgetMode) {
+      statusToggle.setAttribute("inert", "");
+      statusToggle.setAttribute("tabindex", "-1");
+      statusToggle.setAttribute("aria-hidden", "true");
+    } else {
+      statusToggle.removeAttribute("inert");
+      statusToggle.removeAttribute("tabindex");
+      statusToggle.removeAttribute("aria-hidden");
+    }
+  }
+  window.requestAnimationFrame(updateTabBarOverflow);
+}
 
-  // Log filters & polling controls
-  document.querySelectorAll("[data-log-service]").forEach((btn) => {
+function initTabBarControls() {
+  Array.from(document.querySelectorAll(".tab-btn")).forEach((btn) => {
+    btn.addEventListener("click", () => activateTab(btn.dataset.tab, { focusTab: false }));
+  });
+  const tabBar = $("admin-tab-bar");
+  if (!tabBar) return;
+  initRovingTablist(tabBar, {
+    tabSelector: ".tab-btn:not(.hidden)",
+    onActivate: (tabBtn) => activateTab(tabBtn.dataset.tab, { focusTab: true }),
+  });
+  tabBar.addEventListener("scroll", updateTabBarOverflow, { passive: true });
+  window.addEventListener("resize", updateTabBarOverflow);
+  if (typeof ResizeObserver !== "undefined") {
+    const ro = new ResizeObserver(() => updateTabBarOverflow());
+    ro.observe(tabBar);
+  }
+  window.requestAnimationFrame(updateTabBarOverflow);
+}
+
+function bindToggleGroup(selector, dataKey, stateKey, onChange) {
+  document.querySelectorAll(selector).forEach((btn) => {
     btn.addEventListener("click", () => {
-      setState("logService", btn.dataset.logService);
-      document.querySelectorAll("[data-log-service]").forEach((b) => {
-        const isAct = b.dataset.logService === state.logService;
+      setState(stateKey, btn.dataset[dataKey]);
+      document.querySelectorAll(selector).forEach((b) => {
+        const isAct = b.dataset[dataKey] === state[stateKey];
         b.classList.toggle("active", isAct);
         b.setAttribute("aria-pressed", isAct ? "true" : "false");
       });
-      renderLogs();
+      onChange();
     });
   });
+}
 
+function initLogAndRegistryControls() {
+  bindToggleGroup("[data-log-service]", "logService", "logService", renderLogs);
   $("log-level-filter").addEventListener("change", (evt) => {
     setState("logLevel", evt.target.value);
     renderLogs();
   });
-
   $("log-search-input").addEventListener("input", (evt) => {
     setState("logQuery", evt.target.value);
     renderLogs();
   });
-
   $("pause-polling-btn").addEventListener("click", () => {
     toggleStateFlag("pollingPaused");
     const pauseBtn = $("pause-polling-btn");
@@ -166,13 +155,11 @@ export function initEventListeners() {
     pauseBtn.setAttribute("aria-pressed", state.pollingPaused ? "true" : "false");
     if (state.overview) renderAstrolabe(state.overview);
   });
-
   $("clear-logs-btn").addEventListener("click", () => {
     clearLogEntries();
     renderLogs();
   });
 
-  // Servers & Connect tab controls
   initServersListeners();
   initConnectListeners();
   $("btn-new-server").addEventListener("click", resetServerForm);
@@ -180,47 +167,29 @@ export function initEventListeners() {
   $("btn-add-env").addEventListener("click", () => addEnvRow("", "", false));
   $("server-form").addEventListener("submit", saveServerForm);
   $("btn-reload-bridge").addEventListener("click", reloadBridgeManual);
-
-  $("btn-toggle-import").addEventListener("click", () => {
-    $("import-panel").classList.toggle("hidden");
-  });
-  $("btn-close-import").addEventListener("click", () => {
-    $("import-panel").classList.add("hidden");
-  });
+  $("btn-toggle-import").addEventListener("click", () => $("import-panel").classList.toggle("hidden"));
+  $("btn-close-import").addEventListener("click", () => $("import-panel").classList.add("hidden"));
   $("btn-import-preview").addEventListener("click", () => runImport(true));
   $("btn-import-apply").addEventListener("click", () => runImport(false));
-
-  // OAuth tab controls
   $("btn-refresh-oauth").addEventListener("click", loadOAuthState);
   $("btn-revoke-all-tokens").addEventListener("click", (evt) => revokeAllTokens(evt.currentTarget));
+}
 
-  // Endpoint Tester controls
-  document.querySelectorAll("[data-test-target]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      setState("testTarget", btn.dataset.testTarget);
-      document.querySelectorAll("[data-test-target]").forEach((b) => {
-        const isAct = b.dataset.testTarget === state.testTarget;
-        b.classList.toggle("active", isAct);
-        b.setAttribute("aria-pressed", isAct ? "true" : "false");
-      });
-      updateTesterEndpointPreview();
-    });
-  });
-
+export function initEventListeners() {
+  initToastControls();
+  setTabActivator((tab) => activateTab(tab, { focusTab: false }));
+  setLogsTabActivator((tab) => activateTab(tab, { focusTab: false }));
+  initDiagnosticsListeners();
+  initTesterListeners();
+  initLogsListeners();
+  initSimpleMode({ activateTab });
+  initTopbarControls();
+  initTabBarControls();
+  initLogAndRegistryControls();
+  bindToggleGroup("[data-test-target]", "testTarget", "testTarget", updateTesterEndpointPreview);
   $("btn-run-smoke").addEventListener("click", () => runEndpointTest(false));
   $("btn-run-tool-call").addEventListener("click", () => runEndpointTest(true));
-
-  document.querySelectorAll("[data-inspector-tab]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      setState("inspectorTab", btn.dataset.inspectorTab);
-      document.querySelectorAll("[data-inspector-tab]").forEach((b) => {
-        const isAct = b.dataset.inspectorTab === state.inspectorTab;
-        b.classList.toggle("active", isAct);
-        b.setAttribute("aria-pressed", isAct ? "true" : "false");
-      });
-      renderInspector();
-    });
-  });
+  bindToggleGroup("[data-inspector-tab]", "inspectorTab", "inspectorTab", renderInspector);
 }
 
 if (typeof document !== "undefined" && !globalThis.__ASTROLABE_TEST_MODE__) {

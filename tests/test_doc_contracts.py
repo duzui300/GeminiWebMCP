@@ -156,15 +156,21 @@ def extract_http_routes(src_root: pathlib.Path = SRC_ROOT) -> Dict[str, Set[str]
     service_files: Dict[str, Sequence[pathlib.Path]] = {
         "proxy": (
             src_root / "server.py",
+            src_root / "proxy" / "http_handler.py",
             src_root / "proxy" / "mcp_proxy.py",
             src_root / "proxy" / "internal_api.py",
             src_root / "proxy" / "routing.py",
         ),
-        "bridge": (src_root / "bridge.py", src_root / "bridge_pkg" / "http_handler.py"),
+        "bridge": (
+            src_root / "bridge.py",
+            src_root / "bridge_pkg" / "http_handler.py",
+            src_root / "bridge_pkg" / "http_endpoints.py",
+        ),
         "admin": (
             src_root / "admin.py",
             src_root / "admin_pkg" / "http_handler.py",
             src_root / "admin_pkg" / "api_router.py",
+            src_root / "admin_pkg" / "simple_api.py",
             src_root / "admin_pkg" / "static_assets.py",
         ),
     }
@@ -237,13 +243,22 @@ class TestDocContracts(unittest.TestCase):
     def test_agents_md_required_safety_and_self_check_contracts(self) -> None:
         required_snippets = [
             'python -m unittest discover -s tests -p "test_*.py" -v',
+            "mypy src/", "node --input-type=module --check", "node --test tests/js/*.test.mjs",
             "src/doctor.py", "src/bridge.py --check-config", "src/server.py --check-config",
-            "src/admin.py --check-config", "tests/flow_test.py", "owner_code", "master_bearer",
-            "cookie_secret", "bridge_token", "store.json", "mcp_servers.json", "8010", "8020", "8030",
+            "src/admin.py --check-config", "src/launch.py --check --json", "tests/flow_test.py",
+            "owner_code", "master_bearer", "cookie_secret", "bridge_token",
+            "store.json", "mcp_servers.json", "8010", "8020", "8030",
         ]
         for item in required_snippets:
             with self.subTest(item=item):
                 self.assertIn(item, self.agents_md, f"AGENTS.md missing required item: {item}")
+
+    def test_readme_unified_env_path_and_src_packages(self) -> None:
+        self.assertIn("<MCP_PROXY_CONF>/env", self.readme_md)
+        self.assertNotIn("`.env`", self.readme_md, "README.md should reference <MCP_PROXY_CONF>/env instead of `.env`")
+        for pkg in ("admin_pkg/", "bridge_pkg/", "registry_pkg/", "doctor_pkg/", "approve_pkg/"):
+            with self.subTest(pkg=pkg):
+                self.assertIn(pkg, self.readme_md, f"README.md Repository Layout missing {pkg}")
 
     def test_setup_md_schema_precedence_and_gemini_web_multi_mcp(self) -> None:
         required_snippets = [
@@ -374,10 +389,10 @@ class TestCliAndLogsRuntimeContracts(unittest.TestCase):
             cwd=str(REPO_ROOT), env=env, capture_output=True, text=True, timeout=20, check=False,
         )
 
-    def test_all_seven_cli_entrypoints_support_help_without_side_effects(self) -> None:
+    def test_all_eight_cli_entrypoints_support_help_without_side_effects(self) -> None:
         scripts = (
-            "bridge.py", "server.py", "admin.py", "registry.py",
-            "doctor.py", "approve_latest.py", "approve_redirect.py",
+            "bridge.py", "server.py", "admin.py", "launch.py",
+            "registry.py", "doctor.py", "approve_latest.py", "approve_redirect.py",
         )
         with tempfile.TemporaryDirectory() as td:
             nonexistent_conf = os.path.join(td, "no_conf")
@@ -407,6 +422,17 @@ class TestCliAndLogsRuntimeContracts(unittest.TestCase):
                     self.assertTrue(payload["ok"])
                     self.assertEqual(payload["service"], expected_service)
                     self.assertFalse(os.path.exists(conf_dir))
+
+            launch_proc = self._run_cli(
+                "launch.py",
+                ["--check", "--json", "--conf-dir", conf_dir, "--public-host", "contract-test.example.ts.net"],
+                env_extra=env_extra,
+            )
+            self.assertEqual(launch_proc.returncode, 0, f"launch.py --check --json failed: {launch_proc.stderr}")
+            launch_payload = json.loads(launch_proc.stdout)
+            self.assertTrue(launch_payload["ok"])
+            self.assertEqual(launch_payload["service"], "launcher")
+            self.assertFalse(os.path.exists(conf_dir))
 
             doc_proc = self._run_cli("doctor.py", ["--local-only", "--json", "--conf-dir", conf_dir], env_extra=env_extra)
             self.assertIn(doc_proc.returncode, (0, 1))

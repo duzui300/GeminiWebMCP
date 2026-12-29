@@ -17,11 +17,11 @@ GeminiWebMCP runs **three** independent localhost-only Python HTTP services:
 | **Local Admin GUI** | `src/admin.py` | `src/admin_pkg/`, `src/admin_static/`, `src/common/` | `127.0.0.1:8030` | **NEVER expose publicly** (hard loopback-only bind, ignores `MCP_ALLOW_REMOTE=1`) |
 
 Supporting CLIs and modules:
-- `src/registry.py` — Shared multi-MCP server registry (`mcp_servers.json`), schema validation, Claude/Cursor import, and client snippet generation (`list`, `validate`, `import`, `snippets`).
+- `src/registry.py` (`src/registry_pkg/`) — Shared multi-MCP server registry (`mcp_servers.json`), schema validation, Claude/Cursor import, and client snippet generation (`list`, `validate`, `import`, `snippets`).
 - Proxy OAuth internals are split across `proxy/oauth*.py` / `proxy/consent_guard.py` / `proxy/internal_api.py`; `proxy/oauth_approval.py` is the single authorization-code issuance path shared by browser and Admin GUI approvals, and `oauth_clients.py` handles DCR client eviction/auto-restore.
-- `src/doctor.py` — Read-only, secret-safe cross-OS diagnostics CLI across all three services and multi-MCP readiness.
+- `src/doctor.py` (`src/doctor_pkg/`) — Read-only, secret-safe cross-OS diagnostics CLI across all three services and multi-MCP readiness.
 - `src/launch.py` — One-click cross-platform launcher: detects Tailscale/local host, persists the unified config, supervises Bridge + Proxy + Admin, and opens the Local Admin console (`--check` is read-only).
-- `src/approve_latest.py` / `src/approve_redirect.py` — Local CLI OAuth approval helpers.
+- `src/approve_latest.py` / `src/approve_redirect.py` (`src/approve_pkg/`) — Local CLI OAuth approval helpers.
 - `deploy/systemd/`, `deploy/launchd/`, `deploy/windows/` — OS service installers and launchers.
 
 ---
@@ -52,35 +52,52 @@ Supporting CLIs and modules:
 Run these commands from the repository root before committing or opening a PR:
 
 ```bash
-# 1. Full unit, regression, and doc-contract test suite (no live services required)
+# 1. Full unit, regression, modularity, and doc-contract test suite (no live services required)
 python -m unittest discover -s tests -p "test_*.py" -v
 
-# 2. Read-only configuration checks (zero side effects, do not create files or bind sockets)
+# 2. Static typing & typing-coverage gates (Python 3.9-compatible annotations only; no PEP 604 `X | Y` unions)
+mypy --config-file mypy.ini src/
+# Or shorthand using repo mypy.ini: `mypy src/`
+python -m unittest tests/test_typing_coverage.py -v
+
+# 3. Admin GUI ES module syntax check & JS unit/complexity/DOM-parity tests (Node.js 20+)
+node --input-type=module --check < src/admin_static/app.js
+for f in src/admin_static/js/*.js; do node --input-type=module --check < "$f"; done
+node --test tests/js/*.test.mjs
+
+# 4. Read-only configuration & launch-plan checks (zero side effects, do not create files or bind sockets)
 python3 src/bridge.py --check-config
 python3 src/server.py --check-config
 python3 src/admin.py --check-config
+python3 src/launch.py --check --json
 
-# 3. Read-only cross-OS diagnostics (secret-safe)
+# 5. Read-only cross-OS diagnostics (secret-safe)
 python3 src/doctor.py --json
 # Or skip remote/public HTTPS checks when offline or testing locally:
 python3 src/doctor.py --local-only --json
 
-# 4. Validate multi-MCP registry (if mcp_servers.json is present)
+# 6. Validate multi-MCP registry (if mcp_servers.json is present)
 python3 src/registry.py validate --json
 
-# 5. End-to-end 16-step OAuth + MCP + pool verification against a running local pair
+# 7. End-to-end 16-step OAuth + MCP + pool verification against a running local pair
 python3 tests/flow_test.py http://127.0.0.1:8020
 ```
 
-CLI behavior across all 7 entrypoints (`--help` is read-only and exits 0 on every script):
+Modularity & typing guardrails enforced by CI:
+- Every Python source file under `src/` must remain under **600 lines** (`tests/test_wave15a_modularity.py`).
+- All `src/` modules must pass strict `mypy src/` (`mypy --config-file mypy.ini src/`) and `tests/test_typing_coverage.py` using Python 3.9-compatible typing (`Optional[T]`, `Union[A, B]`, `List[...]`, `Dict[...]`; do **not** use PEP 604 `X | Y` union syntax at runtime).
+- All Admin GUI ES modules (`src/admin_static/app.js`, `src/admin_static/js/*.js`) must pass `node --input-type=module --check` and `node --test tests/js/*.test.mjs` (universal `< 80` lines/function, `CC <= 20`, `< 600` lines/module, and full DOM-ID parity).
+
+CLI behavior across all 8 entrypoints (`--help` is read-only and exits 0 on every script):
 - **Read-only config/diagnostics (zero side effects, no files created or sockets bound)**:
   - `src/bridge.py --check-config [--conf-dir <path>] [--json]`
   - `src/server.py --check-config [--conf-dir <path>] [--json]`
   - `src/admin.py --check-config [--conf-dir <path>] [--json]`
+  - `src/launch.py --check [--conf-dir <path>] [--public-host <host>] [--json]`
   - `src/doctor.py [--local-only] [--conf-dir <path>] [--json]`
   - `src/registry.py list|validate|snippets [--conf-dir <path>] [--json]` and `src/registry.py import <file> --dry-run [--conf-dir <path>] [--json]`
-- **Daemon startup (binds sockets, creates runtime files/secrets, and blocks; do NOT invoke without `--check-config` expecting a read-only check even when passing `--json`)**:
-  - `src/bridge.py`, `src/server.py`, `src/admin.py` (all accept `[--conf-dir <path>]`)
+- **Daemon / supervisor startup (binds sockets, creates runtime files/secrets, and blocks; do NOT invoke without `--check-config` / `--check` expecting a read-only check even when passing `--json`)**:
+  - `src/bridge.py`, `src/server.py`, `src/admin.py`, `src/launch.py` (all accept `[--conf-dir <path>]`)
 - **Mutating / blocking helpers** (support `--help`, `[--conf-dir <path>]`, and `--json` output formatting, but perform side effects or block during normal execution):
   - `src/registry.py import <file> [--conf-dir <path>] [--json]` (without `--dry-run`): mutates `mcp_servers.json`.
   - `src/approve_latest.py [--conf-dir <path>] [--json]`: **mutating** — submits `POST /oauth/authorize` to approve the latest pending OAuth request on the local proxy.

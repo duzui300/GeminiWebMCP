@@ -22,14 +22,15 @@ Local Browser (Operator on localhost ONLY)
         ▼
 src/admin.py + src/admin_pkg/ + src/admin_static/ (Astrolabe Local Admin GUI, 127.0.0.1:8030)
         ├── HTTP -> 127.0.0.1:8010 (/healthz, /internal/logs, /internal/reload, /mcp*)
-        ├── HTTP -> 127.0.0.1:8020 (/healthz, /internal/logs, /internal/oauth/*)
-        └── Disk -> <conf_dir>/mcp_servers.json, owner_code, cookie_secret, bridge_token, store.json
+        ├── HTTP -> 127.0.0.1:8020 (/healthz, /internal/logs, /internal/reload, /internal/oauth/*)
+        └── Disk -> <conf_dir>/env, public_host, public_base_domain, mcp_servers.json, owner_code, cookie_secret, bridge_token, store.json
 ```
 
 Shared modules and CLIs:
-- `src/common/` — Shared environment parsing (`env.py`), atomic `0600` file/secret writers (`files.py`), loopback/host validation (`net.py`), bounded HTTP server (`http_server.py`), rotating redacted logging (`logging.py`), and child command resolution (`child_cmd.py`).
-- `src/registry.py` — Shared `mcp_servers.json` schema parser, validator, cache, importer, and client snippet generator consumed by `bridge.py`, `server.py`, `admin.py`, and `doctor.py`.
-- `src/doctor.py` — Read-only, secret-safe cross-OS diagnostics CLI checking Python/Node, file permissions, `mcp_servers.json`, multi-MCP Gemini Web readiness, all three loopback services, and optional public HTTPS/subdomain OAuth discovery.
+- `src/common/` — Shared aggregation helpers (`aggregate.py`), child command resolution (`child_cmd.py`), CLI flags (`cli.py`), unified config source (`config_source.py`), environment parsing/validation (`env.py`, `env_validation.py`, `envfile.py`), atomic `0600` file/secret writers (`files.py`), bounded HTTP request/server helpers (`http_body.py`, `http_server.py`), rotating redacted logging (`logging.py`), loopback/host validation (`net.py`), OAuth store helpers (`oauth_store.py`), shared typing aliases (`types.py`), and Windows ACL helpers (`win_acl.py`, `win_acl_eval.py`).
+- `src/registry.py` (`src/registry_pkg/`) — Shared `mcp_servers.json` schema parser, validator, cache, importer, and client snippet generator consumed by `bridge.py`, `server.py`, `admin.py`, and `doctor.py`.
+- `src/doctor.py` (`src/doctor_pkg/`) — Read-only, secret-safe cross-OS diagnostics CLI checking Python/Node, file permissions, `mcp_servers.json`, multi-MCP Gemini Web readiness, all three loopback services, and optional public HTTPS/subdomain OAuth discovery.
+- `src/approve_latest.py` / `src/approve_redirect.py` (`src/approve_pkg/`) — Local CLI OAuth approval and one-shot redirect helpers.
 
 ## 1. Bounded-Pool Multi-MCP Bridge (`src/bridge.py`, `src/bridge_pkg/`)
 
@@ -83,7 +84,7 @@ Each registered server has its own `MCPChildPool` with `pool.pool_size` worker s
 ### OAuth 2.0, Subdomain & Internal API Behavior
 - **Health**: Serves `/healthz` (`text/plain` `ok`) and `/health` (JSON summary with `default_server`, enabled `servers`, and `synthetic`).
 - **Discovery**: Serves RFC 9728 (`/.well-known/oauth-protected-resource`, `/.well-known/oauth-protected-resource/mcp`, and `/.well-known/oauth-protected-resource/mcp/<id>`) and RFC 8414 / OIDC (`/.well-known/oauth-authorization-server`, `/.well-known/openid-configuration`).
-- **Subdomain `host_alias` routing (`src/proxy/origin.py`)**: When `MCP_PUBLIC_BASE_DOMAIN` is set (and `MCP_TRUST_FORWARDED_HOST=1` if behind a reverse proxy rewriting `Host`), requests to `https://<alias>.<base_domain>/mcp` resolve to the matching enabled server's `host_alias`, minting subdomain-scoped OAuth metadata and resource URLs while rejecting cross-server `/mcp/<other>` paths.
+- **Subdomain `host_alias` routing (`src/proxy/origin.py`)**: When `MCP_PUBLIC_BASE_DOMAIN` is set (and `MCP_TRUST_FORWARDED_HOST=1` if behind a reverse proxy rewriting `Host`), requests to `https://<alias>.<base_domain>/mcp` resolve to the matching enabled server or virtual bundle `host_alias`, minting subdomain-scoped OAuth metadata and resource URLs while rejecting cross-server `/mcp/<other>` paths.
 - **DCR (`/oauth/register`)**: Validates JSON, `redirect_uris`, and `token_endpoint_auth_method` before charging the rate limiter, enforces client caps (protecting clients referenced by active access tokens, refresh tokens, or pending codes from eviction), and persists `auth_method`. `/oauth/register` and `/oauth/token` reject browser Origins (only no `Origin` or the exact request origin is accepted), and their bodies are capped at `MCP_FORM_MAX_BYTES` (default 64 KiB).
 - **Authorization (`/oauth/authorize`, `/oauth/authorize/status`)**: Requires a registered `client_id` (or auto-restores a lost cached `mcp_cli_*` registration for a valid redirect URI + PKCE S256 under DCR rate/client limits, otherwise returns `invalid_client` with `reregister_required`), exact `redirect_uri` match, valid scopes (`mcp:read`, `mcp:write` or server-specific scopes), RFC 8707 `resource` match, and PKCE S256 for public clients. Query caps default to `MCP_AUTHORIZE_MAX_QUERY_LEN=16384` and `MCP_AUTHORIZE_MAX_STATE_LEN=4096` (rejections log length only, never the state value). Creates a pending request record; the consent page (rendered by `src/proxy/oauth_page.py` with a nonce-CSP inline polling script) polls `/oauth/authorize/status` and auto-redirects once approved/denied/expired, whether approval came from the browser or from the Local Admin GUI. Both paths share `oauth_approval.issue_code_for_pending`, and replaying a browser POST on an already-approved pending record returns the same `redirect_url` idempotently when fields/CSRF still match.
 - **Token (`/oauth/token`)**: Supports `authorization_code` and `refresh_token` only (`client_credentials` is disabled). Enforces registered `token_endpoint_auth_method`, validates RFC 8707 `resource` on both grants, and invalidates authorization codes immediately on any failed PKCE attempt.
@@ -98,7 +99,7 @@ Capabilities exposed via `/api/*` (see [AGENTS.md](../AGENTS.md) for the full ro
 - **Overview & Diagnostics**: `/api/health`, `/api/overview`, `/api/diagnostics` (cached `src/doctor.py` runner), and `/api/logs` (merged redacted logs from bridge and proxy).
 - **Simple Mode & Unified Config**: `/api/home` summarizes connection status, the auto-selected public HTTPS/Tailscale connect URL, pending OAuth requests, human tool statuses, and service health. `/api/settings` reads and writes the single config source (`<conf>/env`, legacy `public_host`/`public_base_domain`, and registry `aggregate_mode`) and triggers Bridge and Proxy `/internal/reload`. `/api/health-check` and `/api/health-check/repair` power the one-click human-readable check and safe repairs (`detect_public_host`, `reload_stack`).
 - **Registry & Bundles**: CRUD + preflight validation + Claude/Cursor JSON import + one-click `/api/servers/quick-add` (`npx ...` / `uvx ...` command or standard MCP JSON) + bridge hot-reload (`/api/servers*`, `/api/bundles*`), with masked per-server `env` values (`••••••••`) so raw secrets are never returned to the browser.
-- **Connect & Snippets**: `/api/servers/<id>/snippets` and client-side reverse-proxy snippet generators in `src/admin_static/js/connect.js` (Cloudflare Tunnel `cloudflared`, Caddy, Nginx).
+- **Connect & Snippets**: `/api/servers/<id>/snippets`, `/api/aggregated/snippets`, `/api/bundles/<id>/snippets`, and client-side reverse-proxy snippet generators in `src/admin_static/js/connect.js` (Cloudflare Tunnel `cloudflared`, Caddy, Nginx).
 - **OAuth Control**: View pending approvals, clients, and tokens (`/api/oauth/state`), approve/deny pending requests, and revoke clients or tokens.
 - **Interactive MCP Tester**: `/api/mcp-test/run` runs secret-redacted `initialize`, `tools/list`, and `tools/call` probes against the local bridge or proxy.
 

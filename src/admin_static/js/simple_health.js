@@ -35,6 +35,39 @@ export function renderSimpleHealthError(message) {
   results.appendChild(banner);
 }
 
+function buildHealthChecksGrid(checks) {
+  const checkGrid = makeEl("div", "simple-health-checks");
+  checks.forEach((check) => {
+    const row = makeEl("div", `simple-health-check ${check.ok ? "is-ok" : "is-bad"}`);
+    const dotClass = check.ok ? "dot-brass" : (check.skipped ? "dot-muted" : "dot-eclipse");
+    row.appendChild(makeEl("span", `badge-dot ${dotClass}`));
+    const body = makeEl("div", "simple-health-check-body");
+    body.appendChild(makeEl("div", "simple-health-check-label mono", check.label || check.id || ""));
+    body.appendChild(makeEl("div", "simple-health-check-detail mono", check.detail || ""));
+    row.appendChild(body);
+    checkGrid.appendChild(row);
+  });
+  return checkGrid;
+}
+
+function buildHealthIssueCard(issue) {
+  const sev = String(issue.severity || "info");
+  const card = makeEl("article", `simple-health-issue is-${sev}`);
+  const body = makeEl("div", "simple-health-issue-body");
+  body.appendChild(makeEl("div", "simple-health-issue-title", issue.title || "Issue found"));
+  body.appendChild(makeEl("div", "simple-health-issue-detail mono", issue.detail || ""));
+  card.appendChild(body);
+  const action = issue.action && typeof issue.action === "object" ? issue.action : null;
+  if (action && action.id) {
+    const btn = makeEl("button", "btn btn-brass-sm ceremonial", action.label || "Fix now");
+    btn.type = "button";
+    btn.dataset.simpleRepair = action.id;
+    if (action.server_id) btn.dataset.serverId = action.server_id;
+    card.appendChild(btn);
+  }
+  return card;
+}
+
 export function renderSimpleHealth(data) {
   setState("simpleHealthData", data || null);
   const summary = $("simple-health-summary");
@@ -44,47 +77,17 @@ export function renderSimpleHealth(data) {
   const issues = Array.isArray(d.issues) ? d.issues : [];
   const checks = Array.isArray(d.checks) ? d.checks : [];
   const errorCount = issues.filter((i) => i && i.severity === "error").length;
-  if (d.ok) {
-    summary.textContent = "Health check passed · local services, OAuth, and MCP tools are healthy";
-  } else {
-    summary.textContent = `Found ${errorCount || issues.length} issue(s) · use the repair buttons below`;
-  }
+  summary.textContent = d.ok
+    ? "Health check passed · local services, OAuth, and MCP tools are healthy"
+    : `Found ${errorCount || issues.length} issue(s) · use the repair buttons below`;
   clearNode(results);
-
-  const checkGrid = makeEl("div", "simple-health-checks");
-  checks.forEach((check) => {
-    const row = makeEl("div", `simple-health-check ${check.ok ? "is-ok" : "is-bad"}`);
-    row.appendChild(makeEl("span", `badge-dot ${check.ok ? "dot-brass" : (check.skipped ? "dot-muted" : "dot-eclipse")}`));
-    const body = makeEl("div", "simple-health-check-body");
-    body.appendChild(makeEl("div", "simple-health-check-label mono", check.label || check.id || ""));
-    body.appendChild(makeEl("div", "simple-health-check-detail mono", check.detail || ""));
-    row.appendChild(body);
-    checkGrid.appendChild(row);
-  });
-  results.appendChild(checkGrid);
+  results.appendChild(buildHealthChecksGrid(checks));
 
   if (issues.length === 0) {
-    const okBox = makeEl("div", "simple-health-ok mono", "All good. You can return to Gemini and continue connecting.");
-    results.appendChild(okBox);
+    results.appendChild(makeEl("div", "simple-health-ok mono", "All good. You can return to Gemini and continue connecting."));
     return;
   }
   const issueList = makeEl("div", "simple-health-issues");
-  issues.forEach((issue) => {
-    const sev = String(issue.severity || "info");
-    const card = makeEl("article", `simple-health-issue is-${sev}`);
-    const body = makeEl("div", "simple-health-issue-body");
-    body.appendChild(makeEl("div", "simple-health-issue-title", issue.title || "Issue found"));
-    body.appendChild(makeEl("div", "simple-health-issue-detail mono", issue.detail || ""));
-    card.appendChild(body);
-    const action = issue.action && typeof issue.action === "object" ? issue.action : null;
-    if (action && action.id) {
-      const btn = makeEl("button", "btn btn-brass-sm ceremonial", action.label || "Fix now");
-      btn.type = "button";
-      btn.dataset.simpleRepair = action.id;
-      if (action.server_id) btn.dataset.serverId = action.server_id;
-      card.appendChild(btn);
-    }
-    issueList.appendChild(card);
-  });
+  issues.forEach((issue) => issueList.appendChild(buildHealthIssueCard(issue)));
   results.appendChild(issueList);
 }

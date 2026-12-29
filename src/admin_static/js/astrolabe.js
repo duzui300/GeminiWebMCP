@@ -170,28 +170,11 @@ function ensureAstrolabeTicks() {
   });
 }
 
-export function renderAstrolabe(ov) {
-  ensureAstrolabeTicks();
-  $("telemetry-epoch").textContent = `EPOCH ${ov.epoch || "—"}`;
-  const iso = ov.isolation || {};
-  const oauth = ov.oauth || {};
-  const srvHealth = getSelectedServerHealthHandler ? getSelectedServerHealthHandler(ov) : null;
-
-  const proxyPort = (iso.proxy_bind || "127.0.0.1:8020").split(":").pop();
-  const bridgeAddr = iso.bridge_bind || "127.0.0.1:8010";
-  $("svg-outer-label").textContent = `${proxyPort} · OAUTH GATEWAY`;
-
-  updateOuterOAuthArc(ov);
-
-  // Outer celestial filigree ring tracks proxy reachability
-  const outerFiligree = $("ring-outer-filigree");
-  if (outerFiligree) {
-    outerFiligree.classList.toggle("is-online", Boolean(iso.proxy_reachable));
-  }
-
-  // Highlight handshake nodes proportionally to clients/pending
+function renderHandshakeNodes(iso, oauth) {
   const nodes = $("svg-handshake-nodes").querySelectorAll("circle");
-  const activeNodes = iso.proxy_reachable ? Math.min(8, Math.max(1, (oauth.clients_count || 0) + (oauth.pending_count || 0))) : 0;
+  const activeNodes = iso.proxy_reachable
+    ? Math.min(8, Math.max(1, (oauth.clients_count || 0) + (oauth.pending_count || 0)))
+    : 0;
   nodes.forEach((node, idx) => {
     if (!iso.proxy_reachable) {
       node.setAttribute("fill", "#2A0F12");
@@ -209,45 +192,30 @@ export function renderAstrolabe(ov) {
       node.classList.remove("is-active", "is-offline");
     }
   });
+}
 
-  // Inner ring (Bridge)
+function renderInnerBridgeRing(iso, bridgeAddr) {
   const innerRing = $("ring-inner-base");
   const innerGuide = $("ring-inner-guide");
   const sacredReticle = $("ring-sacred-reticle");
   const corePulse = $("ring-core-pulse");
   $("svg-core-addr").textContent = bridgeAddr;
   const coreState = $("svg-core-state");
-  if (iso.bridge_reachable) {
-    innerRing.setAttribute("stroke", "url(#brass-bevel)");
-    innerRing.classList.remove("is-offline");
-    if (innerGuide) innerGuide.classList.add("is-online");
-    if (sacredReticle) sacredReticle.classList.add("is-online");
-    if (corePulse) {
-      corePulse.setAttribute("stroke", "#4A4228");
-      corePulse.classList.add("is-online");
-      corePulse.classList.remove("is-offline");
-    }
-    coreState.setAttribute("fill", "#D4AF37");
-    coreState.textContent = "LOOPBACK SEALED";
-  } else {
-    innerRing.setAttribute("stroke", "url(#eclipse-bevel)");
-    innerRing.classList.add("is-offline");
-    if (innerGuide) innerGuide.classList.remove("is-online");
-    if (sacredReticle) sacredReticle.classList.remove("is-online");
-    if (corePulse) {
-      corePulse.setAttribute("stroke", "#DC2626");
-      corePulse.classList.remove("is-online");
-      corePulse.classList.add("is-offline");
-    }
-    coreState.setAttribute("fill", "#F87171");
-    coreState.textContent = "ECLIPSE · OFFLINE";
+  const online = Boolean(iso.bridge_reachable);
+  innerRing.setAttribute("stroke", online ? "url(#brass-bevel)" : "url(#eclipse-bevel)");
+  innerRing.classList.toggle("is-offline", !online);
+  if (innerGuide) innerGuide.classList.toggle("is-online", online);
+  if (sacredReticle) sacredReticle.classList.toggle("is-online", online);
+  if (corePulse) {
+    corePulse.setAttribute("stroke", online ? "#4A4228" : "#DC2626");
+    corePulse.classList.toggle("is-online", online);
+    corePulse.classList.toggle("is-offline", !online);
   }
+  coreState.setAttribute("fill", online ? "#D4AF37" : "#F87171");
+  coreState.textContent = online ? "LOOPBACK SEALED" : "ECLIPSE · OFFLINE";
+}
 
-  // Dynamic 0..N-1 worker satellite runes via keyed SVG DOM reconciliation
-  const workersGroup = $("svg-worker-runes");
-  const { busyCount, count } = reconcileWorkerRunes(workersGroup, { iso, srvHealth, ov });
-
-  // Bottom KPIs
+function renderAstrolabeKpis(srvHealth, busyCount, count) {
   const activeSessions = (srvHealth && srvHealth.active_sessions) || 0;
   $("kpi-sessions").textContent = String(activeSessions).padStart(2, "0");
   $("kpi-capacity").textContent = `${busyCount} / ${count}`;
@@ -255,6 +223,29 @@ export function renderAstrolabe(ov) {
   pollKpi.textContent = state.pollingPaused ? "PAUSED" : "LIVE";
   pollKpi.classList.toggle("text-brass", !state.pollingPaused);
   pollKpi.classList.toggle("text-muted", state.pollingPaused);
+}
+
+export function renderAstrolabe(ov) {
+  ensureAstrolabeTicks();
+  $("telemetry-epoch").textContent = `EPOCH ${ov.epoch || "—"}`;
+  const iso = ov.isolation || {};
+  const oauth = ov.oauth || {};
+  const srvHealth = getSelectedServerHealthHandler ? getSelectedServerHealthHandler(ov) : null;
+
+  const proxyPort = (iso.proxy_bind || "127.0.0.1:8020").split(":").pop();
+  const bridgeAddr = iso.bridge_bind || "127.0.0.1:8010";
+  $("svg-outer-label").textContent = `${proxyPort} · OAUTH GATEWAY`;
+
+  updateOuterOAuthArc(ov);
+  const outerFiligree = $("ring-outer-filigree");
+  if (outerFiligree) outerFiligree.classList.toggle("is-online", Boolean(iso.proxy_reachable));
+
+  renderHandshakeNodes(iso, oauth);
+  renderInnerBridgeRing(iso, bridgeAddr);
+
+  const workersGroup = $("svg-worker-runes");
+  const { busyCount, count } = reconcileWorkerRunes(workersGroup, { iso, srvHealth, ov });
+  renderAstrolabeKpis(srvHealth, busyCount, count);
 
   if (state.simpleHome && state.simpleHome.status) {
     syncAstrolabeUnifiedStatus(state.simpleHome.status);

@@ -54,9 +54,7 @@ function notifyUpdated(data) {
   }
 }
 
-export async function saveUnifiedSettings() {
-  const btn = $("btn-settings-save");
-  const status = $("settings-status");
+function readUnifiedSettingsPayload() {
   const payload = {
     public_host: String(($("settings-public-host") || {}).value || "").trim(),
     public_base_domain: String(($("settings-base-domain") || {}).value || "").trim(),
@@ -66,17 +64,35 @@ export async function saveUnifiedSettings() {
   if (aggregateMode !== baselineMode) {
     payload.aggregate_mode = aggregateMode;
   }
+  return payload;
+}
+
+function summarizeReloadOutcome(data) {
+  const reload = data && data.reload ? data.reload : {};
+  const bridgeOk = Boolean(reload.bridge && reload.bridge.reloaded);
+  const proxyOk = Boolean(reload.proxy && reload.proxy.reloaded);
+  const bothOk = bridgeOk && proxyOk;
+  return {
+    ok: bothOk,
+    msg: bothOk
+      ? "Settings saved. Bridge and Proxy hot-reloaded."
+      : "Settings saved, but some services did not reload.",
+  };
+}
+
+export async function saveUnifiedSettings() {
+  const btn = $("btn-settings-save");
+  const status = $("settings-status");
+  const payload = readUnifiedSettingsPayload();
   if (btn) btn.disabled = true;
   if (status) status.textContent = "Saving and hot-reloading Bridge and Proxy…";
   try {
     const res = await apiFetch("/api/settings", { method: "POST", body: payload });
     if (res.ok && res.data) {
       notifyUpdated(res.data);
-      const bridgeOk = res.data.reload && res.data.reload.bridge && res.data.reload.bridge.reloaded;
-      const proxyOk = res.data.reload && res.data.reload.proxy && res.data.reload.proxy.reloaded;
-      const msg = bridgeOk && proxyOk ? "Settings saved. Bridge and Proxy hot-reloaded." : "Settings saved, but some services did not reload.";
-      if (status) status.textContent = msg;
-      showToast(msg, !(bridgeOk && proxyOk));
+      const outcome = summarizeReloadOutcome(res.data);
+      if (status) status.textContent = outcome.msg;
+      showToast(outcome.msg, !outcome.ok);
     } else {
       const err = formatApiError(res, "Save failed");
       if (status) status.textContent = err;

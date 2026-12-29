@@ -29,7 +29,7 @@ python3 src/launch.py --check --json
 4. Manage MCP servers in **My Tools** (enable/disable switches, command/JSON quick-add, and inline API-key entry) and run **One-click health check & repair** across local processes, public HTTPS, OAuth, and tools.
 5. Toggle **Advanced settings / Developer mode** whenever you need full server/bundle CRUD, OAuth client/token controls, raw logs, endpoint tester, or `doctor.py` diagnostics. All GUI settings writes hot-reload Bridge and Proxy immediately and are read live by Admin (single config source).
 
-All three OS installers copy the full modular `src/` runtime (`bridge.py`, `bridge_pkg/`, `server.py`, `proxy/`, `admin.py`, `admin_pkg/`, `admin_static/`, `common/`, `registry.py`, `launch.py`, `doctor.py`, `approve_latest.py`, `approve_redirect.py`) into `~/services/mcp-auth-proxy`, tighten permissions on `~/.config/mcp-auth-proxy`, preserve existing `mcp_servers.json` and custom overrides in `<MCP_PROXY_CONF>/env` across upgrades, and register three loopback services:
+All three OS installers copy the full modular `src/` runtime (`bridge.py`, `bridge_pkg/`, `server.py`, `proxy/`, `admin.py`, `admin_pkg/`, `admin_static/`, `common/`, `registry.py`, `registry_pkg/`, `launch.py`, `doctor.py`, `doctor_pkg/`, `approve_latest.py`, `approve_redirect.py`, `approve_pkg/`) into `~/services/mcp-auth-proxy`, tighten permissions on `~/.config/mcp-auth-proxy`, preserve existing `mcp_servers.json` and custom overrides in `<MCP_PROXY_CONF>/env` across upgrades, and register three loopback services:
 - **Bridge** (`127.0.0.1:8010`) — **never expose**
 - **OAuth Proxy** (`127.0.0.1:8020`) — **only port exposed via HTTPS**
 - **Local Admin GUI** (`http://127.0.0.1:8030`) — **strictly loopback-only, never expose**
@@ -166,7 +166,7 @@ All OS installers register a standalone, strictly loopback-only Local Admin GUI 
 ### Config Directory Precedence (`MCP_CONF_DIR` vs `MCP_PROXY_CONF`)
 
 - `src/bridge.py`, `src/server.py`, `src/registry.py`, `src/doctor.py`, and `src/approve_latest.py` resolve the config directory from `MCP_PROXY_CONF` (default `~/.config/mcp-auth-proxy`).
-- `src/admin.py` checks **`MCP_CONF_DIR` first**, then falls back to **`MCP_PROXY_CONF`**, then `~/.config/mcp-auth-proxy` (`resolve_conf_dir()` with `env_keys=("MCP_CONF_DIR", "MCP_PROXY_CONF")`). Setting `MCP_CONF_DIR` lets you override the Admin GUI config directory independently, or you can set `MCP_PROXY_CONF` for all three services together.
+- `src/admin.py` and `src/launch.py` check **`MCP_CONF_DIR` first**, then fall back to **`MCP_PROXY_CONF`**, then `~/.config/mcp-auth-proxy` (`resolve_conf_dir()` with `env_keys=("MCP_CONF_DIR", "MCP_PROXY_CONF")`). Setting `MCP_CONF_DIR` lets you override the Admin GUI / launcher config directory independently, or you can set `MCP_PROXY_CONF` for all services together.
 
 ### Preserving Custom Environment Overrides (`<MCP_PROXY_CONF>/env`)
 
@@ -360,8 +360,8 @@ Choose one of these three supported multi-MCP architectures for Gemini Web:
 
 | Variable | Default | Component(s) | Description |
 | --- | --- | --- | --- |
-| `MCP_CONF_DIR` | unset (falls back to `MCP_PROXY_CONF`) | `admin.py` | Highest-precedence config directory override for `src/admin.py` (checked before `MCP_PROXY_CONF`). |
-| `MCP_PROXY_CONF` | `~/.config/mcp-auth-proxy` | `server.py`, `bridge.py`, `admin.py`, `registry.py`, `doctor.py`, `approve_latest.py` | Shared directory for secrets (`owner_code`, `master_bearer`, `cookie_secret`, `bridge_token`), `env`, `mcp_servers.json`, and `store.json`. |
+| `MCP_CONF_DIR` | unset (falls back to `MCP_PROXY_CONF`) | `admin.py`, `launch.py` | Highest-precedence config directory override for `src/admin.py` and `src/launch.py` (checked before `MCP_PROXY_CONF`). |
+| `MCP_PROXY_CONF` | `~/.config/mcp-auth-proxy` | `server.py`, `bridge.py`, `admin.py`, `launch.py`, `registry.py`, `doctor.py`, `approve_latest.py` | Shared directory for secrets (`owner_code`, `master_bearer`, `cookie_secret`, `bridge_token`), `env`, `mcp_servers.json`, and `store.json`. |
 | `MCP_REGISTRY_FILE` | `<MCP_PROXY_CONF>/mcp_servers.json` | `server.py`, `bridge.py`, `admin.py`, `registry.py`, `doctor.py` | Explicit path to the multi-MCP `mcp_servers.json` registry file. |
 | `MCP_BRIDGE_TOKEN` | auto-generated file | `server.py`, `bridge.py`, `doctor.py` | Optional explicit shared secret overriding `MCP_BRIDGE_TOKEN_FILE` (`X-Bridge-Token`). |
 | `MCP_BRIDGE_TOKEN_FILE` | `<MCP_PROXY_CONF>/bridge_token` | `server.py`, `bridge.py`, `admin.py`, `doctor.py` | Path to the `0600` file storing the shared `X-Bridge-Token` secret. |

@@ -115,7 +115,7 @@ class TestWave13BContrastAndA11y(unittest.TestCase):
         self.assertNotRegex(
             self.css,
             r"(?<![a-zA-Z0-9-])color:\s*var\(--eclipse-red\)",
-            "Found low-contrast color: var(--eclipse-red) in app.css; use var(--eclipse-text)",
+            "Found low-contrast color: var(--eclipse-red) in admin CSS modules; use var(--eclipse-text)",
         )
         # Solid red badges and armed confirm buttons must use --eclipse-fill, not --eclipse-red
         for selector in (r"\.pill-count\.is-eclipse", r"\.diag-pill-fail", r"\.btn-armed-confirm"):
