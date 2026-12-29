@@ -61,49 +61,38 @@ export function setSimpleMode(isSimple, { activateDefaultTab = true } = {}) {
   }
 }
 
-export function initSimpleMode({ activateTab = null } = {}) {
-  if (typeof activateTab === "function") {
-    tabActivator = activateTab;
-  }
-  if (simpleInitialized) return;
-  simpleInitialized = true;
-  let stored = "simple";
+function readStoredSimpleMode() {
   try {
-    stored = window.localStorage.getItem("astrolabe_mode") || "simple";
+    return (window.localStorage.getItem("astrolabe_mode") || "simple") !== "advanced";
   } catch (_) {
-    stored = "simple";
+    return true;
   }
-  setState("simpleMode", stored !== "advanced");
-  initUnifiedSettingsListeners();
-  applySimpleMode({ activateDefaultTab: true, syncInitialTab: true });
-  window.addEventListener("astrolabe:settings-updated", () => refreshSimpleHome());
+}
 
-  const modeToggle = $("mode-toggle-btn");
-  if (modeToggle) modeToggle.addEventListener("click", () => setSimpleMode(!state.simpleMode));
-  const openAdv = $("simple-open-advanced-btn");
-  if (openAdv) openAdv.addEventListener("click", () => setSimpleMode(false));
-  const backSimple = $("advanced-simple-toggle-btn");
-  if (backSimple) backSimple.addEventListener("click", () => setSimpleMode(true));
-
-  const copyBtn = $("simple-copy-url-btn");
-  if (copyBtn) {
-    copyBtn.addEventListener("click", () => {
-      const home = state.simpleHome;
-      const url = (home && home.gemini_url) || (($("simple-gemini-url") || {}).textContent || "");
-      if (!url || url.indexOf("…") >= 0) {
-        showToast("Connect URL is not ready yet. Please retry shortly.", true);
-        return;
-      }
-      copyTextWithToast(url, "Gemini connect URL");
-    });
+function handleCopySimpleUrl() {
+  const home = state.simpleHome;
+  const url = (home && home.gemini_url) || (($("simple-gemini-url") || {}).textContent || "");
+  if (!url || url.indexOf("…") >= 0) {
+    showToast("Connect URL is not ready yet. Please retry shortly.", true);
+    return;
   }
+  copyTextWithToast(url, "Gemini connect URL");
+}
 
-  const fixBtn = $("simple-host-fix-btn");
-  if (fixBtn) fixBtn.addEventListener("click", () => runSimpleRepairFlow("detect_public_host"));
-  const testBtn = $("simple-test-btn");
-  if (testBtn) testBtn.addEventListener("click", runSimpleHealthFlow);
-  const addBtn = $("simple-add-btn");
-  if (addBtn) addBtn.addEventListener("click", runSimpleQuickAdd);
+function bindSimpleActionButtons() {
+  const bindings = [
+    ["mode-toggle-btn", () => setSimpleMode(!state.simpleMode)],
+    ["simple-open-advanced-btn", () => setSimpleMode(false)],
+    ["advanced-simple-toggle-btn", () => setSimpleMode(true)],
+    ["simple-copy-url-btn", handleCopySimpleUrl],
+    ["simple-host-fix-btn", () => runSimpleRepairFlow("detect_public_host")],
+    ["simple-test-btn", runSimpleHealthFlow],
+    ["simple-add-btn", runSimpleQuickAdd],
+  ];
+  bindings.forEach(([id, handler]) => {
+    const el = $(id);
+    if (el) el.addEventListener("click", handler);
+  });
   const addInput = $("simple-add-input");
   if (addInput) {
     addInput.addEventListener("keydown", (evt) => {
@@ -113,28 +102,31 @@ export function initSimpleMode({ activateTab = null } = {}) {
       }
     });
   }
+}
 
-  const pendingList = $("simple-pending-list");
-  if (pendingList) {
-    pendingList.addEventListener("click", (evt) => {
-      const target = evt.target && evt.target.closest ? evt.target.closest("[data-simple-pending-action]") : null;
-      if (target) runPendingAction(target);
-    });
+function bindDelegatedClick(listId, selector, handler) {
+  const list = $(listId);
+  if (!list) return;
+  list.addEventListener("click", (evt) => {
+    const target = evt.target && evt.target.closest ? evt.target.closest(selector) : null;
+    if (target) handler(target);
+  });
+}
+
+export function initSimpleMode({ activateTab = null } = {}) {
+  if (typeof activateTab === "function") {
+    tabActivator = activateTab;
   }
-  const toolsList = $("simple-tools-list");
-  if (toolsList) {
-    toolsList.addEventListener("click", (evt) => {
-      const target = evt.target && evt.target.closest ? evt.target.closest("[data-simple-tool-action]") : null;
-      if (target) runToolAction(target);
-    });
-  }
-  const healthResults = $("simple-health-results");
-  if (healthResults) {
-    healthResults.addEventListener("click", (evt) => {
-      const target = evt.target && evt.target.closest ? evt.target.closest("[data-simple-repair]") : null;
-      if (target) runHealthRepair(target);
-    });
-  }
+  if (simpleInitialized) return;
+  simpleInitialized = true;
+  setState("simpleMode", readStoredSimpleMode());
+  initUnifiedSettingsListeners();
+  applySimpleMode({ activateDefaultTab: true, syncInitialTab: true });
+  window.addEventListener("astrolabe:settings-updated", () => refreshSimpleHome());
+  bindSimpleActionButtons();
+  bindDelegatedClick("simple-pending-list", "[data-simple-pending-action]", runPendingAction);
+  bindDelegatedClick("simple-tools-list", "[data-simple-tool-action]", runToolAction);
+  bindDelegatedClick("simple-health-results", "[data-simple-repair]", runHealthRepair);
 }
 
 export function startSimplePolling() {

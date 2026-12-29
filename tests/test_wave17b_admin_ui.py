@@ -318,7 +318,7 @@ class TestWave17BAdminUI(unittest.TestCase):
         self.assertNotIn(
             ".astrolabe-popover-",
             self.css,
-            "Found orphaned .astrolabe-popover-* selector in app.css",
+            "Found orphaned .astrolabe-popover-* selector in admin CSS modules",
         )
 
     def test_astrolabe_js_imports_jumpToFaultLogs_and_toggles_is_fault(self) -> None:

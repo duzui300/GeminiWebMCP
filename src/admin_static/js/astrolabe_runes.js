@@ -91,69 +91,44 @@ export function hideRunePopover() {
   }
 }
 
-export function createWorkerRuneElement(workerKey, slot) {
-  const g = document.createElementNS(SVG_NS, "g");
-  g.setAttribute("class", "worker-rune");
-  g.setAttribute("tabindex", "0");
-  g.setAttribute("role", "button");
-  g.dataset.workerKey = String(workerKey);
-  g.dataset.slot = String(slot);
+function createRuneSvgPart(tag, attrs) {
+  const el = document.createElementNS(SVG_NS, tag);
+  Object.entries(attrs).forEach(([k, v]) => el.setAttribute(k, v));
+  return el;
+}
 
-  const filament = document.createElementNS(SVG_NS, "line");
-  filament.setAttribute("class", "worker-rune-filament");
-  filament.setAttribute("stroke", "#4A4228");
-  filament.setAttribute("stroke-width", "1");
-  filament.setAttribute("stroke-dasharray", "2 2");
-  g.appendChild(filament);
+function appendWorkerRuneParts(g) {
+  g.appendChild(createRuneSvgPart("line", {
+    class: "worker-rune-filament", stroke: "#4A4228", "stroke-width": "1", "stroke-dasharray": "2 2",
+  }));
+  g.appendChild(createRuneSvgPart("circle", {
+    class: "worker-rune-ring", cx: "0", cy: "0", r: "15",
+    fill: "rgba(212, 175, 55, 0.12)", stroke: "#F2CA50", "stroke-width": "1.1", "stroke-dasharray": "3 2",
+  }));
+  g.appendChild(createRuneSvgPart("circle", {
+    class: "worker-rune-socket", cx: "0", cy: "0", r: "11",
+    fill: "#0C0D12", stroke: "#272A34", "stroke-width": "1",
+  }));
+  g.appendChild(createRuneSvgPart("polygon", { class: "worker-rune-poly" }));
+  g.appendChild(createRuneSvgPart("circle", {
+    class: "worker-rune-core", cx: "0", cy: "0", r: "1.8", fill: "#4A4228",
+  }));
+  g.appendChild(createRuneSvgPart("text", {
+    x: "0", "text-anchor": "middle", class: "svg-rune-label",
+  }));
+}
 
-  const ring = document.createElementNS(SVG_NS, "circle");
-  ring.setAttribute("class", "worker-rune-ring");
-  ring.setAttribute("cx", "0");
-  ring.setAttribute("cy", "0");
-  ring.setAttribute("r", "15");
-  ring.setAttribute("fill", "rgba(212, 175, 55, 0.12)");
-  ring.setAttribute("stroke", "#F2CA50");
-  ring.setAttribute("stroke-width", "1.1");
-  ring.setAttribute("stroke-dasharray", "3 2");
-  g.appendChild(ring);
-
-  const socket = document.createElementNS(SVG_NS, "circle");
-  socket.setAttribute("class", "worker-rune-socket");
-  socket.setAttribute("cx", "0");
-  socket.setAttribute("cy", "0");
-  socket.setAttribute("r", "11");
-  socket.setAttribute("fill", "#0C0D12");
-  socket.setAttribute("stroke", "#272A34");
-  socket.setAttribute("stroke-width", "1");
-  g.appendChild(socket);
-
-  const poly = document.createElementNS(SVG_NS, "polygon");
-  poly.setAttribute("class", "worker-rune-poly");
-  g.appendChild(poly);
-
-  const corePip = document.createElementNS(SVG_NS, "circle");
-  corePip.setAttribute("class", "worker-rune-core");
-  corePip.setAttribute("cx", "0");
-  corePip.setAttribute("cy", "0");
-  corePip.setAttribute("r", "1.8");
-  corePip.setAttribute("fill", "#4A4228");
-  g.appendChild(corePip);
-
-  const label = document.createElementNS(SVG_NS, "text");
-  label.setAttribute("x", "0");
-  label.setAttribute("text-anchor", "middle");
-  label.setAttribute("class", "svg-rune-label");
-  g.appendChild(label);
-
+function bindWorkerRuneEvents(g) {
   const activate = () => {
     const keyStr = g.dataset.workerKey || g.dataset.slot;
     const slotNum = Number(g.dataset.slot);
-    if (selectWorkerSlotHandler) {
-      selectWorkerSlotHandler(keyStr, { scrollIntoView: true });
-    }
+    if (selectWorkerSlotHandler) selectWorkerSlotHandler(keyStr, { scrollIntoView: true });
     if (g.dataset.fault === "1" && jumpToFaultLogsHandler) {
       jumpToFaultLogsHandler(slotNum, g.dataset.pid ? Number(g.dataset.pid) : null);
     }
+  };
+  const setHover = (active) => {
+    if (setWorkerRowHoverHandler) setWorkerRowHoverHandler(g.dataset.workerKey || g.dataset.slot, active);
   };
   g.addEventListener("click", activate);
   g.addEventListener("keydown", (evt) => {
@@ -162,38 +137,25 @@ export function createWorkerRuneElement(workerKey, slot) {
       activate();
     }
   });
-  g.addEventListener("mouseenter", () => {
-    if (setWorkerRowHoverHandler) {
-      setWorkerRowHoverHandler(g.dataset.workerKey || g.dataset.slot, true);
-    }
-    showRunePopover(g);
-  });
+  g.addEventListener("mouseenter", () => { setHover(true); showRunePopover(g); });
   g.addEventListener("mouseleave", () => {
-    if (setWorkerRowHoverHandler) {
-      setWorkerRowHoverHandler(g.dataset.workerKey || g.dataset.slot, false);
-    }
-    if (document.activeElement !== g) {
-      hideRunePopover();
-    }
+    setHover(false);
+    if (document.activeElement !== g) hideRunePopover();
   });
-  g.addEventListener("focus", () => {
-    if (setWorkerRowHoverHandler) {
-      setWorkerRowHoverHandler(g.dataset.workerKey || g.dataset.slot, true);
-    }
-    showRunePopover(g);
-  });
+  g.addEventListener("focus", () => { setHover(true); showRunePopover(g); });
   g.addEventListener("blur", () => {
-    if (setWorkerRowHoverHandler) {
-      setWorkerRowHoverHandler(g.dataset.workerKey || g.dataset.slot, false);
-    }
-    if (activePopoverRune === g) {
-      hideRunePopover();
-    }
+    setHover(false);
+    if (activePopoverRune === g) hideRunePopover();
   });
-  g.addEventListener("touchstart", () => {
-    showRunePopover(g);
-  }, { passive: true });
+  g.addEventListener("touchstart", () => showRunePopover(g), { passive: true });
+}
 
+export function createWorkerRuneElement(workerKey, slot) {
+  const g = createRuneSvgPart("g", { class: "worker-rune", tabindex: "0", role: "button" });
+  g.dataset.workerKey = String(workerKey);
+  g.dataset.slot = String(slot);
+  appendWorkerRuneParts(g);
+  bindWorkerRuneEvents(g);
   return g;
 }
 

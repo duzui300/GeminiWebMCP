@@ -741,19 +741,27 @@ function collectMissingDomIds(htmlContent, jsSources) {
   for (const m of htmlContent.matchAll(/\bid=["']([^"']+)["']/g)) {
     htmlIds.add(m[1]);
   }
+  const patterns = [
+    { label: "$", re: /(?<![\w$])\$\(\s*["']([^"'${}]+)["']\s*\)/g },
+    { label: "document.getElementById", re: /\bdocument\.getElementById\(\s*["']([^"'${}]+)["']\s*\)/g },
+    { label: "setText", re: /(?<![\w$.])setText\(\s*["']([^"'${}]+)["']\s*,/g },
+    { label: "setDotClass", re: /(?<![\w$.])setDotClass\(\s*["']([^"'${}]+)["']\s*,/g },
+  ];
   const missing = [];
   for (const { file, content } of jsSources) {
-    for (const m of content.matchAll(/(?<![\w$])\$\(\s*["']([^"'${}]+)["']\s*\)/g)) {
-      const id = m[1];
-      if (!htmlIds.has(id)) {
-        missing.push(`${file}: $("${id}")`);
+    for (const { label, re } of patterns) {
+      for (const m of content.matchAll(re)) {
+        const id = m[1];
+        if (!htmlIds.has(id)) {
+          missing.push(`${file}: ${label}("${id}")`);
+        }
       }
     }
   }
   return missing;
 }
 
-test("wave21b: DOM-ID parity between index.html and all Admin JS literal $('...') calls", () => {
+test("wave23b: DOM-ID parity between index.html and all Admin JS literal DOM-ID lookups", () => {
   const html = fs.readFileSync(path.join(STATIC_DIR, "index.html"), "utf8");
   const jsFiles = fs.readdirSync(JS_DIR).filter((f) => f.endsWith(".js")).sort();
   const sources = [
@@ -763,8 +771,21 @@ test("wave21b: DOM-ID parity between index.html and all Admin JS literal $('...'
   const missing = collectMissingDomIds(html, sources);
   assert.deepEqual(missing, [], `Stale or missing DOM IDs referenced in JS: ${missing.join(", ")}`);
 
-  const synthetic = collectMissingDomIds(html, [{ file: "synthetic.js", content: 'const x = $("nonexistent-id");' }]);
-  assert.deepEqual(synthetic, ['synthetic.js: $("nonexistent-id")']);
+  const synthetic = collectMissingDomIds(html, [{
+    file: "synthetic.js",
+    content: [
+      'const a = $("nonexistent-dollar-id");',
+      'const b = document.getElementById("nonexistent-getbyid");',
+      'setText("nonexistent-settext-id", "hello");',
+      'setDotClass("nonexistent-setdot-id", "dot-brass");',
+    ].join("\n"),
+  }]);
+  assert.deepEqual(synthetic, [
+    'synthetic.js: $("nonexistent-dollar-id")',
+    'synthetic.js: document.getElementById("nonexistent-getbyid")',
+    'synthetic.js: setText("nonexistent-settext-id")',
+    'synthetic.js: setDotClass("nonexistent-setdot-id")',
+  ]);
 });
 
 function measureJsFunctions(source) {
@@ -805,40 +826,27 @@ function measureJsFunctions(source) {
   return results;
 }
 
-test("wave21b: zero-dependency function length and cyclomatic complexity gate for Admin JS", () => {
-  const TARGET_RENDERERS = new Set([
-    "js/astrolabe_runes.js:reconcileWorkerRunes",
-    "js/overview.js:renderWorkersAndSessions",
-    "js/overview.js:renderTopBar",
-    "js/connect.js:renderGeminiConnectPanel",
-    "js/diagnostics.js:renderDiagnostics",
-    "js/almanac.js:renderCelestialAlmanac",
-    "js/oauth.js:renderOAuthState",
-    "js/servers_import.js:renderImportDiffPreview",
-    "js/connect_drawer.js:renderConnectDrawerContent",
-  ]);
+test("wave23b: universal zero-dependency function length (<80) and CC (<=20) gate across all Admin JS modules", () => {
   const jsFiles = fs.readdirSync(JS_DIR).filter((f) => f.endsWith(".js")).sort();
   const targets = [
     { rel: "app.js", full: path.join(STATIC_DIR, "app.js") },
     ...jsFiles.map((f) => ({ rel: `js/${f}`, full: path.join(JS_DIR, f) })),
   ];
-  const seenTargets = new Set();
+  assert.equal(targets.length, 28, `Expected 28 Admin JS modules, found ${targets.length}`);
   const violations = [];
   for (const { rel, full } of targets) {
     const src = fs.readFileSync(full, "utf8");
+    const totalLines = src.split("\n").length;
+    if (totalLines >= 600) {
+      violations.push(`Module ${rel} exceeds 600-line ceiling: ${totalLines} lines`);
+    }
     for (const fn of measureJsFunctions(src)) {
       const key = `${rel}:${fn.name}`;
-      if (TARGET_RENDERERS.has(key)) {
-        seenTargets.add(key);
-        if (fn.lines >= 80 || fn.cc > 20) {
-          violations.push(`Target renderer ${key} exceeds budget: ${fn.lines} lines (limit < 80), CC=${fn.cc} (limit <= 20)`);
-        }
-      } else if (fn.lines > 175 || fn.cc > 35) {
-        violations.push(`Function ${key} exceeds global ceiling: ${fn.lines} lines (max 175), CC=${fn.cc} (max 35)`);
+      if (fn.lines >= 80 || fn.cc > 20) {
+        violations.push(`Function ${key} (L${fn.startLine}) exceeds budget: ${fn.lines} lines (limit < 80), CC=${fn.cc} (limit <= 20)`);
       }
     }
   }
-  assert.equal(seenTargets.size, TARGET_RENDERERS.size, `Missing target renderers: ${[...TARGET_RENDERERS].filter((k) => !seenTargets.has(k)).join(", ")}`);
   assert.deepEqual(violations, [], violations.join("\n"));
 });
 

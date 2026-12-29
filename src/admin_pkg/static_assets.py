@@ -62,6 +62,8 @@ _CSS_MODULES: Tuple[str, ...] = (
     "astrolabe.css",
     "components.css",
     "panels.css",
+    "diagnostics.css",
+    "simple.css",
     "modals.css",
     "responsive.css",
 )
