@@ -113,6 +113,24 @@ def _log_authorize_origin_reject(
     return False
 
 
+def _valid_loopback_authorize_origin(
+    handler: ProxyHandlerProtocol,
+    parsed_origin: urllib.parse.SplitResult,
+) -> bool:
+    host = (parsed_origin.hostname or "").lower().rstrip(".")
+    if parsed_origin.scheme not in ("http", "https") or not _is_loopback_bind(host):
+        return False
+    hosts = handler.headers.get_all("Host") or []
+    if len(hosts) != 1:
+        return False
+    _, req_port = _parse_host_header(hosts[0])
+    default_port = 443 if parsed_origin.scheme == "https" else 80
+    origin_port = parsed_origin.port if parsed_origin.port is not None else default_port
+    if req_port is not None:
+        return origin_port == req_port
+    return origin_port == runtime_state.config_for(handler).listen_port
+
+
 def _valid_authorize_origin(
     handler: ProxyHandlerProtocol,
     req_origin: Optional[origin_mod._RequestOrigin] = None,
@@ -143,18 +161,7 @@ def _valid_authorize_origin(
         return True
     if not resolved.is_loopback:
         return _log_authorize_origin_reject(handler, "public_origin_mismatch", origin_hdr, resolved)
-    host = (u.hostname or "").lower().rstrip(".")
-    if u.scheme not in ("http", "https") or not _is_loopback_bind(host):
-        return False
-    hosts = handler.headers.get_all("Host") or []
-    if len(hosts) != 1:
-        return False
-    _, req_port = _parse_host_header(hosts[0])
-    default_port = 443 if u.scheme == "https" else 80
-    origin_port = u.port if u.port is not None else default_port
-    if req_port is not None:
-        return origin_port == req_port
-    return origin_port == runtime_state.config_for(handler).listen_port
+    return _valid_loopback_authorize_origin(handler, u)
 
 
 def _valid_machine_origin(

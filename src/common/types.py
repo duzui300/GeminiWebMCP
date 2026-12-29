@@ -109,9 +109,16 @@ class OAuthPendingRecord(TypedDict, total=False):
     scope: str
     resource: str
     server_id: str
-    code_challenge: str
+    code_challenge: Optional[str]
     code_challenge_method: str
     state: str
+    csrf_hash: str
+    origin_host: str
+    redirect_url: Optional[str]
+    decided_via: str
+    decided_at: float
+    target_kind: str
+    target_members: List[str]
     created_at: float
     expires_at: float
     status: str
@@ -131,6 +138,8 @@ class OAuthTokenRecord(TypedDict, total=False):
     scope: str
     resource: str
     server_id: str
+    target_kind: str
+    target_members: List[str]
     created: float
     exp: float
     non_expiring: bool
@@ -142,6 +151,7 @@ class OAuthStoreDict(TypedDict, total=False):
     access: Dict[str, OAuthTokenRecord]
     refresh: Dict[str, OAuthTokenRecord]
     pending: Dict[str, OAuthPendingRecord]
+    revoked_clients: Dict[str, int]
 
 
 class SanitizedPendingDict(TypedDict):

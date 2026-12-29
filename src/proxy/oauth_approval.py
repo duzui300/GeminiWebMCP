@@ -8,11 +8,13 @@ import time
 import urllib.parse
 from typing import Any, Dict, Optional, Tuple
 
+from common.types import OAuthPendingRecord, OAuthStoreDict
+
 from . import config, routing, store, target_binding
 
 
 def _validate_issue_request(
-    data: Dict[str, Any],
+    data: OAuthStoreDict,
     client_id: str,
     redirect_uri: str,
     challenge: str,
@@ -43,8 +45,8 @@ def _validate_issue_request(
 
 
 def _replay_existing_approval(
-    data: Dict[str, Any],
-    rec: Optional[Dict[str, Any]],
+    data: OAuthStoreDict,
+    rec: Optional[OAuthPendingRecord],
     now: float,
     via: str,
 ) -> Optional[Tuple[int, Dict[str, Any], str]]:
@@ -70,8 +72,8 @@ def _replay_existing_approval(
 
 
 def issue_code_for_pending(
-    data: Dict[str, Any],
-    rec: Optional[Dict[str, Any]],
+    data: OAuthStoreDict,
+    rec: Optional[OAuthPendingRecord],
     *,
     client_id: str,
     redirect_uri: str,

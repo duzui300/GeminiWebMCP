@@ -7,7 +7,7 @@ import os
 import re
 import shlex
 import threading
-from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import registry as mcp_registry
 from common.aggregate import resolve_aggregate_mode as _resolve_aggregate_mode
@@ -152,6 +152,104 @@ def _gemini_url(host: str, proxy_port: int) -> str:
     return f"http://127.0.0.1:{int(proxy_port)}/mcp"
 
 
+def _load_home_oauth(
+    conf_dir: str,
+    proxy_caller: ProxyCaller,
+) -> Tuple[Dict[str, Any], List[Any], str]:
+    oauth_status, oauth_payload = oauth_service.get_oauth_state(
+        conf_dir=conf_dir,
+        store_path=os.path.join(conf_dir, "store.json"),
+        proxy_caller=proxy_caller,
+    )
+    oauth_data = oauth_payload if isinstance(oauth_payload, dict) else {}
+    raw_pending = oauth_data.get("pending")
+    pending: List[Any] = raw_pending if isinstance(raw_pending, list) else []
+    oauth_error = ""
+    if oauth_status != 200:
+        oauth_error = str(oauth_data.get("detail") or oauth_data.get("error") or "OAuth state unavailable")
+        pending = []
+    return oauth_data, pending, oauth_error
+
+
+def _load_home_servers(
+    registry_path: str,
+    bridge_ok: bool,
+    bridge_data: Mapping[str, Any],
+    cache: Mapping[str, Mapping[str, Any]],
+    env: Optional[Mapping[str, str]],
+) -> Tuple[List[Dict[str, Any]], int, str, str, str, bool, str]:
+    servers: List[Dict[str, Any]] = []
+    enabled_count = 0
+    configured_mode = "auto"
+    effective_mode = "auto"
+    mode_source = "default"
+    aggregate_active = False
+    registry_error = ""
+    try:
+        snap = servers_service.load_registry_snapshot(registry_path, env=env)
+        configured_mode = snap.aggregate_mode or "auto"
+        raw_bridge_servers = bridge_data.get("servers")
+        bridge_servers = raw_bridge_servers if isinstance(raw_bridge_servers, dict) else {}
+        for spec in snap.list_servers():
+            if spec.enabled:
+                enabled_count += 1
+            servers.append(_human_server_entry(
+                spec,
+                spec.enabled,
+                bridge_ok,
+                bridge_servers.get(spec.id),
+                cache,
+            ))
+        agg = _resolve_aggregate_mode(snap.aggregate_mode, enabled_count=enabled_count, env=env)
+        effective_mode, mode_source, aggregate_active = agg.effective_mode, agg.source, agg.active
+    except Exception as exc:
+        registry_error = str(exc)
+    return servers, enabled_count, configured_mode, effective_mode, mode_source, aggregate_active, registry_error
+
+
+def _derive_home_status(
+    *,
+    bridge_ok: bool,
+    bridge_error: str,
+    proxy_ok: bool,
+    proxy_error: str,
+    registry_error: str,
+    oauth_error: str,
+    host_source: str,
+    pending: Sequence[Any],
+    servers: Sequence[Mapping[str, Any]],
+    enabled_count: int,
+) -> Tuple[str, str, List[str]]:
+    issues_hint: List[str] = []
+    if not bridge_ok:
+        issues_hint.append(bridge_error or "Bridge offline")
+    if not proxy_ok:
+        issues_hint.append(proxy_error or "Proxy offline")
+    if registry_error:
+        issues_hint.append(registry_error)
+    if host_source != "configured":
+        issues_hint.append("Public HTTPS hostname is not configured")
+    if oauth_error:
+        issues_hint.append(oauth_error)
+    tool_problem = any(
+        s["enabled"] and s["status"] in ("needs_key", "error") for s in servers
+    )
+    if pending:
+        return "waiting_auth", "Waiting for authorization", issues_hint
+    needs_action = (
+        not bridge_ok
+        or not proxy_ok
+        or bool(registry_error)
+        or bool(oauth_error)
+        or enabled_count == 0
+        or tool_problem
+        or host_source != "configured"
+    )
+    if needs_action:
+        return "needs_action", "Needs attention", issues_hint
+    return "ready", "Ready", issues_hint
+
+
 def get_home(
     *,
     conf_dir: str,
@@ -169,70 +267,29 @@ def get_home(
     cache: Mapping[str, Mapping[str, Any]] = probe_cache or {}
     bridge_ok, bridge_data, bridge_error = _bridge_health(bridge_caller)
     proxy_ok, proxy_error = _proxy_health(proxy_caller)
-
-    oauth_status, oauth_payload = oauth_service.get_oauth_state(
-        conf_dir=conf_dir,
-        store_path=os.path.join(conf_dir, "store.json"),
-        proxy_caller=proxy_caller,
-    )
-    oauth_data = oauth_payload if isinstance(oauth_payload, dict) else {}
-    raw_pending = oauth_data.get("pending")
-    pending: List[Any] = raw_pending if isinstance(raw_pending, list) else []
-    oauth_error = ""
-    if oauth_status != 200:
-        oauth_error = str(oauth_data.get("detail") or oauth_data.get("error") or "OAuth state unavailable")
-        pending = []
-
-    registry_error = ""
-    servers: List[Dict[str, Any]] = []
-    enabled_count = 0
-    configured_mode = "auto"
-    effective_mode = "auto"
-    mode_source = "default"
-    aggregate_active = False
-    try:
-        snap = servers_service.load_registry_snapshot(registry_path, env=env)
-        configured_mode = snap.aggregate_mode or "auto"
-        bridge_servers = bridge_data.get("servers") if isinstance(bridge_data.get("servers"), dict) else {}
-        for spec in snap.list_servers():
-            enabled_count += 1 if spec.enabled else 0
-            servers.append(_human_server_entry(
-                spec,
-                spec.enabled,
-                bridge_ok,
-                bridge_servers.get(spec.id) if isinstance(bridge_servers, dict) else None,
-                cache,
-            ))
-        agg = _resolve_aggregate_mode(snap.aggregate_mode, enabled_count=enabled_count, env=env)
-        effective_mode, mode_source, aggregate_active = agg.effective_mode, agg.source, agg.active
-    except Exception as exc:
-        registry_error = str(exc)
-
+    oauth_data, pending, oauth_error = _load_home_oauth(conf_dir, proxy_caller)
+    (
+        servers,
+        enabled_count,
+        configured_mode,
+        effective_mode,
+        mode_source,
+        aggregate_active,
+        registry_error,
+    ) = _load_home_servers(registry_path, bridge_ok, bridge_data, cache, env)
     host, host_source, detected_host = _resolve_home_host(public_host, detect_fn)
-    issues_hint: List[str] = []
-    if not bridge_ok:
-        issues_hint.append(bridge_error or "Bridge offline")
-    if not proxy_ok:
-        issues_hint.append(proxy_error or "Proxy offline")
-    if registry_error:
-        issues_hint.append(registry_error)
-    if host_source != "configured":
-        issues_hint.append("Public HTTPS hostname is not configured")
-    if oauth_error:
-        issues_hint.append(oauth_error)
-    tool_problem = any(
-        s["enabled"] and s["status"] in ("needs_key", "error") for s in servers
+    overall, label, issues_hint = _derive_home_status(
+        bridge_ok=bridge_ok,
+        bridge_error=bridge_error,
+        proxy_ok=proxy_ok,
+        proxy_error=proxy_error,
+        registry_error=registry_error,
+        oauth_error=oauth_error,
+        host_source=host_source,
+        pending=pending,
+        servers=servers,
+        enabled_count=enabled_count,
     )
-    if pending:
-        overall, label = "waiting_auth", "Waiting for authorization"
-    elif (
-        not bridge_ok or not proxy_ok or bool(registry_error) or bool(oauth_error)
-        or enabled_count == 0 or tool_problem or host_source != "configured"
-    ):
-        overall, label = "needs_action", "Needs attention"
-    else:
-        overall, label = "ready", "Ready"
-
     return 200, {
         "ok": True,
         "status": overall,

@@ -202,11 +202,39 @@ def validate_host_alias(raw_alias: Any, prefix: str, errors: List[str]) -> Optio
     return raw_alias
 
 
+def _validate_bundle_tools(
+    raw_btools: Any,
+    seen_members: Mapping[str, Any],
+    prefix: str,
+    errors: List[str],
+) -> Dict[str, ToolFilterConfig]:
+    bundle_tools: Dict[str, ToolFilterConfig] = {}
+    if raw_btools is None:
+        return bundle_tools
+    if not isinstance(raw_btools, dict):
+        errors.append(
+            f"{prefix}.tools: must be an object mapping member server IDs to tool filters"
+        )
+        return bundle_tools
+    for t_sid, t_raw in raw_btools.items():
+        if not isinstance(t_sid, str) or t_sid not in seen_members:
+            errors.append(
+                f"{prefix}.tools.{t_sid}: must reference a server in {prefix}.servers"
+            )
+            continue
+        tf = _validate_tools(t_raw, f"{prefix}.tools.{t_sid}", errors)
+        if tf is not None:
+            bundle_tools[t_sid] = tf
+    return bundle_tools
+
+
 def _validate_bundles(
     raw_bundles: Any,
     servers: Mapping[str, ServerSpec],
     errors: List[str],
 ) -> Dict[str, BundleSpec]:
+    from .validation_helpers import validate_bundle_members
+
     bundles: Dict[str, BundleSpec] = {}
     if raw_bundles is None:
         return bundles
@@ -229,29 +257,10 @@ def _validate_bundles(
         if not isinstance(raw_bundle, dict):
             errors.append(f"{prefix}: must be an object, got {type(raw_bundle).__name__}")
             continue
-        unknown = sorted(set(raw_bundle.keys()) - _ALLOWED_BUNDLE_KEYS)
-        for key in unknown:
+        for key in sorted(set(raw_bundle.keys()) - _ALLOWED_BUNDLE_KEYS):
             errors.append(f"{prefix}.{key}: unknown field")
 
-        raw_members = raw_bundle.get("servers")
-        member_ids: List[str] = []
-        seen_members = set()
-        if not isinstance(raw_members, list) or len(raw_members) == 0:
-            errors.append(f"{prefix}.servers: must be a non-empty list of registered server IDs")
-        else:
-            for idx, m in enumerate(raw_members):
-                if not isinstance(m, str) or not m:
-                    errors.append(f"{prefix}.servers[{idx}]: must be a non-empty server ID string")
-                    continue
-                if m not in servers:
-                    errors.append(
-                        f"{prefix}.servers[{idx}]: unknown server ID {m!r}"
-                    )
-                    continue
-                if m not in seen_members:
-                    seen_members.add(m)
-                    member_ids.append(m)
-
+        member_ids = validate_bundle_members(raw_bundle.get("servers"), servers, prefix, errors)
         raw_desc = raw_bundle.get("description")
         if raw_desc is None:
             desc = ""
@@ -262,27 +271,11 @@ def _validate_bundles(
             desc = raw_desc
 
         auth_cfg: Optional[AuthConfig] = None
-        if "auth" in raw_bundle and raw_bundle["auth"] is not None:
+        if raw_bundle.get("auth") is not None:
             auth_cfg = _validate_auth(raw_bundle["auth"], prefix, errors)
 
-        bundle_tools: Dict[str, ToolFilterConfig] = {}
-        raw_btools = raw_bundle.get("tools")
-        if raw_btools is not None:
-            if not isinstance(raw_btools, dict):
-                errors.append(
-                    f"{prefix}.tools: must be an object mapping member server IDs to tool filters"
-                )
-            else:
-                for t_sid, t_raw in raw_btools.items():
-                    if not isinstance(t_sid, str) or t_sid not in seen_members:
-                        errors.append(
-                            f"{prefix}.tools.{t_sid}: must reference a server in {prefix}.servers"
-                        )
-                        continue
-                    tf = _validate_tools(t_raw, f"{prefix}.tools.{t_sid}", errors)
-                    if tf is not None:
-                        bundle_tools[t_sid] = tf
-
+        member_set = {m: True for m in member_ids}
+        bundle_tools = _validate_bundle_tools(raw_bundle.get("tools"), member_set, prefix, errors)
         host_alias = validate_host_alias(raw_bundle.get("host_alias"), prefix, errors)
 
         bundles[bid] = BundleSpec(
@@ -336,13 +329,14 @@ def _validate_server_entry(
     defaults: PoolConfig,
     errors: List[str],
 ) -> Optional[ServerSpec]:
+    from .validation_helpers import validate_server_args, validate_server_env
+
     prefix = f"servers.{server_id}"
     if not isinstance(raw, dict):
         errors.append(f"{prefix}: must be an object, got {type(raw).__name__}")
         return None
 
-    unknown = sorted(set(raw.keys()) - _ALLOWED_SERVER_KEYS)
-    for key in unknown:
+    for key in sorted(set(raw.keys()) - _ALLOWED_SERVER_KEYS):
         errors.append(f"{prefix}.{key}: unknown field")
 
     # command (required)
@@ -353,47 +347,8 @@ def _validate_server_entry(
     else:
         command = raw_cmd
 
-    # args (optional list of strings)
-    raw_args = raw.get("args")
-    args_list: List[str] = []
-    if raw_args is None:
-        pass
-    elif not isinstance(raw_args, list):
-        errors.append(f"{prefix}.args: must be a list of strings, got {type(raw_args).__name__}")
-    else:
-        for idx, arg in enumerate(raw_args):
-            if not isinstance(arg, str) or "\x00" in arg:
-                errors.append(
-                    f"{prefix}.args[{idx}]: must be a string without NUL bytes, "
-                    f"got {type(arg).__name__}"
-                )
-            else:
-                args_list.append(arg)
-
-    # env (optional dict[str, str]; NEVER include raw values in error messages)
-    raw_env = raw.get("env")
-    env_dict: Dict[str, str] = {}
-    if raw_env is None:
-        pass
-    elif not isinstance(raw_env, dict):
-        errors.append(f"{prefix}.env: must be an object mapping strings to strings")
-    else:
-        for key, val in raw_env.items():
-            if not isinstance(key, str) or not key or "=" in key or "\x00" in key:
-                errors.append(
-                    f"{prefix}.env: environment variable key must be a non-empty string "
-                    "without '=' or NUL bytes"
-                )
-                continue
-            if not isinstance(val, str):
-                errors.append(
-                    f"{prefix}.env.{key}: value must be a string, got {type(val).__name__}"
-                )
-                continue
-            if "\x00" in val:
-                errors.append(f"{prefix}.env.{key}: value must not contain NUL bytes")
-                continue
-            env_dict[key] = val
+    args_list = validate_server_args(raw.get("args"), prefix, errors)
+    env_dict = validate_server_env(raw.get("env"), prefix, errors)
 
     # cwd (optional non-empty string or None)
     raw_cwd = raw.get("cwd")

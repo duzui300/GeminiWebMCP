@@ -161,7 +161,12 @@ def extract_http_routes(src_root: pathlib.Path = SRC_ROOT) -> Dict[str, Set[str]
             src_root / "proxy" / "routing.py",
         ),
         "bridge": (src_root / "bridge.py", src_root / "bridge_pkg" / "http_handler.py"),
-        "admin": (src_root / "admin.py", src_root / "admin_pkg" / "http_handler.py"),
+        "admin": (
+            src_root / "admin.py",
+            src_root / "admin_pkg" / "http_handler.py",
+            src_root / "admin_pkg" / "api_router.py",
+            src_root / "admin_pkg" / "static_assets.py",
+        ),
     }
     extracted: Dict[str, Set[str]] = {"proxy": set(), "bridge": set(), "admin": set()}
     for service, files in service_files.items():

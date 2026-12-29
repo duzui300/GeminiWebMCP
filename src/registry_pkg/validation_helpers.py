@@ -105,8 +105,82 @@ def validate_host_alias_collisions(
             seen_aliases[alias] = f"bundle {bid!r}"
 
 
+def validate_server_args(raw_args: Any, prefix: str, errors: List[str]) -> List[str]:
+    """Validate optional server ``args`` list of strings without NUL bytes."""
+    args_list: List[str] = []
+    if raw_args is None:
+        return args_list
+    if not isinstance(raw_args, list):
+        errors.append(f"{prefix}.args: must be a list of strings, got {type(raw_args).__name__}")
+        return args_list
+    for idx, arg in enumerate(raw_args):
+        if not isinstance(arg, str) or "\x00" in arg:
+            errors.append(
+                f"{prefix}.args[{idx}]: must be a string without NUL bytes, "
+                f"got {type(arg).__name__}"
+            )
+        else:
+            args_list.append(arg)
+    return args_list
+
+
+def validate_server_env(raw_env: Any, prefix: str, errors: List[str]) -> Dict[str, str]:
+    """Validate optional server ``env`` dict without echoing raw secret values."""
+    env_dict: Dict[str, str] = {}
+    if raw_env is None:
+        return env_dict
+    if not isinstance(raw_env, dict):
+        errors.append(f"{prefix}.env: must be an object mapping strings to strings")
+        return env_dict
+    for key, val in raw_env.items():
+        if not isinstance(key, str) or not key or "=" in key or "\x00" in key:
+            errors.append(
+                f"{prefix}.env: environment variable key must be a non-empty string "
+                "without '=' or NUL bytes"
+            )
+            continue
+        if not isinstance(val, str):
+            errors.append(
+                f"{prefix}.env.{key}: value must be a string, got {type(val).__name__}"
+            )
+            continue
+        if "\x00" in val:
+            errors.append(f"{prefix}.env.{key}: value must not contain NUL bytes")
+            continue
+        env_dict[key] = val
+    return env_dict
+
+
+def validate_bundle_members(
+    raw_members: Any,
+    servers: Mapping[str, ServerSpec],
+    prefix: str,
+    errors: List[str],
+) -> List[str]:
+    """Validate bundle ``servers`` list against known server IDs."""
+    member_ids: List[str] = []
+    seen_members = set()
+    if not isinstance(raw_members, list) or len(raw_members) == 0:
+        errors.append(f"{prefix}.servers: must be a non-empty list of registered server IDs")
+        return member_ids
+    for idx, member in enumerate(raw_members):
+        if not isinstance(member, str) or not member:
+            errors.append(f"{prefix}.servers[{idx}]: must be a non-empty server ID string")
+            continue
+        if member not in servers:
+            errors.append(f"{prefix}.servers[{idx}]: unknown server ID {member!r}")
+            continue
+        if member not in seen_members:
+            seen_members.add(member)
+            member_ids.append(member)
+    return member_ids
+
+
 __all__ = [
+    "validate_bundle_members",
     "validate_default_server_ref",
     "validate_host_alias_collisions",
     "validate_root_fields",
+    "validate_server_args",
+    "validate_server_env",
 ]
