@@ -334,6 +334,31 @@ class HomeAndHealthTests(unittest.TestCase):
             snap = json.loads(pathlib.Path(reg).read_text(encoding="utf-8"))
             self.assertEqual(snap["servers"]["server-filesystem"]["command"], "npx")
             self.assertEqual(snap["servers"]["server-filesystem"]["args"][0], "-y")
+            self.assertEqual(snap["servers"]["server-filesystem"]["args"][-1], "C:\\data")
+
+            status, data = home_service.quick_add_tool(
+                {"input": 'npx -y @acme/server-docs "C:\\Users\\Alice\\Docs"'}, **kwargs
+            )
+            self.assertEqual(status, 201, data)
+            snap = json.loads(pathlib.Path(reg).read_text(encoding="utf-8"))
+            self.assertEqual(snap["servers"]["server-docs"]["args"][-1], "C:\\Users\\Alice\\Docs")
+
+            # Single-server JSON without id containing &, parentheses, and apostrophes
+            special_json = {
+                "command": sys.executable,
+                "args": ["-c", "print('a&b (test)')", "https://example.com/?a=1&b=2"],
+            }
+            status, data = home_service.quick_add_tool({"input": json.dumps(special_json)}, **kwargs)
+            self.assertEqual(status, 201, data)
+            self.assertEqual(len(data["created_ids"]), 1)
+
+            # Single-server JSON without id and non-list/non-str args -> HTTP 400 validation_error (never 500)
+            for bad_args in (123, {"k": "v"}, True):
+                status, bad = home_service.quick_add_tool(
+                    {"input": json.dumps({"command": sys.executable, "args": bad_args})}, **kwargs
+                )
+                self.assertEqual(status, 400, bad)
+                self.assertEqual(bad["error"], "validation_error")
 
             payload = {"mcpServers": {"gamma": {"command": sys.executable, "args": ["-c", "pass"]}}}
             status, data = home_service.quick_add_tool({"input": json.dumps(payload)}, **kwargs)
@@ -383,8 +408,11 @@ class HomeAndHealthTests(unittest.TestCase):
                 return False, "timeout"
 
             kwargs["https_probe_fn"] = https_fail
+            kwargs["proxy_port"] = 9443
             _, data_https = health_check_service.run_health_check(**kwargs)
-            self.assertTrue(any(i["code"] == "public_https_unreachable" for i in data_https["issues"]))
+            https_issue = next(i for i in data_https["issues"] if i["code"] == "public_https_unreachable")
+            self.assertIn("port 9443", https_issue["detail"])
+            self.assertNotIn("port 8020", https_issue["detail"])
 
             _, data_host = health_check_service.run_health_check(
                 conf_dir=td, registry_path=reg, bridge_port=8010, proxy_port=8020,

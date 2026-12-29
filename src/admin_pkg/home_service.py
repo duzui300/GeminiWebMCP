@@ -299,7 +299,7 @@ def _split_command(text: str) -> Tuple[str, List[str]]:
         raise ValueError("Paste a single command line or a complete mcpServers JSON object")
     if _SHELL_META_RE.search(raw):
         raise ValueError("Shell metacharacters are not supported; paste the command and arguments only")
-    tokens = shlex.split(raw, posix=(os.name != "nt"))
+    tokens = shlex.split(raw, posix=False)
     tokens = [t[1:-1] if len(t) >= 2 and t[0] == t[-1] and t[0] in "\"'" else t for t in tokens]
     if not tokens:
         raise ValueError("Command is empty")
@@ -350,8 +350,14 @@ def _quick_add_json(
         if isinstance(raw_id, str) and raw_id.strip():
             sid = raw_id.strip()
         else:
-            cmd, args = _split_command(parsed["command"] + " " + " ".join(str(a) for a in parsed.get("args") or []))
-            sid = _unique_server_id(_derive_server_id(cmd, args), existing)
+            raw_args = parsed.get("args")
+            if isinstance(raw_args, list):
+                id_args = [a for a in raw_args if isinstance(a, str)]
+            elif isinstance(raw_args, str):
+                id_args = [raw_args]
+            else:
+                id_args = []
+            sid = _unique_server_id(_derive_server_id(parsed["command"], id_args), existing)
         body = {k: v for k, v in parsed.items() if k != "id"}
         body["id"] = sid
         status, payload = servers_service.create_server(

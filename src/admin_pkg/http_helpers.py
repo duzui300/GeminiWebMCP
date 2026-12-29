@@ -234,6 +234,26 @@ _ADMIN_ERROR_META: Dict[str, Tuple[str, str, bool]] = {
         "Inspect store.json and file permissions, then retry.",
         True,
     ),
+    "config_write_error": (
+        "Configuration file could not be written.",
+        "Check file permissions and available disk space in <conf-dir>, then retry.",
+        True,
+    ),
+    "detected_host_unavailable": (
+        "Public HTTPS hostname could not be auto-detected.",
+        "Ensure Tailscale is connected or enter your public HTTPS hostname manually in Advanced settings.",
+        False,
+    ),
+    "invalid_action": (
+        "Unsupported repair action.",
+        "Specify a supported action such as 'detect_public_host' or 'reload_stack'.",
+        False,
+    ),
+    "invalid_command": (
+        "Command string is invalid or contains unsupported shell syntax.",
+        "Paste a single command and its arguments without shell metacharacters, or paste valid MCP JSON.",
+        False,
+    ),
     "not_implemented": (
         "Unsupported HTTP method.",
         "Use a standard HTTP method (GET, POST, PUT, DELETE).",
