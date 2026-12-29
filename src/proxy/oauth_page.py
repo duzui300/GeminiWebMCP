@@ -103,6 +103,7 @@ html, body {
 .consent-lead {
   margin: 0 0 18px;
   color: var(--text-starlight);
+  overflow-wrap: anywhere;
 }
 .meta-grid {
   margin: 0 0 18px;
@@ -138,6 +139,7 @@ code {
   padding: 1px 5px;
   font-size: 12px;
   color: var(--brass-bright);
+  overflow-wrap: anywhere;
 }
 .warn-banner {
   margin: 0 0 18px;
@@ -146,6 +148,7 @@ code {
   border: 1px solid var(--eclipse-red);
   color: var(--eclipse-text);
   font-size: 12px;
+  overflow-wrap: anywhere;
 }
 .auth-note {
   margin: 0 0 16px;
@@ -244,6 +247,9 @@ code {
   .actions { flex-direction: column; align-items: stretch; }
   .btn { width: 100%; }
 }
+@media (prefers-reduced-motion: reduce) {
+  .btn { transition: none; }
+}
 """.strip()
 
 
@@ -300,7 +306,7 @@ _CONSENT_POLL_JS: str = (
     "    var btn = document.getElementById(\"approve-btn\");\n"
     "    if (btn) { btn.disabled = true; }\n"
     "    var deny = document.getElementById(\"deny-btn\");\n"
-    "    if (deny) { deny.classList.add(\"is-disabled\"); deny.setAttribute(\"aria-disabled\", \"true\"); }\n"
+    "    if (deny) { deny.classList.add(\"is-disabled\"); deny.setAttribute(\"aria-disabled\", \"true\"); deny.removeAttribute(\"href\"); deny.setAttribute(\"tabindex\", \"-1\"); if (document.activeElement === deny) { deny.blur(); } }\n"
     "  }\n"
     "  function poll() {\n"
     "    if (stopped) { return; }\n"

@@ -90,32 +90,66 @@ def check_public_host_config(
     )
 
 
+def _check_port_collisions(
+    service_endpoints: List[Tuple[str, str, Optional[int]]],
+    issues: List[str],
+) -> None:
+    """Detect port collisions across Bridge, Proxy, and Admin listeners."""
+    for i in range(len(service_endpoints)):
+        name_a, host_a, port_a = service_endpoints[i]
+        if port_a is None:
+            continue
+        for j in range(i + 1, len(service_endpoints)):
+            name_b, host_b, port_b = service_endpoints[j]
+            if port_b is not None and port_a == port_b and _bind_hosts_collide(host_a, host_b):
+                issues.append(
+                    f"port collision on port {port_a}: {name_a} ({host_a}:{port_a}) "
+                    f"conflicts with {name_b} ({host_b}:{port_b})"
+                )
+
+
+def _check_timeout_parity(
+    effective_env: Mapping[str, str],
+    issues: List[str],
+) -> Tuple[Optional[float], Optional[float]]:
+    """Parse and validate RPC and upstream timeouts."""
+    rpc_timeout, rpc_err = _parse_float(effective_env.get("MCP_RPC_TIMEOUT"), DEFAULT_RPC_TIMEOUT)
+    up_timeout, up_err = _parse_float(effective_env.get("MCP_UPSTREAM_TIMEOUT"), DEFAULT_UPSTREAM_TIMEOUT)
+    if rpc_err:
+        issues.append(f"MCP_RPC_TIMEOUT invalid: {rpc_err}")
+    if up_err:
+        issues.append(f"MCP_UPSTREAM_TIMEOUT invalid: {up_err}")
+    if rpc_timeout is not None and up_timeout is not None and up_timeout <= rpc_timeout:
+        issues.append(
+            f"MCP_UPSTREAM_TIMEOUT ({up_timeout:g}s) must be greater than "
+            f"MCP_RPC_TIMEOUT ({rpc_timeout:g}s)"
+        )
+    return rpc_timeout, up_timeout
+
+
 def check_config_parity(effective_env: Mapping[str, str]) -> CheckResult:
     bridge_host = effective_env.get("MCP_BRIDGE_HOST", "").strip() or DEFAULT_BRIDGE_HOST
     upstream_host = effective_env.get("MCP_UPSTREAM_HOST", "").strip() or DEFAULT_UPSTREAM_HOST
     proxy_host = effective_env.get("MCP_PROXY_HOST", "").strip() or DEFAULT_PROXY_HOST
     admin_host = effective_env.get("MCP_ADMIN_HOST", "").strip() or DEFAULT_ADMIN_HOST
 
-    bridge_port, bridge_port_err = _parse_port(effective_env.get("MCP_BRIDGE_PORT"), DEFAULT_BRIDGE_PORT)
-    upstream_port, upstream_port_err = _parse_port(effective_env.get("MCP_UPSTREAM_PORT"), DEFAULT_UPSTREAM_PORT)
-    proxy_port, proxy_port_err = _parse_port(effective_env.get("MCP_PROXY_PORT"), DEFAULT_PROXY_PORT)
-    admin_port, admin_port_err = _parse_port(effective_env.get("MCP_ADMIN_PORT"), DEFAULT_ADMIN_PORT)
+    port_specs = (
+        ("MCP_BRIDGE_PORT", DEFAULT_BRIDGE_PORT),
+        ("MCP_UPSTREAM_PORT", DEFAULT_UPSTREAM_PORT),
+        ("MCP_PROXY_PORT", DEFAULT_PROXY_PORT),
+        ("MCP_ADMIN_PORT", DEFAULT_ADMIN_PORT),
+    )
+    parsed_ports: List[Optional[int]] = []
+    issues: List[str] = []
+    for env_key, default_port in port_specs:
+        port_val, port_err = _parse_port(effective_env.get(env_key), default_port)
+        parsed_ports.append(port_val)
+        if port_err:
+            issues.append(f"{env_key} invalid: {port_err}")
+    bridge_port, upstream_port, proxy_port, admin_port = parsed_ports
 
     bridge_path = _normalize_path(effective_env.get("MCP_BRIDGE_PATH", ""), DEFAULT_BRIDGE_PATH)
     upstream_path = _normalize_path(effective_env.get("MCP_UPSTREAM_PATH", ""), DEFAULT_UPSTREAM_PATH)
-
-    rpc_timeout, rpc_err = _parse_float(effective_env.get("MCP_RPC_TIMEOUT"), DEFAULT_RPC_TIMEOUT)
-    up_timeout, up_err = _parse_float(effective_env.get("MCP_UPSTREAM_TIMEOUT"), DEFAULT_UPSTREAM_TIMEOUT)
-
-    issues: List[str] = []
-    if bridge_port_err:
-        issues.append(f"MCP_BRIDGE_PORT invalid: {bridge_port_err}")
-    if upstream_port_err:
-        issues.append(f"MCP_UPSTREAM_PORT invalid: {upstream_port_err}")
-    if proxy_port_err:
-        issues.append(f"MCP_PROXY_PORT invalid: {proxy_port_err}")
-    if admin_port_err:
-        issues.append(f"MCP_ADMIN_PORT invalid: {admin_port_err}")
 
     if bridge_port is not None and upstream_port is not None and upstream_port != bridge_port:
         issues.append(
@@ -126,40 +160,20 @@ def check_config_parity(effective_env: Mapping[str, str]) -> CheckResult:
             f"MCP_UPSTREAM_HOST ({upstream_host!r}) does not match MCP_BRIDGE_HOST ({bridge_host!r})"
         )
 
-    # Detect port collisions across Bridge, Proxy, and Admin listeners.
-    service_endpoints: List[Tuple[str, str, Optional[int]]] = [
-        ("Bridge", bridge_host, bridge_port),
-        ("Proxy", proxy_host, proxy_port),
-        ("Admin", admin_host, admin_port),
-    ]
-    for i in range(len(service_endpoints)):
-        name_a, host_a, port_a = service_endpoints[i]
-        if port_a is None:
-            continue
-        for j in range(i + 1, len(service_endpoints)):
-            name_b, host_b, port_b = service_endpoints[j]
-            if port_b is None:
-                continue
-            if port_a == port_b and _bind_hosts_collide(host_a, host_b):
-                issues.append(
-                    f"port collision on port {port_a}: {name_a} ({host_a}:{port_a}) "
-                    f"conflicts with {name_b} ({host_b}:{port_b})"
-                )
+    _check_port_collisions(
+        [
+            ("Bridge", bridge_host, bridge_port),
+            ("Proxy", proxy_host, proxy_port),
+            ("Admin", admin_host, admin_port),
+        ],
+        issues,
+    )
 
     if bridge_path != upstream_path:
         issues.append(
             f"MCP_UPSTREAM_PATH ({upstream_path!r}) != MCP_BRIDGE_PATH ({bridge_path!r})"
         )
-    if rpc_err:
-        issues.append(f"MCP_RPC_TIMEOUT invalid: {rpc_err}")
-    if up_err:
-        issues.append(f"MCP_UPSTREAM_TIMEOUT invalid: {up_err}")
-    if rpc_timeout is not None and up_timeout is not None:
-        if up_timeout <= rpc_timeout:
-            issues.append(
-                f"MCP_UPSTREAM_TIMEOUT ({up_timeout:g}s) must be greater than "
-                f"MCP_RPC_TIMEOUT ({rpc_timeout:g}s)"
-            )
+    rpc_timeout, up_timeout = _check_timeout_parity(effective_env, issues)
 
     if issues:
         return CheckResult(
@@ -184,6 +198,70 @@ def check_config_parity(effective_env: Mapping[str, str]) -> CheckResult:
     )
 
 
+def _resolve_active_bridge_token(
+    env_tok: str,
+    env_file_tok: Optional[str],
+    file_tok: str,
+) -> Tuple[str, str, List[str]]:
+    """Resolve active bridge token by daemon precedence and collect source drift notes."""
+    if env_tok:
+        active_tok, active_source = env_tok, "process env"
+    elif env_file_tok:
+        active_tok, active_source = env_file_tok, "env file"
+    elif file_tok:
+        active_tok, active_source = file_tok, "bridge_token file"
+    else:
+        return "", "none", []
+
+    drift_notes: List[str] = []
+    if env_tok and env_file_tok and not _ct_eq(env_tok, env_file_tok):
+        drift_notes.append("process env MCP_BRIDGE_TOKEN differs from <conf_dir>/env MCP_BRIDGE_TOKEN")
+    primary_env_tok = env_tok or env_file_tok or ""
+    if primary_env_tok and file_tok and not _ct_eq(primary_env_tok, file_tok):
+        drift_notes.append("MCP_BRIDGE_TOKEN differs from bridge_token file")
+    return active_tok, active_source, drift_notes
+
+
+def _probe_live_bridge_token(
+    effective_env: Mapping[str, str],
+    active_tok: str,
+    active_source: str,
+    timeout: float,
+    http_get_fn: Any,
+) -> Tuple[str, Optional[CheckResult]]:
+    """Run optional read-only loopback probe against bridge /internal/logs?limit=1."""
+    host = effective_env.get("MCP_BRIDGE_HOST", "").strip() or DEFAULT_BRIDGE_HOST
+    port, port_err = _parse_port(effective_env.get("MCP_BRIDGE_PORT"), DEFAULT_BRIDGE_PORT)
+    allow_remote = _is_truthy(effective_env.get("MCP_ALLOW_REMOTE"))
+    probe_host, host_err = _resolve_probe_host(host, allow_remote)
+    if port_err or port is None or host_err or probe_host is None:
+        return "", None
+    url = f"http://{_format_http_host(probe_host)}:{port}/internal/logs?limit=1"
+    getter = http_get_fn or http_get_local
+    status, _body, _err = _call_local_http_get(
+        getter,
+        url,
+        timeout,
+        headers={"X-Bridge-Token": active_tok},
+    )
+    if status in (401, 403):
+        return "", CheckResult(
+            id="bridge_token_alignment",
+            status="fail",
+            message=(
+                f"Bridge rejected configured X-Bridge-Token (from {active_source}) "
+                f"with HTTP {status} on /internal/logs."
+            ),
+            remediation=(
+                "Ensure bridge and auth proxy share the same MCP_BRIDGE_TOKEN or "
+                "bridge_token file, then restart both services."
+            ),
+        )
+    if status == 200:
+        return "; live /internal/logs accepted X-Bridge-Token", None
+    return "", None
+
+
 def check_bridge_token_alignment(
     conf_dir: str,
     effective_env: Mapping[str, str],
@@ -198,11 +276,8 @@ def check_bridge_token_alignment(
     """Verify static bridge token consistency and optional live loopback auth alignment."""
     env_tok = effective_env.get("MCP_BRIDGE_TOKEN", "").strip()
     env_file_path = os.path.join(conf_dir, "env")
-    env_file_tok = (
-        _read_env_file_secret_value(env_file_path, "MCP_BRIDGE_TOKEN")
-        if ("MCP_BRIDGE_TOKEN" in set(env_file_secret_keys) or os.path.isfile(env_file_path))
-        else None
-    )
+    has_env_file = "MCP_BRIDGE_TOKEN" in set(env_file_secret_keys) or os.path.isfile(env_file_path)
+    env_file_tok = _read_env_file_secret_value(env_file_path, "MCP_BRIDGE_TOKEN") if has_env_file else None
     bridge_tok_file = (
         effective_env.get("MCP_BRIDGE_TOKEN_FILE", "").strip()
         or os.path.join(conf_dir, "bridge_token")
@@ -213,19 +288,7 @@ def check_bridge_token_alignment(
         if secret:
             known_secrets.add(secret)
 
-    # Resolve active token using daemon precedence: process env > <conf_dir>/env > bridge_token file
-    active_tok = ""
-    active_source = "none"
-    if env_tok:
-        active_tok = env_tok
-        active_source = "process env"
-    elif env_file_tok:
-        active_tok = env_file_tok
-        active_source = "env file"
-    elif file_tok:
-        active_tok = file_tok
-        active_source = "bridge_token file"
-
+    active_tok, active_source, drift_notes = _resolve_active_bridge_token(env_tok, env_file_tok, file_tok)
     if not active_tok:
         return CheckResult(
             id="bridge_token_alignment",
@@ -237,48 +300,16 @@ def check_bridge_token_alignment(
             ),
         )
 
-    drift_notes: List[str] = []
-    if env_tok and env_file_tok and not _ct_eq(env_tok, env_file_tok):
-        drift_notes.append("process env MCP_BRIDGE_TOKEN differs from <conf_dir>/env MCP_BRIDGE_TOKEN")
-    if (env_tok or env_file_tok) and file_tok:
-        primary_env_tok = env_tok or env_file_tok or ""
-        if not _ct_eq(primary_env_tok, file_tok):
-            drift_notes.append("MCP_BRIDGE_TOKEN differs from bridge_token file")
-
-    # Optional read-only loopback probe against bridge /internal/logs?limit=1
     live_note = ""
     should_probe = (bridge_healthy is not False) and (
         bridge_healthy is True or proxy_healthy is True or http_get_fn is not None
     )
     if should_probe:
-        host = effective_env.get("MCP_BRIDGE_HOST", "").strip() or DEFAULT_BRIDGE_HOST
-        port, port_err = _parse_port(effective_env.get("MCP_BRIDGE_PORT"), DEFAULT_BRIDGE_PORT)
-        allow_remote = _is_truthy(effective_env.get("MCP_ALLOW_REMOTE"))
-        probe_host, host_err = _resolve_probe_host(host, allow_remote)
-        if not port_err and port is not None and not host_err and probe_host is not None:
-            url = f"http://{_format_http_host(probe_host)}:{port}/internal/logs?limit=1"
-            getter = http_get_fn or http_get_local
-            status, _body, _err = _call_local_http_get(
-                getter,
-                url,
-                timeout,
-                headers={"X-Bridge-Token": active_tok},
-            )
-            if status in (401, 403):
-                return CheckResult(
-                    id="bridge_token_alignment",
-                    status="fail",
-                    message=(
-                        f"Bridge rejected configured X-Bridge-Token (from {active_source}) "
-                        f"with HTTP {status} on /internal/logs."
-                    ),
-                    remediation=(
-                        "Ensure bridge and auth proxy share the same MCP_BRIDGE_TOKEN or "
-                        "bridge_token file, then restart both services."
-                    ),
-                )
-            if status == 200:
-                live_note = "; live /internal/logs accepted X-Bridge-Token"
+        live_note, fail_result = _probe_live_bridge_token(
+            effective_env, active_tok, active_source, timeout, http_get_fn
+        )
+        if fail_result is not None:
+            return fail_result
 
     if drift_notes:
         return CheckResult(

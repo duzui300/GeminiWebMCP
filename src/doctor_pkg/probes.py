@@ -5,7 +5,6 @@ Python 3.9+ standard library only.
 from __future__ import annotations
 
 import inspect
-import math
 import urllib.error
 import urllib.request
 from typing import Any, Callable, Dict, Iterable, Mapping, Optional, Set, Tuple
@@ -13,6 +12,12 @@ from typing import Any, Callable, Dict, Iterable, Mapping, Optional, Set, Tuple
 from common.env import (
     DEFAULT_CONF_DIR as DEFAULT_CONF_DIR,
     resolve_conf_dir as _common_resolve_conf_dir,
+)
+from common.env_validation import (
+    bind_hosts_collide as _common_bind_hosts_collide,
+    normalize_bind_host as _common_normalize_bind_host,
+    parse_float_value as _common_parse_float_value,
+    parse_port_value as _common_parse_port_value,
 )
 from common.envfile import (
     parse_env_file as _common_parse_env_file,
@@ -41,27 +46,11 @@ def _normalize_path(raw: str, default: str = "/mcp") -> str:
 
 
 def _parse_port(raw: Optional[str], default: int) -> Tuple[Optional[int], Optional[str]]:
-    if raw is None or not str(raw).strip():
-        return default, None
-    try:
-        val = int(str(raw).strip())
-    except ValueError:
-        return None, f"invalid integer port {raw!r}"
-    if val < 1 or val > 65535:
-        return None, f"port {val} out of range 1..65535"
-    return val, None
+    return _common_parse_port_value(raw, default)
 
 
 def _parse_float(raw: Optional[str], default: float) -> Tuple[Optional[float], Optional[str]]:
-    if raw is None or not str(raw).strip():
-        return default, None
-    try:
-        val = float(str(raw).strip())
-    except ValueError:
-        return None, f"invalid number {raw!r}"
-    if not math.isfinite(val):
-        return None, f"non-finite number {raw!r}"
-    return val, None
+    return _common_parse_float_value(raw, default)
 
 
 def _is_truthy(raw: Optional[str]) -> bool:
@@ -69,10 +58,7 @@ def _is_truthy(raw: Optional[str]) -> bool:
 
 
 def _normalize_bind_host(host: str) -> str:
-    h = host.strip().lower()
-    if h.startswith("[") and h.endswith("]"):
-        h = h[1:-1]
-    return h
+    return _common_normalize_bind_host(host)
 
 
 def _resolve_probe_host(host: str, allow_remote: bool) -> Tuple[Optional[str], Optional[str]]:
@@ -104,19 +90,7 @@ def _hosts_compatible_for_upstream(bridge_host: str, upstream_host: str) -> bool
 
 
 def _bind_hosts_collide(host_a: str, host_b: str) -> bool:
-    a = _normalize_bind_host(host_a)
-    b = _normalize_bind_host(host_b)
-    if a == b:
-        return True
-    if {a, b} == {"127.0.0.1", "localhost"}:
-        return True
-    if "0.0.0.0" in (a, b):
-        other = b if a == "0.0.0.0" else a
-        return ":" not in other
-    if "::" in (a, b):
-        other = b if a == "::" else a
-        return ":" in other or other == "localhost"
-    return False
+    return _common_bind_hosts_collide(host_a, host_b)
 
 
 

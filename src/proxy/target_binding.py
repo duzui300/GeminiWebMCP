@@ -5,9 +5,13 @@ Python 3.9+ standard library only.
 from __future__ import annotations
 
 import json
-from typing import Any, Dict, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, Mapping, Optional, Sequence, Set, Tuple, TypeVar
+
+from common.types import OAuthPendingRecord, OAuthTokenRecord
 
 from . import config
+
+_BindableRecordT = TypeVar("_BindableRecordT", OAuthTokenRecord, OAuthPendingRecord, Dict[str, Any])
 
 
 def normalize_upstream_base(base_path: Optional[str]) -> str:
@@ -72,9 +76,9 @@ def target_binding_from_record(rec: Any) -> Optional[Dict[str, Any]]:
 
 
 def apply_target_binding(
-    record: Dict[str, Any],
+    record: _BindableRecordT,
     binding: Optional[Mapping[str, Any]],
-) -> Dict[str, Any]:
+) -> _BindableRecordT:
     """Copy target binding fields onto a store record dict and return it."""
     if not binding:
         return record

@@ -519,23 +519,9 @@ def inspect_windows_acl(
     if acct is None and sid is None:
         acct, sid = get_current_user_identity(run_fn=run_fn)
 
-    allowed_principals: Set[str] = set(_ALLOWED_SYSTEM_PRINCIPALS)
-    if sid:
-        sid_low = sid.strip().lower()
-        allowed_principals.add(sid_low)
-        allowed_principals.add("*" + sid_low)
-    if acct:
-        acct_low = acct.strip().lower()
-        allowed_principals.add(acct_low)
-        if "\\" in acct_low:
-            allowed_principals.add(acct_low.split("\\", 1)[1])
-    env_user = os.environ.get("USERNAME", "").strip().lower()
-    env_domain = os.environ.get("USERDOMAIN", "").strip().lower()
-    if env_user:
-        allowed_principals.add(env_user)
-        if env_domain:
-            allowed_principals.add(f"{env_domain}\\{env_user}")
+    from .win_acl_eval import build_allowed_principals, evaluate_icacls_entries
 
+    allowed_principals = build_allowed_principals(_ALLOWED_SYSTEM_PRINCIPALS, sid, acct)
     sid_lookup: Dict[str, str] = (
         {str(k).strip().lower(): str(v).strip().lower() for k, v in localized_sid_map.items()}
         if localized_sid_map is not None
@@ -546,27 +532,17 @@ def inspect_windows_acl(
     if not entries:
         return False, [f"icacls returned no parseable ACL entries for {path}"]
 
-    issues: List[str] = []
     label = os.path.basename(path) or path
-    for principal, rights in entries:
-        # Ignore DENY entries (e.g. (DENY)(...)) when flagging overly broad grants.
-        if "(deny)" in rights.lower():
-            continue
-        p_low = principal.strip().lower()
-        mapped_sid = sid_lookup.get(p_low)
-        if mapped_sid is None and "\\" in p_low:
-            mapped_sid = sid_lookup.get(p_low.split("\\", 1)[1])
-        if mapped_sid is not None:
-            if mapped_sid in _BROAD_SIDS:
-                issues.append(f"{label} grants {rights} to broad principal {principal!r}")
-            elif mapped_sid not in _ALLOWED_SYSTEM_SIDS and mapped_sid != (sid or "").strip().lower():
-                issues.append(f"{label} grants {rights} to unexpected account {principal!r}")
-            continue
-        if p_low in _BROAD_PRINCIPALS:
-            issues.append(f"{label} grants {rights} to broad principal {principal!r}")
-        elif p_low not in allowed_principals:
-            issues.append(f"{label} grants {rights} to unexpected account {principal!r}")
-
+    issues = evaluate_icacls_entries(
+        entries,
+        label,
+        allowed_principals=allowed_principals,
+        broad_principals=_BROAD_PRINCIPALS,
+        broad_sids=_BROAD_SIDS,
+        allowed_system_sids=_ALLOWED_SYSTEM_SIDS,
+        sid_lookup=sid_lookup,
+        current_sid=sid,
+    )
     return len(issues) == 0, issues
 
 

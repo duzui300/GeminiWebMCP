@@ -11,7 +11,7 @@ import urllib.parse
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from common.net import ct_eq as _ct_eq
-from common.types import ProxyHandlerProtocol
+from common.types import OAuthPendingRecord, OAuthStoreDict, ProxyHandlerProtocol
 
 from . import (
     config,
@@ -88,7 +88,7 @@ def _create_pending_request(
         resolved_host = (origin_host or "").strip().lower().rstrip(".")
         if not resolved_host:
             resolved_host = (urllib.parse.urlsplit(route.resource).hostname or "").lower().rstrip(".")
-        pend_rec: Dict[str, Any] = {
+        pend_rec: OAuthPendingRecord = {
             "request_id": request_id, "client_id": client_id, "client_name": cli_name,
             "redirect_uri": redirect_uri, "redirect_host_trusted": trusted,
             "scope": norm_scope, "resource": route.resource, "origin_host": resolved_host,
@@ -97,12 +97,12 @@ def _create_pending_request(
             "expires_at": now + config.PENDING_TTL, "status": "pending", "redirect_url": None,
         }
         target_binding.apply_target_binding(pend_rec, target_binding.target_binding_from_route(route))
-        pending_map[request_id] = pend_rec  # type: ignore[assignment]
+        pending_map[request_id] = pend_rec
         active_store.save(data)
     return request_id
 
 
-def _is_approved_code_active(data: Dict[str, Any], redirect_url: str, now: float) -> bool:
+def _is_approved_code_active(data: OAuthStoreDict, redirect_url: str, now: float) -> bool:
     code_q = urllib.parse.parse_qs(urllib.parse.urlsplit(redirect_url).query).get("code", [""])[0]
     if not code_q:
         return False
@@ -136,11 +136,11 @@ def handle_authorize_status(
         now = time.time()
         if rec is None or rec.get("expires_at", 0) < now:
             return security._send_json(handler, 200, {"status": "expired"})
-        rec_raw: Dict[str, Any] = rec  # type: ignore[assignment]
-        status = rec_raw.get("status", "pending")
-        if status == "approved" and rec_raw.get("redirect_url"):
-            redir = str(rec_raw["redirect_url"])
-            if not _is_approved_code_active(data, redir, now):  # type: ignore[arg-type]
+        status = rec.get("status", "pending")
+        redir_val = rec.get("redirect_url")
+        if status == "approved" and redir_val:
+            redir = str(redir_val)
+            if not _is_approved_code_active(data, redir, now):
                 return security._send_json(handler, 200, {"status": "expired"})
             return security._send_json(handler, 200, {
                 "status": "approved",
@@ -237,20 +237,20 @@ def _issue_approved_code(
         data = active_store.load()
         store._purge_expired(data)
         resolved_req_id, p_status, p_err = consent_guard.verify_pending_for_submit(
-            data, request_id=request_id, csrf_token=csrf_token, one_click=one_click,  # type: ignore[arg-type]
+            data, request_id=request_id, csrf_token=csrf_token, one_click=one_click,
             client_id=client_id, redirect_uri=redirect_uri, challenge=challenge,
             method=method, norm_scope=norm_scope, route=route, state=state,
             allow_approved=True,
         )
         if p_err is not None:
             return None, p_status, p_err
-        rec_for_issue: Optional[Dict[str, Any]] = None
+        rec_for_issue: Optional[OAuthPendingRecord] = None
         if resolved_req_id:
             rec = data.get("pending", {}).get(resolved_req_id)
             if isinstance(rec, dict):
-                rec_raw: Dict[str, Any] = rec  # type: ignore[assignment]
-                if rec_raw.get("status") == "approved" and rec_raw.get("redirect_url"):
-                    existing_url = str(rec_raw["redirect_url"])
+                existing_redir = rec.get("redirect_url")
+                if rec.get("status") == "approved" and existing_redir:
+                    existing_url = str(existing_redir)
                     code_q = urllib.parse.parse_qs(
                         urllib.parse.urlsplit(existing_url).query
                     ).get("code", [""])[0]
@@ -261,9 +261,9 @@ def _issue_approved_code(
                             "error_description": "authorization code has expired",
                         }
                     return existing_url, 0, None
-                rec_for_issue = rec_raw
+                rec_for_issue = rec
         issue_status, issue_payload, dest = oauth_approval.issue_code_for_pending(
-            data, rec_for_issue, client_id=client_id, redirect_uri=redirect_uri,  # type: ignore[arg-type]
+            data, rec_for_issue, client_id=client_id, redirect_uri=redirect_uri,
             state=state, challenge=challenge, method=method, norm_scope=norm_scope,
             route=route, via=via,
         )

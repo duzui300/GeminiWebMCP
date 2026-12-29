@@ -11,9 +11,9 @@ import sys
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from common.aggregate import resolve_aggregate_mode as _resolve_aggregate_mode
-from common.cli import JsonArgumentParser
 from common.envfile import bootstrap_runtime_env as _bootstrap_runtime_env
 
+from .cli_parser import _build_arg_parser as _build_arg_parser
 from .importers import import_mcp_servers
 from .models import (
     DEFAULT_AGGREGATE_MODE,
@@ -33,179 +33,6 @@ from .snippets import (
     normalize_snippet_client,
     resolve_snippet_endpoint_settings,
 )
-
-def _build_arg_parser() -> argparse.ArgumentParser:
-    parser = JsonArgumentParser(
-        prog="registry.py",
-        description="Manage GeminiWebMCP multi-server registry (mcp_servers.json).",
-    )
-    parser.add_argument(
-        "--json",
-        action="store_true",
-        default=False,
-        help="Emit machine-readable JSON output.",
-    )
-    parser.add_argument(
-        "--conf-dir",
-        default=None,
-        help="Config directory containing mcp_servers.json and env.",
-    )
-    sub = parser.add_subparsers(dest="command", required=True)
-
-    p_import = sub.add_parser(
-        "import",
-        help="Import a standard Claude Desktop / Cursor mcpServers JSON file.",
-    )
-    p_import.add_argument("source", help="Path to source JSON file containing mcpServers.")
-    p_import.add_argument(
-        "-o",
-        "--output",
-        default=None,
-        help="Target registry path (defaults to --conf-dir, MCP_REGISTRY_FILE, or <MCP_PROXY_CONF>/mcp_servers.json).",
-    )
-    p_import.add_argument(
-        "--conf-dir",
-        default=argparse.SUPPRESS,
-        help="Config directory containing mcp_servers.json (overridden by -o/--output).",
-    )
-    p_import.add_argument(
-        "--mode",
-        choices=("merge", "replace"),
-        default="merge",
-        help="Merge into existing registry (default) or replace it completely.",
-    )
-    p_import.add_argument(
-        "--default-server",
-        default=None,
-        help="Server ID to set as default_server.",
-    )
-    p_import.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Validate and preview import without writing to disk.",
-    )
-    p_import.add_argument(
-        "--json",
-        action="store_true",
-        default=argparse.SUPPRESS,
-        help="Emit machine-readable JSON output.",
-    )
-
-    p_validate = sub.add_parser(
-        "validate",
-        help="Validate an existing mcp_servers.json registry file.",
-    )
-    p_validate.add_argument(
-        "-f",
-        "--file",
-        default=None,
-        help="Registry file path (defaults to --conf-dir, MCP_REGISTRY_FILE, or <MCP_PROXY_CONF>/mcp_servers.json).",
-    )
-    p_validate.add_argument(
-        "--conf-dir",
-        default=argparse.SUPPRESS,
-        help="Config directory containing mcp_servers.json (overridden by -f/--file).",
-    )
-    p_validate.add_argument(
-        "--json",
-        action="store_true",
-        default=argparse.SUPPRESS,
-        help="Emit machine-readable JSON output.",
-    )
-
-    p_list = sub.add_parser(
-        "list",
-        help="List registered MCP servers (never prints raw env values).",
-    )
-    p_list.add_argument(
-        "-f",
-        "--file",
-        default=None,
-        help="Registry file path (defaults to --conf-dir, MCP_REGISTRY_FILE, or <MCP_PROXY_CONF>/mcp_servers.json).",
-    )
-    p_list.add_argument(
-        "--conf-dir",
-        default=argparse.SUPPRESS,
-        help="Config directory containing mcp_servers.json (overridden by -f/--file).",
-    )
-    p_list.add_argument(
-        "--all",
-        action="store_true",
-        dest="include_disabled",
-        help="Include disabled servers in output.",
-    )
-    p_list.add_argument(
-        "--json",
-        action="store_true",
-        default=argparse.SUPPRESS,
-        help="Emit machine-readable JSON output (never includes raw env values).",
-    )
-
-    p_snippets = sub.add_parser(
-        "snippets",
-        help="Generate copy-ready client connection snippets and curl smoke tests (never leaks secrets).",
-    )
-    p_snippets.add_argument(
-        "server_id",
-        nargs="?",
-        default=None,
-        help=(
-            "Optional server ID, bundle ID, or 'aggregated'. "
-            "Omit to emit snippets for all enabled servers, aggregated /mcp, and bundles."
-        ),
-    )
-    p_snippets.add_argument(
-        "-f",
-        "--file",
-        default=None,
-        help="Registry file path (defaults to --conf-dir, MCP_REGISTRY_FILE, or <MCP_PROXY_CONF>/mcp_servers.json).",
-    )
-    p_snippets.add_argument(
-        "--conf-dir",
-        default=argparse.SUPPRESS,
-        help="Config directory for resolving mcp_servers.json, public_host, public_base_domain, and env.",
-    )
-    p_snippets.add_argument(
-        "--client",
-        default=None,
-        help="Filter to one client (gemini_web|claude_desktop|cursor|mcp_inspector|curl; aliases: gemini, chatgpt, claude, inspector).",
-    )
-    p_snippets.add_argument(
-        "--host",
-        "--public-host",
-        dest="host",
-        default=None,
-        help="Override MCP_PUBLIC_HOST for generated URLs.",
-    )
-    p_snippets.add_argument(
-        "--base-domain",
-        "--public-base-domain",
-        dest="base_domain",
-        default=None,
-        help="Override MCP_PUBLIC_BASE_DOMAIN for subdomain URLs.",
-    )
-    p_snippets.add_argument(
-        "--port",
-        "--proxy-port",
-        dest="port",
-        default=None,
-        help="Override MCP_PROXY_PORT for local URLs (default: env or 8020).",
-    )
-    p_snippets.add_argument(
-        "--format",
-        choices=("text", "json"),
-        default="text",
-        help="Output format: 'text' (default) or 'json'.",
-    )
-    p_snippets.add_argument(
-        "--json",
-        action="store_true",
-        default=argparse.SUPPRESS,
-        help="Alias for --format json.",
-    )
-
-    return parser
-
 
 def _emit_cli_error(command: str, exc: Exception, *, as_json: bool, extra: Optional[Dict[str, Any]] = None) -> int:
     errors_list = (
@@ -427,143 +254,150 @@ def _handle_snippets_cli(args: argparse.Namespace, *, as_json: bool) -> int:
     return 0
 
 
+def _handle_import_cli(args: argparse.Namespace, *, as_json: bool) -> int:
+    _resolved_conf, effective_env, target_path = _load_cli_env(args.conf_dir, args.output)
+    result = import_mcp_servers(
+        args.source,
+        target_path=target_path,
+        mode=args.mode,
+        default_server=args.default_server,
+        dry_run=args.dry_run,
+        env=effective_env,
+    )
+    if as_json:
+        print(json.dumps({
+            "ok": True,
+            "command": "import",
+            "mode": result.mode,
+            "written": result.written,
+            "dry_run": not result.written,
+            "target_path": result.target_path,
+            "default_server": result.default_server,
+            "total_servers": result.total_servers,
+            "imported_ids": list(result.imported_ids),
+            "renamed_ids": dict(result.renamed_ids),
+        }, indent=2))
+        return 0
+    action = "Validated (dry-run)" if not result.written else "Imported"
+    print(
+        f"{action} {len(result.imported_ids)} server(s) "
+        f"[{result.mode}] -> {result.target_path}"
+    )
+    print(f"Default server: {result.default_server}")
+    print(f"Total servers: {result.total_servers}")
+    for sid in result.imported_ids:
+        print(f"  - {sid}")
+    if result.renamed_ids:
+        print("Normalized server IDs:")
+        for raw_id, slug in result.renamed_ids.items():
+            print(f"  - {raw_id!r} -> {slug!r}")
+    return 0
+
+
+def _handle_validate_cli(args: argparse.Namespace, *, as_json: bool) -> int:
+    _resolved_conf, effective_env, reg_path = _load_cli_env(args.conf_dir, args.file)
+    if not os.path.exists(reg_path):
+        msg = f"Registry file not found: {reg_path}"
+        if as_json:
+            print(json.dumps({
+                "ok": False,
+                "command": "validate",
+                "valid": False,
+                "path": reg_path,
+                "error": msg,
+                "errors": [msg],
+            }, indent=2))
+        else:
+            print(msg, file=sys.stderr)
+        return 1
+    snapshot = load_registry(path=reg_path, env=effective_env)
+    if as_json:
+        print(json.dumps({
+            "ok": True,
+            "command": "validate",
+            "valid": True,
+            "path": reg_path,
+            "version": snapshot.version,
+            "default_server": snapshot.default_server,
+            "aggregate_mode": snapshot.aggregate_mode or DEFAULT_AGGREGATE_MODE,
+            "total_servers": len(snapshot.servers),
+            "enabled_servers": len(snapshot.list_enabled_servers()),
+            "bundles": len(snapshot.bundles),
+        }, indent=2))
+        return 0
+    print(
+        f"Valid registry ({reg_path}): version={snapshot.version}, "
+        f"default_server={snapshot.default_server}, "
+        f"servers={len(snapshot.servers)} "
+        f"({len(snapshot.list_enabled_servers())} enabled)"
+    )
+    return 0
+
+
+def _handle_list_cli(args: argparse.Namespace, *, as_json: bool) -> int:
+    _resolved_conf, effective_env, reg_path = _load_cli_env(args.conf_dir, args.file)
+    snapshot = load_registry(path=reg_path, env=effective_env)
+    specs = snapshot.list_servers() if args.include_disabled else snapshot.list_enabled_servers()
+    source_label = "synthetic fallback" if snapshot.synthetic else str(snapshot.source_path)
+    if as_json:
+        print(json.dumps({
+            "ok": True,
+            "command": "list",
+            "source": source_label,
+            "synthetic": bool(snapshot.synthetic),
+            "default_server": snapshot.default_server,
+            "aggregate_mode": snapshot.aggregate_mode or DEFAULT_AGGREGATE_MODE,
+            "total_servers": len(snapshot.servers),
+            "enabled_servers": len(snapshot.list_enabled_servers()),
+            "servers": [
+                _serialize_spec_for_cli_json(spec, default_server=snapshot.default_server)
+                for spec in specs
+            ],
+            "bundles": [
+                _serialize_bundle_for_cli_json(b, snapshot)
+                for b in snapshot.list_bundles()
+            ],
+        }, indent=2))
+        return 0
+    print(f"Registry: {source_label} (default: {snapshot.default_server})")
+    for spec in specs:
+        marker = "*" if spec.id == snapshot.default_server else " "
+        status = "enabled" if spec.enabled else "disabled"
+        env_count = len(spec.env)
+        print(
+            f" {marker} {spec.id} [{status}] cmd={spec.command!r} "
+            f"args={len(spec.args)} env_keys={env_count} "
+            f"pool={spec.pool.pool_size}/{spec.pool.idle_ttl}s "
+            f"scopes={','.join(spec.auth.scopes)}"
+        )
+    bundles = snapshot.list_bundles()
+    if bundles:
+        print("Bundles:")
+        for b in bundles:
+            eff_scopes = _effective_bundle_scopes(b, snapshot)
+            alias_part = f" host_alias={b.host_alias}" if b.host_alias else ""
+            print(
+                f"   {b.id} [bundle] servers={','.join(b.servers)}"
+                f"{alias_part} scopes={','.join(eff_scopes)}"
+            )
+    return 0
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = _build_arg_parser()
     args = parser.parse_args(argv)
     as_json = bool(getattr(args, "json", False)) or getattr(args, "format", "text") == "json"
-
+    handlers = {
+        "import": _handle_import_cli,
+        "validate": _handle_validate_cli,
+        "list": _handle_list_cli,
+        "snippets": _handle_snippets_cli,
+    }
     try:
-        if args.command == "import":
-            _resolved_conf, effective_env, target_path = _load_cli_env(args.conf_dir, args.output)
-            result = import_mcp_servers(
-                args.source,
-                target_path=target_path,
-                mode=args.mode,
-                default_server=args.default_server,
-                dry_run=args.dry_run,
-                env=effective_env,
-            )
-            if as_json:
-                print(json.dumps({
-                    "ok": True,
-                    "command": "import",
-                    "mode": result.mode,
-                    "written": result.written,
-                    "dry_run": not result.written,
-                    "target_path": result.target_path,
-                    "default_server": result.default_server,
-                    "total_servers": result.total_servers,
-                    "imported_ids": list(result.imported_ids),
-                    "renamed_ids": dict(result.renamed_ids),
-                }, indent=2))
-                return 0
-            action = "Validated (dry-run)" if not result.written else "Imported"
-            print(
-                f"{action} {len(result.imported_ids)} server(s) "
-                f"[{result.mode}] -> {result.target_path}"
-            )
-            print(f"Default server: {result.default_server}")
-            print(f"Total servers: {result.total_servers}")
-            for sid in result.imported_ids:
-                print(f"  - {sid}")
-            if result.renamed_ids:
-                print("Normalized server IDs:")
-                for raw_id, slug in result.renamed_ids.items():
-                    print(f"  - {raw_id!r} -> {slug!r}")
-            return 0
-
-        if args.command == "validate":
-            _resolved_conf, effective_env, reg_path = _load_cli_env(args.conf_dir, args.file)
-            if not os.path.exists(reg_path):
-                msg = f"Registry file not found: {reg_path}"
-                if as_json:
-                    print(json.dumps({
-                        "ok": False,
-                        "command": "validate",
-                        "valid": False,
-                        "path": reg_path,
-                        "error": msg,
-                        "errors": [msg],
-                    }, indent=2))
-                else:
-                    print(msg, file=sys.stderr)
-                return 1
-            snapshot = load_registry(path=reg_path, env=effective_env)
-            if as_json:
-                print(json.dumps({
-                    "ok": True,
-                    "command": "validate",
-                    "valid": True,
-                    "path": reg_path,
-                    "version": snapshot.version,
-                    "default_server": snapshot.default_server,
-                    "aggregate_mode": snapshot.aggregate_mode or DEFAULT_AGGREGATE_MODE,
-                    "total_servers": len(snapshot.servers),
-                    "enabled_servers": len(snapshot.list_enabled_servers()),
-                    "bundles": len(snapshot.bundles),
-                }, indent=2))
-                return 0
-            print(
-                f"Valid registry ({reg_path}): version={snapshot.version}, "
-                f"default_server={snapshot.default_server}, "
-                f"servers={len(snapshot.servers)} "
-                f"({len(snapshot.list_enabled_servers())} enabled)"
-            )
-            return 0
-
-        if args.command == "list":
-            _resolved_conf, effective_env, reg_path = _load_cli_env(args.conf_dir, args.file)
-            snapshot = load_registry(path=reg_path, env=effective_env)
-            specs = snapshot.list_servers() if args.include_disabled else snapshot.list_enabled_servers()
-            source_label = "synthetic fallback" if snapshot.synthetic else str(snapshot.source_path)
-            if as_json:
-                print(json.dumps({
-                    "ok": True,
-                    "command": "list",
-                    "source": source_label,
-                    "synthetic": bool(snapshot.synthetic),
-                    "default_server": snapshot.default_server,
-                    "aggregate_mode": snapshot.aggregate_mode or DEFAULT_AGGREGATE_MODE,
-                    "total_servers": len(snapshot.servers),
-                    "enabled_servers": len(snapshot.list_enabled_servers()),
-                    "servers": [
-                        _serialize_spec_for_cli_json(spec, default_server=snapshot.default_server)
-                        for spec in specs
-                    ],
-                    "bundles": [
-                        _serialize_bundle_for_cli_json(b, snapshot)
-                        for b in snapshot.list_bundles()
-                    ],
-                }, indent=2))
-                return 0
-            print(f"Registry: {source_label} (default: {snapshot.default_server})")
-            for spec in specs:
-                marker = "*" if spec.id == snapshot.default_server else " "
-                status = "enabled" if spec.enabled else "disabled"
-                env_count = len(spec.env)
-                print(
-                    f" {marker} {spec.id} [{status}] cmd={spec.command!r} "
-                    f"args={len(spec.args)} env_keys={env_count} "
-                    f"pool={spec.pool.pool_size}/{spec.pool.idle_ttl}s "
-                    f"scopes={','.join(spec.auth.scopes)}"
-                )
-            bundles = snapshot.list_bundles()
-            if bundles:
-                print("Bundles:")
-                for b in bundles:
-                    eff_scopes = _effective_bundle_scopes(b, snapshot)
-                    alias_part = f" host_alias={b.host_alias}" if b.host_alias else ""
-                    print(
-                        f"   {b.id} [bundle] servers={','.join(b.servers)}"
-                        f"{alias_part} scopes={','.join(eff_scopes)}"
-                    )
-            return 0
-
-        if args.command == "snippets":
-            return _handle_snippets_cli(args, as_json=as_json)
-
+        handler = handlers.get(args.command)
+        if handler is not None:
+            return handler(args, as_json=as_json)
     except (RegistryError, OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
         extra = {"valid": False} if args.command == "validate" else None
         return _emit_cli_error(args.command, exc, as_json=as_json, extra=extra)
-
     return 0

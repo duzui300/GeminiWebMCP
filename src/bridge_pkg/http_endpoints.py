@@ -139,11 +139,11 @@ def handle_internal_reload(handler: BridgeHandlerProtocol) -> None:
         summary = handler.server.registry.reload()
     except reload_err_types as e:
         _log(f"registry reload failed: {e}", level="ERROR")
-        handler._send_json(400, {"error": str(e)})
+        handler._send_json(400, {"error": "reload_config_error", "detail": str(e)})
         return
     except Exception as e:
         _log(f"registry reload error: {e}", level="ERROR")
-        handler._send_json(500, {"error": str(e)})
+        handler._send_json(500, {"error": "reload_failed", "detail": str(e)})
         return
     servers = (
         summary["servers"]

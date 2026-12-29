@@ -230,6 +230,51 @@ export function scheduleImportPreview() {
   }, 350);
 }
 
+async function handleImportSuccess(d, dryRun, out) {
+  renderImportDiffPreview(d);
+  out.classList.remove("hidden");
+  out.textContent = `${dryRun ? "[DRY-RUN]" : "[IMPORTED]"} ${d.imported_ids.length} server(s). Default: ${d.default_server}.`;
+  if (dryRun) return;
+  $("import-confirm-replace").checked = false;
+  $("btn-import-confirm-apply").disabled = true;
+  if (showReloadBannerCallback) {
+    showReloadBannerCallback(d.reload, `Imported ${d.imported_ids.length} server(s)`);
+  }
+  showToast(`Imported ${d.imported_ids.length} server(s)`);
+  await Promise.all([
+    loadServersCallback ? loadServersCallback() : Promise.resolve(),
+    loadOverview(),
+  ]);
+}
+
+function handleImportError(res, out, errBox) {
+  resetImportDiffPanel("Fix validation errors above to preview diff.");
+  if (out) {
+    out.textContent = "";
+    out.classList.add("hidden");
+  }
+  const applyBtn = $("btn-import-apply");
+  if (applyBtn) applyBtn.disabled = true;
+  const errs = (res.data && Array.isArray(res.data.errors)) ? res.data.errors : [];
+  errBox.textContent = "";
+  if (errs.length > 0) {
+    errs.forEach((e) => {
+      const div = document.createElement("div");
+      div.textContent = (e && e.message) ? String(e.message) : String(e);
+      errBox.appendChild(div);
+    });
+  } else {
+    errBox.textContent = formatApiError(res, "Import failed");
+  }
+  errBox.classList.remove("hidden");
+}
+
+function importRequiresConfirmation(mode) {
+  const lastRemoved = (state.importLastPreview && state.importLastPreview.removed) || [];
+  const lastDroppedBundles = (state.importLastPreview && state.importLastPreview.dropped_bundles) || [];
+  return (mode === "replace" && lastRemoved.length > 0) || lastDroppedBundles.length > 0;
+}
+
 export async function runImport(dryRun, { forceConfirmReplace = false } = {}) {
   const out = $("import-result");
   const errBox = $("import-error-list");
@@ -241,68 +286,24 @@ export async function runImport(dryRun, { forceConfirmReplace = false } = {}) {
 
   const mode = $("import-mode").value;
   const confirmChecked = forceConfirmReplace || $("import-confirm-replace").checked;
-  const lastRemoved = (state.importLastPreview && state.importLastPreview.removed) || [];
-  const lastDroppedBundles = (state.importLastPreview && state.importLastPreview.dropped_bundles) || [];
-  const needsConfirm = (mode === "replace" && lastRemoved.length > 0) || lastDroppedBundles.length > 0;
-
-  // If applying with known removals or dropped bundles and operator hasn't confirmed yet, reveal guard first
-  if (!dryRun && !confirmChecked && needsConfirm) {
+  if (!dryRun && !confirmChecked && importRequiresConfirmation(mode)) {
     $("import-replace-guard").classList.remove("hidden");
     $("import-confirm-replace").focus();
     return;
   }
 
-  const body = {
-    config: parsed,
-    mode,
-    dry_run: dryRun,
-  };
-  if (!dryRun && confirmChecked) {
-    body.confirm_replace = true;
-  }
+  const body = { config: parsed, mode, dry_run: dryRun };
+  if (!dryRun && confirmChecked) body.confirm_replace = true;
 
   const res = await apiFetch("/api/servers/import", { method: "POST", body });
   if (res.ok && res.data) {
-    const d = res.data;
-    renderImportDiffPreview(d);
-    out.classList.remove("hidden");
-    out.textContent = `${dryRun ? "[DRY-RUN]" : "[IMPORTED]"} ${d.imported_ids.length} server(s). Default: ${d.default_server}.`;
-    if (!dryRun) {
-      $("import-confirm-replace").checked = false;
-      $("btn-import-confirm-apply").disabled = true;
-      if (showReloadBannerCallback) {
-        showReloadBannerCallback(d.reload, `Imported ${d.imported_ids.length} server(s)`);
-      }
-      showToast(`Imported ${d.imported_ids.length} server(s)`);
-      await Promise.all([
-        loadServersCallback ? loadServersCallback() : Promise.resolve(),
-        loadOverview(),
-      ]);
-    }
+    await handleImportSuccess(res.data, dryRun, out);
   } else if (res.status === 409 && res.data && res.data.error === "confirmation_required") {
     renderImportDiffPreview(Object.assign({ dry_run: true }, res.data));
     $("import-replace-guard").classList.remove("hidden");
     $("import-confirm-replace").focus();
   } else {
-    resetImportDiffPanel("Fix validation errors above to preview diff.");
-    if (out) {
-      out.textContent = "";
-      out.classList.add("hidden");
-    }
-    const applyBtn = $("btn-import-apply");
-    if (applyBtn) applyBtn.disabled = true;
-    const errs = (res.data && Array.isArray(res.data.errors)) ? res.data.errors : [];
-    errBox.textContent = "";
-    if (errs.length > 0) {
-      errs.forEach((e) => {
-        const div = document.createElement("div");
-        div.textContent = (e && e.message) ? String(e.message) : String(e);
-        errBox.appendChild(div);
-      });
-    } else {
-      errBox.textContent = formatApiError(res, "Import failed");
-    }
-    errBox.classList.remove("hidden");
+    handleImportError(res, out, errBox);
   }
 }
 

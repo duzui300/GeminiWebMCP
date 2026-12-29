@@ -78,23 +78,7 @@ function pickPreferredUnionBranch(branches) {
   return nonNull || branches[0];
 }
 
-function defaultValueForSchema(propSchema, depth = 0) {
-  if (!propSchema || typeof propSchema !== "object" || depth > 4) return "";
-  if (Object.prototype.hasOwnProperty.call(propSchema, "default")) {
-    return propSchema.default;
-  }
-  if (Object.prototype.hasOwnProperty.call(propSchema, "const")) {
-    return propSchema.const;
-  }
-  if (Array.isArray(propSchema.enum) && propSchema.enum.length > 0) {
-    return propSchema.enum[0];
-  }
-  if (Array.isArray(propSchema.anyOf) && propSchema.anyOf.length > 0) {
-    return defaultValueForSchema(pickPreferredUnionBranch(propSchema.anyOf), depth + 1);
-  }
-  if (Array.isArray(propSchema.oneOf) && propSchema.oneOf.length > 0) {
-    return defaultValueForSchema(pickPreferredUnionBranch(propSchema.oneOf), depth + 1);
-  }
+function resolveSchemaDefaultByType(propSchema, depth) {
   const rawType = Array.isArray(propSchema.type)
     ? (propSchema.type.find((t) => t !== "null") || propSchema.type[0])
     : propSchema.type;
@@ -104,14 +88,24 @@ function defaultValueForSchema(propSchema, depth = 0) {
   if (rawType === "array") {
     return propSchema.items ? [defaultValueForSchema(propSchema.items, depth + 1)] : [];
   }
-  if (
-    rawType === "object" ||
-    (!rawType && propSchema.properties && typeof propSchema.properties === "object") ||
-    (!rawType && Array.isArray(propSchema.allOf))
-  ) {
+  const isImplicitObj = !rawType && ((propSchema.properties && typeof propSchema.properties === "object") || Array.isArray(propSchema.allOf));
+  if (rawType === "object" || isImplicitObj) {
     return buildStarterArgsFromSchema(propSchema, depth + 1);
   }
   return "";
+}
+
+function defaultValueForSchema(propSchema, depth = 0) {
+  if (!propSchema || typeof propSchema !== "object" || depth > 4) return "";
+  if (Object.prototype.hasOwnProperty.call(propSchema, "default")) return propSchema.default;
+  if (Object.prototype.hasOwnProperty.call(propSchema, "const")) return propSchema.const;
+  if (Array.isArray(propSchema.enum) && propSchema.enum.length > 0) return propSchema.enum[0];
+  const unionBranches = (Array.isArray(propSchema.anyOf) && propSchema.anyOf.length > 0 && propSchema.anyOf)
+    || (Array.isArray(propSchema.oneOf) && propSchema.oneOf.length > 0 && propSchema.oneOf);
+  if (unionBranches) {
+    return defaultValueForSchema(pickPreferredUnionBranch(unionBranches), depth + 1);
+  }
+  return resolveSchemaDefaultByType(propSchema, depth);
 }
 
 export function buildStarterArgsFromSchema(schema, depth = 0) {
@@ -157,12 +151,38 @@ function getSelectedToolObject() {
   return (state.discoveredTools || []).find((t) => t && t.name === sel.value) || null;
 }
 
+function buildToolSchemaParamsList(props, propKeys, requiredSet) {
+  const list = document.createElement("div");
+  list.className = "tester-schema-params";
+  propKeys.forEach((key) => {
+    const p = props[key] || {};
+    const isReq = requiredSet.has(key);
+    const row = document.createElement("div");
+    row.className = "tester-schema-param";
+    const keyEl = document.createElement("code");
+    keyEl.textContent = key;
+    const typeStr = Array.isArray(p.type) ? p.type.join("|") : (p.type || "any");
+    const meta = document.createElement("span");
+    meta.className = isReq ? "tester-param-req" : "text-muted";
+    meta.textContent = isReq ? `${typeStr} · required` : `${typeStr} · optional`;
+    row.appendChild(keyEl);
+    row.appendChild(meta);
+    if (p.description) {
+      const pDesc = document.createElement("span");
+      pDesc.className = "tester-param-desc text-muted";
+      pDesc.textContent = `— ${p.description}`;
+      row.appendChild(pDesc);
+    }
+    list.appendChild(row);
+  });
+  return list;
+}
+
 export function renderSelectedToolSchema({ forceTemplate = false } = {}) {
   const box = $("tester-tool-schema");
   const argsEl = $("tester-tool-args");
   const resetBtn = $("btn-reset-tool-args");
   const tool = getSelectedToolObject();
-
   if (!box) return;
   box.textContent = "";
 
@@ -201,43 +221,12 @@ export function renderSelectedToolSchema({ forceTemplate = false } = {}) {
     desc.textContent = tool.description;
     box.appendChild(desc);
   }
-
-  if (propKeys.length > 0) {
-    const list = document.createElement("div");
-    list.className = "tester-schema-params";
-    propKeys.forEach((key) => {
-      const p = props[key] || {};
-      const isReq = requiredSet.has(key);
-      const row = document.createElement("div");
-      row.className = "tester-schema-param";
-
-      const keyEl = document.createElement("code");
-      keyEl.textContent = key;
-
-      const typeStr = Array.isArray(p.type) ? p.type.join("|") : (p.type || "any");
-      const meta = document.createElement("span");
-      meta.className = isReq ? "tester-param-req" : "text-muted";
-      meta.textContent = isReq ? `${typeStr} · required` : `${typeStr} · optional`;
-
-      row.appendChild(keyEl);
-      row.appendChild(meta);
-      if (p.description) {
-        const pDesc = document.createElement("span");
-        pDesc.className = "tester-param-desc text-muted";
-        pDesc.textContent = `— ${p.description}`;
-        row.appendChild(pDesc);
-      }
-      list.appendChild(row);
-    });
-    box.appendChild(list);
-  }
+  if (propKeys.length > 0) box.appendChild(buildToolSchemaParamsList(props, propKeys, requiredSet));
 
   box.classList.remove("hidden");
   if (resetBtn) resetBtn.classList.remove("hidden");
-
   if (argsEl && (forceTemplate || !state.testerArgsDirty)) {
-    const template = buildStarterArgsFromSchema(schema);
-    argsEl.value = JSON.stringify(template, null, 2);
+    argsEl.value = JSON.stringify(buildStarterArgsFromSchema(schema), null, 2);
     setState("testerArgsDirty", false);
   }
 }

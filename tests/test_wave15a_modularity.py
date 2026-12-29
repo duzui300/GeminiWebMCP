@@ -191,7 +191,7 @@ class Wave15AModularityInvariantsTests(unittest.TestCase):
         self.assertFalse(imported_server, "src/admin_pkg/oauth_service.py must not import server facade")
 
     def test_wave21a_cyclomatic_complexity_guardrails(self):
-        """Refactored target functions & helper modules stay CC <= 20; no function in target packages exceeds CC 50."""
+        """Refactored target functions & helper modules stay CC <= 20; no function under src/ exceeds CC 24."""
         def _mccabe_cc(func_node: ast.AST) -> int:
             score = 1
 
@@ -223,6 +223,25 @@ class Wave15AModularityInvariantsTests(unittest.TestCase):
             ("admin_pkg/servers_service.py", "validate_server"),
             ("admin_pkg/bundles_service.py", "_extract_bundle_payload"),
             ("registry_pkg/validation.py", "validate_registry_data"),
+            # Wave 23A refactored targets (CC <= 20)
+            ("admin_pkg/health_check_service.py", "run_health_check"),
+            ("admin_pkg/mcp_tester.py", "build_step_hint"),
+            ("admin_pkg/home_service.py", "get_home"),
+            ("admin_pkg/settings_service.py", "update_settings"),
+            ("admin_pkg/api_router.py", "_dispatch_api"),
+            ("bridge_pkg/multiplex_reconcile.py", "reconcile_one_session_locked"),
+            ("doctor_pkg/checks_config.py", "check_bridge_token_alignment"),
+            ("doctor_pkg/checks_config.py", "check_config_parity"),
+            ("doctor_pkg/checks_network.py", "check_tailscale_funnel"),
+            ("registry_pkg/importers.py", "import_mcp_servers"),
+            ("registry_pkg/importers.py", "preflight_server_spec"),
+            ("registry_pkg/cli.py", "main"),
+            ("registry_pkg/validation.py", "_validate_server_entry"),
+            ("registry_pkg/validation.py", "_validate_bundles"),
+            ("common/win_acl.py", "inspect_windows_acl"),
+            ("approve_pkg/target_host.py", "_lookup_pending_record"),
+            ("proxy/security.py", "_valid_authorize_origin"),
+            ("proxy/internal_api.py", "handle_internal"),
         ]
         target_violations = []
         for rel_path, func_name in targets:
@@ -236,10 +255,20 @@ class Wave15AModularityInvariantsTests(unittest.TestCase):
                 score = _mccabe_cc(fn)
                 if score > 20:
                     target_violations.append(f"{rel_path}:{func_name} CC={score}")
+                if rel_path == "admin_pkg/api_router.py" and func_name == "_dispatch_api":
+                    self.assertLessEqual(score, 12, f"_dispatch_api CC={score} must be <= 12")
         self.assertEqual(target_violations, [], f"Target functions exceeded CC <= 20: {target_violations}")
 
         helper_violations = []
-        for rel_path in ("doctor_pkg/service_managers.py", "registry_pkg/validation_helpers.py"):
+        for rel_path in (
+            "doctor_pkg/service_managers.py",
+            "registry_pkg/validation_helpers.py",
+            "bridge_pkg/multiplex_reconcile.py",
+            "admin_pkg/static_assets.py",
+            "admin_pkg/api_router.py",
+            "registry_pkg/cli_parser.py",
+            "common/win_acl_eval.py",
+        ):
             tree = ast.parse((SRC_DIR / rel_path).read_text(encoding="utf-8"), filename=rel_path)
             for fn in ast.walk(tree):
                 if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -248,16 +277,41 @@ class Wave15AModularityInvariantsTests(unittest.TestCase):
                         helper_violations.append(f"{rel_path}:{fn.name} CC={score}")
         self.assertEqual(helper_violations, [], f"Helper module functions exceeded CC <= 20: {helper_violations}")
 
-        package_violations = []
-        for pkg in ("doctor_pkg", "admin_pkg", "registry_pkg"):
-            for py_path in sorted((SRC_DIR / pkg).glob("*.py")):
-                tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
-                for fn in ast.walk(tree):
-                    if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                        score = _mccabe_cc(fn)
-                        if score > 50:
-                            package_violations.append(f"{pkg}/{py_path.name}:{fn.name} CC={score}")
-        self.assertEqual(package_violations, [], f"Package functions exceeded CC <= 50 ceiling: {package_violations}")
+        repo_violations = []
+        for py_path in sorted(SRC_DIR.rglob("*.py")):
+            tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
+            for fn in ast.walk(tree):
+                if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    score = _mccabe_cc(fn)
+                    if score > 24:
+                        rel = py_path.relative_to(SRC_DIR)
+                        repo_violations.append(f"{rel}:{fn.name} CC={score}")
+        self.assertEqual(repo_violations, [], f"Functions under src/ exceeded CC <= 24 ceiling: {repo_violations}")
+
+    def test_wave23a_headroom_and_oauth_typing_guardrails(self):
+        """Wave 23A extracted modules keep strict line headroom and zero OAuth # type: ignore."""
+        line_budgets = [
+            ("bridge_pkg/multiplex_sessions.py", 400),
+            ("bridge_pkg/multiplex_reconcile.py", 400),
+            ("admin_pkg/http_handler.py", 300),
+            ("admin_pkg/static_assets.py", 400),
+            ("admin_pkg/api_router.py", 400),
+        ]
+        for rel_path, budget in line_budgets:
+            lines = len((SRC_DIR / rel_path).read_text(encoding="utf-8").splitlines())
+            self.assertLess(lines, budget, f"src/{rel_path} has {lines} lines (must be < {budget})")
+
+        zero_ignore_files = (
+            "proxy/oauth.py",
+            "proxy/oauth_consent.py",
+            "proxy/internal_api.py",
+            "proxy/store.py",
+            "proxy/oauth_authorize.py",
+            "common/oauth_store.py",
+        )
+        for rel_path in zero_ignore_files:
+            text = (SRC_DIR / rel_path).read_text(encoding="utf-8")
+            self.assertNotIn("# type: ignore", text, f"Unexpected '# type: ignore' in src/{rel_path}")
 
 
 class Wave15ADoctorAndDiagnosticsBoundaryTests(unittest.TestCase):

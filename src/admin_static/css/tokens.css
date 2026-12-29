@@ -20,6 +20,8 @@
   --z-drawer-backdrop: 70;
   --z-drawer: 80;
   --z-toast: 90;
+  --topbar-height: 48px;
+  --sticky-gap: 8px;
   --font-serif: "Cinzel", "Playfair Display", Georgia, "Times New Roman", serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
 }

@@ -285,6 +285,59 @@ async function main() {
     if (process.env.SCREENSHOT_DIR) {
       await page.screenshot({ path: path.join(process.env.SCREENSHOT_DIR, "wave20a-home-pending.png"), fullPage: false });
     }
+    const stickyViewports = [
+      { width: 1280, height: 800, label: "desktop-1280" },
+      { width: 768, height: 1024, label: "tablet-768" },
+      { width: 390, height: 844, label: "mobile-390" },
+    ];
+    for (const vp of stickyViewports) {
+      await page.setViewportSize({ width: vp.width, height: vp.height });
+      await page.waitForTimeout(100);
+      await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+      await page.waitForTimeout(100);
+      const afterScroll = await page.evaluate(() => {
+        const topbar = document.querySelector(".topbar").getBoundingClientRect();
+        const card = document.getElementById("simple-pending-card").getBoundingClientRect();
+        const title = document.querySelector(".simple-pending-title").getBoundingClientRect();
+        return { topbarBottom: topbar.bottom, cardTop: card.top, titleTop: title.top };
+      });
+      assert(
+        afterScroll.cardTop >= afterScroll.topbarBottom - 1,
+        `[${vp.label}] #simple-pending-card overlapped .topbar after scroll: cardTop=${afterScroll.cardTop}, topbarBottom=${afterScroll.topbarBottom}`
+      );
+      assert(
+        afterScroll.titleTop >= afterScroll.topbarBottom - 1,
+        `[${vp.label}] .simple-pending-title overlapped .topbar after scroll: titleTop=${afterScroll.titleTop}, topbarBottom=${afterScroll.topbarBottom}`
+      );
+      await page.evaluate(() => {
+        const card = document.getElementById("simple-pending-card");
+        if (card) card.scrollIntoView({ block: "start", behavior: "auto" });
+      });
+      await page.waitForTimeout(100);
+      const afterJump = await page.evaluate(() => {
+        const topbar = document.querySelector(".topbar").getBoundingClientRect();
+        const card = document.getElementById("simple-pending-card").getBoundingClientRect();
+        const title = document.querySelector(".simple-pending-title").getBoundingClientRect();
+        return { topbarBottom: topbar.bottom, cardTop: card.top, titleTop: title.top };
+      });
+      assert(
+        afterJump.cardTop >= afterJump.topbarBottom - 1,
+        `[${vp.label}] #simple-pending-card overlapped .topbar after approve_pending jump: cardTop=${afterJump.cardTop}, topbarBottom=${afterJump.topbarBottom}`
+      );
+      assert(
+        afterJump.titleTop >= afterJump.topbarBottom - 1,
+        `[${vp.label}] .simple-pending-title overlapped .topbar after approve_pending jump: titleTop=${afterJump.titleTop}, topbarBottom=${afterJump.topbarBottom}`
+      );
+      if (process.env.SCREENSHOT_DIR) {
+        await page.screenshot({
+          path: path.join(process.env.SCREENSHOT_DIR, `wave22b-pending-${vp.label}.png`),
+          fullPage: false,
+        });
+      }
+    }
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await page.waitForTimeout(100);
     const pendingState = await page.evaluate(async () => (await fetch("/api/oauth/state")).json());
     assert(pendingState.pending.length >= 1, "Pending OAuth state missing");
     const requestId = pendingState.pending[0].request_id;

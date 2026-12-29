@@ -6,12 +6,13 @@ from __future__ import annotations
 
 import re
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Optional
 
 from common.oauth_store import (
     is_client_revoked as _is_client_revoked,
     record_client_revoked as _record_client_revoked,
 )
+from common.types import OAuthStoreDict
 
 _CLIENT_ID_RE: re.Pattern[str] = re.compile(r"\Amcp_cli_[A-Za-z0-9_-]{8,64}\Z")
 _RESTORED_CLIENT_NAME: str = "Restored MCP client"
@@ -28,7 +29,7 @@ def _is_confidential_client(cli: Any) -> bool:
     return bool((cli.get("secret") or "").strip()) or cli.get("auth_method") == "client_secret_basic"
 
 
-def evict_idle_clients(data: Dict[str, Any], max_clients: int) -> bool:
+def evict_idle_clients(data: OAuthStoreDict, max_clients: int) -> bool:
     """Evict oldest inactive clients until below max_clients; return False if still full."""
     if len(data["clients"]) < max_clients:
         return True
@@ -57,7 +58,7 @@ def evict_idle_clients(data: Dict[str, Any], max_clients: int) -> bool:
 
 
 def restore_public_client(
-    data: Dict[str, Any],
+    data: OAuthStoreDict,
     client_id: str,
     redirect_uri: str,
     max_clients: int,

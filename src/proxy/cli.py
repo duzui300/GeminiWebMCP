@@ -11,6 +11,7 @@ import sys
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from common.cli import JsonArgumentParser
+from common.env_validation import parse_port_value as _parse_port_value
 from common.envfile import bootstrap_runtime_env as _bootstrap_runtime_env
 
 from . import config as _config, registry_loader as _registry_loader, security as _security
@@ -47,15 +48,12 @@ def build_parser() -> argparse.ArgumentParser:
 
 def _validate_port_envs(errors: List[str], env: Mapping[str, str]) -> None:
     for port_key in ("MCP_PROXY_PORT", "MCP_UPSTREAM_PORT"):
-        raw_port = env.get(port_key, "").strip()
-        if not raw_port:
+        raw_port = env.get(port_key, "")
+        if not str(raw_port).strip():
             continue
-        try:
-            p = int(raw_port)
-            if p < 1 or p > 65535:
-                errors.append(f"{port_key} must be between 1 and 65535, got {p}")
-        except ValueError:
-            errors.append(f"Invalid integer for {port_key}: {raw_port!r}")
+        _, err = _parse_port_value(raw_port)
+        if err:
+            errors.append(f"{port_key}: {err}")
 
 
 def _validate_files(

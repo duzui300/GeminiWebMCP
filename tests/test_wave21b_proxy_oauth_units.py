@@ -497,6 +497,46 @@ class TestOAuthPage(unittest.TestCase):
         self.assertEqual(hdr_map["X-Frame-Options"], "DENY")
         self.assertEqual(handler.wfile.getvalue(), page_trusted)
 
+    def test_consent_page_wrapping_reduced_motion_and_disabled_deny_focus(self) -> None:
+        route_default = routing._McpRoute(
+            server_id="default",
+            resource="https://mcp.example.com/mcp",
+            metadata_url="https://mcp.example.com/.well-known/oauth-protected-resource/mcp",
+            upstream_path="/mcp",
+            scopes=("mcp:read",),
+            is_default=True,
+        )
+        long_client_id = "mcp_cli_" + ("a" * 50)
+        html = oauth_page.render_consent_page(
+            cli_name="LongClient",
+            client_id=long_client_id,
+            redirect_uri="https://untrusted-very-long-redirect-host.example.com/callback",
+            state="st-wrap",
+            norm_scope="mcp:read",
+            challenge="chal-wrap",
+            method="S256",
+            route=route_default,
+            request_id="req-wrap",
+            csrf="csrf-wrap",
+            cookie_val=None,
+            trusted=False,
+            nonce="nonce-wrap",
+        ).decode("utf-8")
+        self.assertNotIn("style=", html)
+        self.assertIn('<style nonce="nonce-wrap">', html)
+        self.assertIn('<script nonce="nonce-wrap">', html)
+        self.assertRegex(html, r"\.consent-lead\s*\{[^}]*overflow-wrap:\s*anywhere;")
+        self.assertRegex(html, r"(?m)^code\s*\{[^}]*overflow-wrap:\s*anywhere;")
+        self.assertRegex(html, r"\.warn-banner\s*\{[^}]*overflow-wrap:\s*anywhere;")
+        self.assertRegex(
+            html,
+            r"@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{\s*\.btn\s*\{\s*transition:\s*none;\s*\}\s*\}",
+        )
+        self.assertRegex(html, r'<a id="deny-btn"[^>]*href="[^"]*error=access_denied[^"]*"')
+        self.assertIn('deny.removeAttribute("href")', html)
+        self.assertIn('deny.setAttribute("tabindex", "-1")', html)
+        self.assertIn("deny.blur()", html)
+
 
 class TestOAuthClients(unittest.TestCase):
     def test_restorable_eviction_and_restore_public_client(self) -> None:

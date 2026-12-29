@@ -58,6 +58,89 @@ export async function loadServers() {
   updateSetupReadinessBanner();
 }
 
+function appendBadgeTag(parent, className, text) {
+  const tag = document.createElement("span");
+  tag.className = className;
+  tag.textContent = text;
+  parent.appendChild(tag);
+}
+
+function buildServerInfoSection(srv) {
+  const info = document.createElement("div");
+  const title = document.createElement("div");
+  title.className = "server-item-title mono";
+  title.textContent = srv.endpoint_path;
+
+  if (srv.is_default) appendBadgeTag(title, "badge-tag", "DEFAULT");
+  if (!srv.enabled) appendBadgeTag(title, "state-pill is-error", "DISABLED");
+  if (srv.host_alias) appendBadgeTag(title, "state-pill", `ALIAS:${srv.host_alias}`);
+  if (srv.session_isolation === "exclusive" || srv.isolation === "exclusive") {
+    appendBadgeTag(title, "state-pill is-busy", "EXCLUSIVE");
+  }
+
+  const sub = document.createElement("div");
+  sub.className = "server-item-sub mono";
+  const parts = [
+    `${srv.command} ${(srv.args || []).join(" ")}`.trim(),
+    `pool=${srv.pool_size}`,
+    `env_keys=${(srv.env_keys || []).length}`,
+  ];
+  if (srv.tool_prefix) parts.push(`prefix=${srv.tool_prefix}`);
+  if ((srv.include_tools || []).length) parts.push(`allow=${srv.include_tools.length}`);
+  if ((srv.exclude_tools || []).length) parts.push(`deny=${srv.exclude_tools.length}`);
+  sub.textContent = parts.join(" · ");
+  info.appendChild(title);
+  info.appendChild(sub);
+
+  const disabledNotice = srv.warning || (srv.enabled === false ? "Disabled — clients cannot connect until this server is enabled." : "");
+  if (disabledNotice) {
+    const warnEl = document.createElement("div");
+    warnEl.className = "server-disabled-warning mono";
+    warnEl.setAttribute("role", "status");
+    warnEl.textContent = disabledNotice;
+    info.appendChild(warnEl);
+  }
+  return info;
+}
+
+function buildServerActionsSection(srv, enabledCount, data) {
+  const actions = document.createElement("div");
+  actions.className = "action-row";
+
+  const makeBtn = (cls, text, onClick) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = cls;
+    btn.textContent = text;
+    btn.addEventListener("click", () => onClick(btn));
+    return btn;
+  };
+
+  const connectBtn = makeBtn("btn btn-brass-outline-sm mono", "Connect", (btn) => openConnectDrawer(srv.id, btn));
+  connectBtn.dataset.connectServer = srv.id;
+
+  const copyBtn = makeBtn("btn btn-outline-sm mono", "Copy URL", () => {
+    const urlToCopy = getPrimaryEndpointUrl(srv);
+    if (srv.enabled === false) {
+      copyTextWithToast(urlToCopy, "", {
+        onSuccess: () => showToast(`Copied URL for disabled server ${srv.id} — enable it before connecting`, true),
+      });
+    } else {
+      copyTextWithToast(urlToCopy);
+    }
+    if (enabledCount >= 2 && isSharedHostUrl(srv, urlToCopy)) {
+      showGeminiConflictWarning(srv.id, data);
+    }
+  });
+  copyBtn.dataset.copyServer = srv.id;
+
+  actions.appendChild(connectBtn);
+  actions.appendChild(copyBtn);
+  actions.appendChild(makeBtn("btn btn-outline-sm mono", "Edit", () => populateServerForm(srv)));
+  actions.appendChild(makeBtn("btn btn-eclipse-sm mono", "Delete", (btn) => deleteServer(srv.id, btn)));
+  return actions;
+}
+
 export function renderServersList(data) {
   const list = $("servers-list");
   list.textContent = "";
@@ -76,109 +159,8 @@ export function renderServersList(data) {
   servers.forEach((srv) => {
     const item = document.createElement("div");
     item.className = "server-item";
-
-    const info = document.createElement("div");
-    const title = document.createElement("div");
-    title.className = "server-item-title mono";
-    title.textContent = srv.endpoint_path;
-
-    if (srv.is_default) {
-      const tag = document.createElement("span");
-      tag.className = "badge-tag";
-      tag.textContent = "DEFAULT";
-      title.appendChild(tag);
-    }
-    if (!srv.enabled) {
-      const tag = document.createElement("span");
-      tag.className = "state-pill is-error";
-      tag.textContent = "DISABLED";
-      title.appendChild(tag);
-    }
-    if (srv.host_alias) {
-      const tag = document.createElement("span");
-      tag.className = "state-pill";
-      tag.textContent = `ALIAS:${srv.host_alias}`;
-      title.appendChild(tag);
-    }
-    if (srv.session_isolation === "exclusive" || srv.isolation === "exclusive") {
-      const tag = document.createElement("span");
-      tag.className = "state-pill is-busy";
-      tag.textContent = "EXCLUSIVE";
-      title.appendChild(tag);
-    }
-
-    const sub = document.createElement("div");
-    sub.className = "server-item-sub mono";
-    const envCount = (srv.env_keys || []).length;
-    const parts = [
-      `${srv.command} ${(srv.args || []).join(" ")}`.trim(),
-      `pool=${srv.pool_size}`,
-      `env_keys=${envCount}`,
-    ];
-    if (srv.tool_prefix) parts.push(`prefix=${srv.tool_prefix}`);
-    if ((srv.include_tools || []).length) parts.push(`allow=${srv.include_tools.length}`);
-    if ((srv.exclude_tools || []).length) parts.push(`deny=${srv.exclude_tools.length}`);
-    sub.textContent = parts.join(" · ");
-    info.appendChild(title);
-    info.appendChild(sub);
-
-    const disabledNotice = srv.warning || (srv.enabled === false ? "Disabled — clients cannot connect until this server is enabled." : "");
-    if (disabledNotice) {
-      const warnEl = document.createElement("div");
-      warnEl.className = "server-disabled-warning mono";
-      warnEl.setAttribute("role", "status");
-      warnEl.textContent = disabledNotice;
-      info.appendChild(warnEl);
-    }
-
-    const actions = document.createElement("div");
-    actions.className = "action-row";
-
-    const connectBtn = document.createElement("button");
-    connectBtn.type = "button";
-    connectBtn.className = "btn btn-brass-outline-sm mono";
-    connectBtn.textContent = "Connect";
-    connectBtn.dataset.connectServer = srv.id;
-    connectBtn.addEventListener("click", () => openConnectDrawer(srv.id, connectBtn));
-
-    const copyBtn = document.createElement("button");
-    copyBtn.type = "button";
-    copyBtn.className = "btn btn-outline-sm mono";
-    copyBtn.textContent = "Copy URL";
-    copyBtn.dataset.copyServer = srv.id;
-    copyBtn.addEventListener("click", () => {
-      const urlToCopy = getPrimaryEndpointUrl(srv);
-      if (srv.enabled === false) {
-        copyTextWithToast(urlToCopy, "", {
-          onSuccess: () => showToast(`Copied URL for disabled server ${srv.id} — enable it before connecting`, true),
-        });
-      } else {
-        copyTextWithToast(urlToCopy);
-      }
-      if (enabledCount >= 2 && isSharedHostUrl(srv, urlToCopy)) {
-        showGeminiConflictWarning(srv.id, data);
-      }
-    });
-
-    const editBtn = document.createElement("button");
-    editBtn.type = "button";
-    editBtn.className = "btn btn-outline-sm mono";
-    editBtn.textContent = "Edit";
-    editBtn.addEventListener("click", () => populateServerForm(srv));
-
-    const delBtn = document.createElement("button");
-    delBtn.type = "button";
-    delBtn.className = "btn btn-eclipse-sm mono";
-    delBtn.textContent = "Delete";
-    delBtn.addEventListener("click", () => deleteServer(srv.id, delBtn));
-
-    actions.appendChild(connectBtn);
-    actions.appendChild(copyBtn);
-    actions.appendChild(editBtn);
-    actions.appendChild(delBtn);
-
-    item.appendChild(info);
-    item.appendChild(actions);
+    item.appendChild(buildServerInfoSection(srv));
+    item.appendChild(buildServerActionsSection(srv, enabledCount, data));
     list.appendChild(item);
   });
 }
@@ -365,8 +347,15 @@ export async function reloadBridgeManual() {
   await loadOverview();
 }
 
+function handleSettingsUpdated() {
+  void Promise.all([loadServers(), loadOverview()]);
+}
+
 export function initServersListeners() {
   initImportListeners();
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("astrolabe:settings-updated", handleSettingsUpdated);
+  }
 
   const idInput = $("srv-id");
   if (idInput) {

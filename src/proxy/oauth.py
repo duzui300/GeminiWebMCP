@@ -12,7 +12,7 @@ import urllib.parse
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 from common.net import ct_eq as _ct_eq
-from common.types import ProxyHandlerProtocol
+from common.types import OAuthStoreDict, OAuthTokenRecord, ProxyHandlerProtocol
 
 from . import config, origin as origin_mod, routing, runtime_state, security, store, target_binding
 from .oauth_authorize import handle_authorize_form
@@ -93,7 +93,7 @@ def handle_dcr(
     with oauth_store.lock, oauth_store.file_lock():
         data = oauth_store.load()
         store._purge_expired(data)
-        if not _evict_idle_clients(data, max_clients):  # type: ignore[arg-type]
+        if not _evict_idle_clients(data, max_clients):
             limit_retry = max(1, min(60, cfg.dcr_window))
             return security._send_json(
                 handler, 429, {
@@ -171,7 +171,7 @@ def authenticate_client(
 
 
 def issue_access_token(
-    data: Dict[str, Any],
+    data: OAuthStoreDict,
     client_id: str,
     scope: str,
     resource: Optional[str] = None,
@@ -198,7 +198,7 @@ def issue_access_token(
     at = new_id("mcp_at", 32)
     now = time.time()
     access_ttl = active.access_ttl
-    rec: Dict[str, Any] = {
+    rec: OAuthTokenRecord = {
         "client_id": client_id,
         "scope": scope,
         "resource": canon_resource,
@@ -211,7 +211,7 @@ def issue_access_token(
 
 
 def issue_refresh_token(
-    data: Dict[str, Any],
+    data: OAuthStoreDict,
     client_id: str,
     scope: str,
     resource: Optional[str] = None,
@@ -237,7 +237,7 @@ def issue_refresh_token(
     new_id = config.resolve_attr("_new_id", store._new_id)
     rt = new_id("mcp_rt", 32)
     refresh_ttl = active.refresh_ttl
-    rec: Dict[str, Any] = {
+    rec: OAuthTokenRecord = {
         "client_id": client_id,
         "scope": scope,
         "resource": canon_resource,
@@ -298,7 +298,7 @@ def handle_token(
     return security._send_json(handler, 400, {"error": "unsupported_grant_type"})
 
 
-def _scrub_pending_code(data: Dict[str, Any], code: str) -> None:
+def _scrub_pending_code(data: OAuthStoreDict, code: str) -> None:
     """Clear plaintext authorization code from any matching pending record once consumed."""
     for rec in data.get("pending", {}).values():
         if not isinstance(rec, dict):
@@ -356,15 +356,15 @@ def handle_grant_code(
                     pkce_ok = False
             if not pkce_ok:
                 del data["codes"][code]
-                _scrub_pending_code(data, code)  # type: ignore[arg-type]
+                _scrub_pending_code(data, code)
                 oauth_store.save(data)
                 return security._send_json(handler, 400, {"error": "invalid_grant"})
         del data["codes"][code]
-        _scrub_pending_code(data, code)  # type: ignore[arg-type]
+        _scrub_pending_code(data, code)
         scope = rec.get("scope", " ".join(config.SCOPES))
         binding = target_binding.target_binding_from_record(rec) or target_binding.target_binding_from_route(target_route)
-        at = issue_access_token(data, cid, scope, resource=bound_resource, target=binding, cfg=cfg)  # type: ignore[arg-type]
-        rt = issue_refresh_token(data, cid, scope, resource=bound_resource, target=binding, cfg=cfg)  # type: ignore[arg-type]
+        at = issue_access_token(data, cid, scope, resource=bound_resource, target=binding, cfg=cfg)
+        rt = issue_refresh_token(data, cid, scope, resource=bound_resource, target=binding, cfg=cfg)
         oauth_store.save(data)
     return security._send_json(handler, 200, {
         "access_token": at, "token_type": "Bearer",
@@ -421,10 +421,10 @@ def handle_grant_refresh(
                 return security._send_json(handler, 400, {"error": "invalid_scope"})
             scope = " ".join(preserved)
         binding = target_binding.target_binding_from_record(rec) or target_binding.target_binding_from_route(target_route)
-        at = issue_access_token(data, cid, scope, resource=bound_resource, target=binding, cfg=cfg)  # type: ignore[arg-type]
+        at = issue_access_token(data, cid, scope, resource=bound_resource, target=binding, cfg=cfg)
         if cfg.refresh_rotate:
             del data["refresh"][rt]
-            rt = issue_refresh_token(data, cid, scope, resource=bound_resource, target=binding, cfg=cfg)  # type: ignore[arg-type]
+            rt = issue_refresh_token(data, cid, scope, resource=bound_resource, target=binding, cfg=cfg)
         oauth_store.save(data)
     return security._send_json(handler, 200, {
         "access_token": at,

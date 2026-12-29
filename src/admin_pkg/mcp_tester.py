@@ -115,6 +115,120 @@ def build_target_headers(
     return (proxy_port, base_headers), None
 
 
+def _extract_structured_hint(parsed_resp: Any) -> Optional[str]:
+    if not isinstance(parsed_resp, dict):
+        return None
+    rpc_err = parsed_resp.get("error")
+    if isinstance(rpc_err, dict):
+        err_data = rpc_err.get("data")
+        if isinstance(err_data, dict):
+            candidate = err_data.get("hint")
+            if isinstance(candidate, str) and candidate.strip():
+                return candidate.strip()
+    candidate = parsed_resp.get("hint")
+    if isinstance(candidate, str) and candidate.strip():
+        return candidate.strip()
+    return None
+
+
+def _transport_error_hint(err_msg: str, target_label: str, start_cmd: str, step_name: str) -> str:
+    low = err_msg.lower()
+    if any(tok in low for tok in ("timed out", "timeout")):
+        return (
+            f"Timed out waiting for {target_label} during {step_name}. "
+            "The MCP stdio worker may be downloading packages or hung — check Workers & Wire Log (Bridge) for stderr output."
+        )
+    if any(tok in low for tok in ("refused", "errno 111", "errno 61", "10061", "unreachable", "reset")):
+        return (
+            f"{target_label} is unreachable. Start it with `{start_cmd}` or open the "
+            "Readiness & Doctor tab to verify local service health."
+        )
+    return (
+        f"Transport error talking to {target_label} ({step_name}). "
+        "Verify the service is running and inspect Workers & Wire Log."
+    )
+
+
+def _http_status_hint(
+    status: Optional[int], target: str, target_label: str, mcp_path: str
+) -> Optional[str]:
+    if status in (401, 403):
+        if target == "proxy":
+            return (
+                f"Authentication rejected (HTTP {status}) by {target_label}. "
+                "Verify `master_bearer` matches the running proxy or re-run Readiness & Doctor."
+            )
+        return (
+            f"Bridge authentication rejected (HTTP {status}). "
+            "Verify `bridge_token` parity between Bridge and Admin (check Readiness & Doctor)."
+        )
+    if status == 404:
+        return (
+            f"Endpoint `{mcp_path}` was not found (HTTP 404). "
+            "Confirm the server ID exists and is enabled in MCP Servers, then click Reload Bridge."
+        )
+    if status in (502, 503, 504):
+        return (
+            f"Upstream worker unavailable (HTTP {status}) on `{mcp_path}`. "
+            "The worker may have faulted or hit exclusive pool contention — check Workers & Wire Log (Bridge · ERROR)."
+        )
+    return None
+
+
+def _jsonrpc_or_payload_hint(
+    parsed_resp: Any, status: Optional[int], target_label: str, step_name: str
+) -> str:
+    if isinstance(parsed_resp, dict) and isinstance(parsed_resp.get("error"), dict):
+        rpc_err = parsed_resp["error"]
+        code = rpc_err.get("code")
+        msg = str(rpc_err.get("message") or "").strip()
+        if code == -32602:
+            return (
+                "JSON-RPC Invalid Params (-32602). Check required fields and value types in the tool's "
+                "Input Schema above, or click Reset Template."
+            )
+        if code == -32601:
+            return (
+                "JSON-RPC Method/Tool Not Found (-32601). Re-run Smoke Test to refresh discovered tools "
+                "and verify include/exclude tool filters in MCP Servers."
+            )
+        if msg:
+            return (
+                f"MCP server returned JSON-RPC error ({code}): {msg[:160]}. "
+                "Inspect the Response tab and Bridge Wire Log for worker details."
+            )
+        return (
+            f"MCP server returned JSON-RPC error ({code}) during {step_name}. "
+            "Check Bridge Wire Log for worker stderr."
+        )
+    if status is not None and not (200 <= status < 300):
+        return (
+            f"Unexpected HTTP {status} from {target_label} during {step_name}. "
+            "Inspect Headers/Response and check Workers & Wire Log."
+        )
+    if parsed_resp is None:
+        return (
+            f"Empty HTTP {status} response from {target_label} during {step_name}. "
+            "Expected a JSON-RPC result object."
+        )
+    if not isinstance(parsed_resp, dict):
+        return (
+            f"Non-JSON HTTP {status} response from {target_label} during {step_name}. "
+            "Verify the endpoint points to an MCP Streamable HTTP server."
+        )
+    if isinstance(parsed_resp.get("result"), dict) and parsed_resp["result"].get("isError") is True:
+        return (
+            f"MCP tool returned an execution error (isError: true) during {step_name}. "
+            "Inspect the Response tab for tool error details."
+        )
+    if "error" in parsed_resp:
+        return (
+            f"MCP server returned an error payload during {step_name}. "
+            "Inspect the Response tab and Bridge Wire Log."
+        )
+    return f"Invalid JSON-RPC response from {target_label} during {step_name}: missing 'result' object."
+
+
 def build_step_hint(
     *,
     step_name: str,
@@ -127,117 +241,19 @@ def build_step_hint(
     known_secrets: Sequence[str],
 ) -> Optional[str]:
     """Return a concise, redacted recovery hint for a failed MCP lifecycle step."""
-    structured_hint: Optional[str] = None
-    if isinstance(parsed_resp, dict):
-        rpc_err = parsed_resp.get("error")
-        if isinstance(rpc_err, dict):
-            err_data = rpc_err.get("data")
-            if isinstance(err_data, dict):
-                candidate = err_data.get("hint")
-                if isinstance(candidate, str) and candidate.strip():
-                    structured_hint = candidate.strip()
-        if structured_hint is None:
-            candidate = parsed_resp.get("hint")
-            if isinstance(candidate, str) and candidate.strip():
-                structured_hint = candidate.strip()
+    structured_hint = _extract_structured_hint(parsed_resp)
     if structured_hint:
         return redact_text(structured_hint, extra_secrets=known_secrets)
 
     target_label = f"Local Proxy :{target_port}" if target == "proxy" else f"Local Bridge :{target_port}"
     start_cmd = "python3 src/server.py" if target == "proxy" else "python3 src/bridge.py"
 
-    raw_hint: Optional[str] = None
     if err_msg:
-        low = err_msg.lower()
-        if any(tok in low for tok in ("timed out", "timeout")):
-            raw_hint = (
-                f"Timed out waiting for {target_label} during {step_name}. "
-                "The MCP stdio worker may be downloading packages or hung — check Workers & Wire Log (Bridge) for stderr output."
-            )
-        elif any(tok in low for tok in ("refused", "errno 111", "errno 61", "10061", "unreachable", "reset")):
-            raw_hint = (
-                f"{target_label} is unreachable. Start it with `{start_cmd}` or open the "
-                "Readiness & Doctor tab to verify local service health."
-            )
-        else:
-            raw_hint = (
-                f"Transport error talking to {target_label} ({step_name}). "
-                "Verify the service is running and inspect Workers & Wire Log."
-            )
-    elif status in (401, 403):
-        if target == "proxy":
-            raw_hint = (
-                f"Authentication rejected (HTTP {status}) by {target_label}. "
-                "Verify `master_bearer` matches the running proxy or re-run Readiness & Doctor."
-            )
-        else:
-            raw_hint = (
-                f"Bridge authentication rejected (HTTP {status}). "
-                "Verify `bridge_token` parity between Bridge and Admin (check Readiness & Doctor)."
-            )
-    elif status == 404:
-        raw_hint = (
-            f"Endpoint `{mcp_path}` was not found (HTTP 404). "
-            "Confirm the server ID exists and is enabled in MCP Servers, then click Reload Bridge."
-        )
-    elif status in (502, 503, 504):
-        raw_hint = (
-            f"Upstream worker unavailable (HTTP {status}) on `{mcp_path}`. "
-            "The worker may have faulted or hit exclusive pool contention — check Workers & Wire Log (Bridge · ERROR)."
-        )
-    elif isinstance(parsed_resp, dict) and isinstance(parsed_resp.get("error"), dict):
-        rpc_err = parsed_resp["error"]
-        code = rpc_err.get("code")
-        msg = str(rpc_err.get("message") or "").strip()
-        if code == -32602:
-            raw_hint = (
-                "JSON-RPC Invalid Params (-32602). Check required fields and value types in the tool's "
-                "Input Schema above, or click Reset Template."
-            )
-        elif code == -32601:
-            raw_hint = (
-                "JSON-RPC Method/Tool Not Found (-32601). Re-run Smoke Test to refresh discovered tools "
-                "and verify include/exclude tool filters in MCP Servers."
-            )
-        elif msg:
-            raw_hint = (
-                f"MCP server returned JSON-RPC error ({code}): {msg[:160]}. "
-                "Inspect the Response tab and Bridge Wire Log for worker details."
-            )
-        else:
-            raw_hint = (
-                f"MCP server returned JSON-RPC error ({code}) during {step_name}. "
-                "Check Bridge Wire Log for worker stderr."
-            )
-    elif status is not None and not (200 <= status < 300):
-        raw_hint = (
-            f"Unexpected HTTP {status} from {target_label} during {step_name}. "
-            "Inspect Headers/Response and check Workers & Wire Log."
-        )
-    elif parsed_resp is None:
-        raw_hint = (
-            f"Empty HTTP {status} response from {target_label} during {step_name}. "
-            "Expected a JSON-RPC result object."
-        )
-    elif not isinstance(parsed_resp, dict):
-        raw_hint = (
-            f"Non-JSON HTTP {status} response from {target_label} during {step_name}. "
-            "Verify the endpoint points to an MCP Streamable HTTP server."
-        )
-    elif isinstance(parsed_resp.get("result"), dict) and parsed_resp["result"].get("isError") is True:
-        raw_hint = (
-            f"MCP tool returned an execution error (isError: true) during {step_name}. "
-            "Inspect the Response tab for tool error details."
-        )
-    elif "error" in parsed_resp:
-        raw_hint = (
-            f"MCP server returned an error payload during {step_name}. "
-            "Inspect the Response tab and Bridge Wire Log."
-        )
+        raw_hint: Optional[str] = _transport_error_hint(err_msg, target_label, start_cmd, step_name)
     else:
-        raw_hint = (
-            f"Invalid JSON-RPC response from {target_label} during {step_name}: missing 'result' object."
-        )
+        raw_hint = _http_status_hint(status, target, target_label, mcp_path)
+        if raw_hint is None:
+            raw_hint = _jsonrpc_or_payload_hint(parsed_resp, status, target_label, step_name)
 
     if not raw_hint:
         return None

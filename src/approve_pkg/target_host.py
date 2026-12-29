@@ -31,6 +31,50 @@ def _validate_target_host(raw: str) -> str:
     return norm
 
 
+def _pending_record_matches(
+    rec: Mapping[str, object],
+    *,
+    client_id: str,
+    redirect_uri: str,
+    state: str,
+    challenge: str,
+) -> bool:
+    if rec.get("status", "pending") != "pending":
+        return False
+    if rec.get("client_id") != client_id or rec.get("redirect_uri") != redirect_uri:
+        return False
+    if state and (rec.get("state") or "") != state:
+        return False
+    if challenge and (rec.get("code_challenge") or "") != challenge:
+        return False
+    return True
+
+
+def _extract_pending_host(rec: Mapping[str, object]) -> str:
+    cand_host = str(rec.get("origin_host") or "").strip()
+    if cand_host:
+        return cand_host
+    rec_res = str(rec.get("resource") or "").strip()
+    if not rec_res:
+        return ""
+    try:
+        return str(urllib.parse.urlsplit(rec_res).hostname or "").strip()
+    except ValueError:
+        return ""
+
+
+def _parse_created_at(rec: Mapping[str, object]) -> float:
+    raw = rec.get("created_at")
+    if isinstance(raw, (int, float)):
+        return float(raw)
+    if isinstance(raw, str):
+        try:
+            return float(raw)
+        except ValueError:
+            return 0.0
+    return 0.0
+
+
 def _lookup_pending_record(
     conf_dir: str,
     params: Mapping[str, str],
@@ -44,9 +88,7 @@ def _lookup_pending_record(
             data = read_store_file_locked(store_path)
     except (FileNotFoundError, OSError, ValueError):
         return None, None
-    if not isinstance(data, dict):
-        return None, None
-    pending = data.get("pending")
+    pending = data.get("pending") if isinstance(data, dict) else None
     if not isinstance(pending, dict):
         return None, None
     client_id = params.get("client_id", "")
@@ -59,30 +101,19 @@ def _lookup_pending_record(
     for req_id, rec in pending.items():
         if not isinstance(rec, dict):
             continue
-        if rec.get("status", "pending") != "pending":
+        if not _pending_record_matches(
+            rec,
+            client_id=client_id,
+            redirect_uri=redirect_uri,
+            state=state,
+            challenge=challenge,
+        ):
             continue
-        if rec.get("client_id") != client_id or rec.get("redirect_uri") != redirect_uri:
-            continue
-        if state and (rec.get("state") or "") != state:
-            continue
-        if challenge and (rec.get("code_challenge") or "") != challenge:
-            continue
-        cand_host = str(rec.get("origin_host") or "").strip()
-        if not cand_host:
-            rec_res = str(rec.get("resource") or "").strip()
-            if rec_res:
-                try:
-                    cand_host = str(urllib.parse.urlsplit(rec_res).hostname or "").strip()
-                except ValueError:
-                    cand_host = ""
-        try:
-            ts = float(rec.get("created_at") or 0.0)
-        except (TypeError, ValueError):
-            ts = 0.0
+        ts = _parse_created_at(rec)
         if ts >= best_ts:
             best_ts = ts
             best_req_id = str(req_id).strip() or None
-            best_host = cand_host or None
+            best_host = _extract_pending_host(rec) or None
     validated_host: Optional[str] = None
     if best_host:
         try:

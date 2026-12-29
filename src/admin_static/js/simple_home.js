@@ -1,6 +1,7 @@
 import { state, $, setState } from "./state.js";
-import { clearNode, makeEl, setHidden, setText, setDotClass } from "./simple_dom.js";
+import { makeEl, setHidden, setText, setDotClass } from "./simple_dom.js";
 import { syncAstrolabeUnifiedStatus } from "./astrolabe.js";
+import { reconcileKeyedRows } from "./ui_helpers.js";
 import {
   statusMeta,
   formatSecondsLeft,
@@ -47,52 +48,88 @@ export function renderSimpleConnect(home) {
   }
 }
 
+function buildPendingItem(req) {
+  const requestId = String(req.request_id || "");
+  const item = makeEl("article", "simple-pending-item");
+  item.dataset.requestId = requestId;
+  const body = makeEl("div", "simple-pending-body");
+  const clientEl = makeEl("div", "simple-pending-client");
+  clientEl.dataset.role = "client";
+  const metaEl = makeEl("div", "simple-pending-meta mono");
+  metaEl.dataset.role = "meta";
+  body.appendChild(clientEl);
+  body.appendChild(metaEl);
+
+  const actions = makeEl("div", "simple-pending-actions");
+  const approve = makeEl("button", "btn btn-brass ceremonial", "Approve connection");
+  approve.type = "button";
+  approve.dataset.simplePendingAction = "approve";
+  approve.dataset.requestId = requestId;
+  const deny = makeEl("button", "btn btn-outline-sm mono", "Deny");
+  deny.type = "button";
+  deny.dataset.simplePendingAction = "deny";
+  deny.dataset.requestId = requestId;
+  actions.appendChild(approve);
+  actions.appendChild(deny);
+
+  item.appendChild(body);
+  item.appendChild(actions);
+  return item;
+}
+
+function updatePendingItem(item, req, busy) {
+  const requestId = String(req.request_id || "");
+  item.dataset.requestId = requestId;
+  const clientEl = item.querySelector('[data-role="client"]');
+  const clientLabel = pendingClientLabel(req);
+  if (clientEl && clientEl.textContent !== clientLabel) {
+    clientEl.textContent = clientLabel;
+  }
+  const redirectHost = extractRedirectHost(req && req.redirect_uri);
+  const trustLabel = req && req.redirect_host_trusted === false ? "Unverified redirect host" : "Trusted redirect host";
+  const meta = [
+    `Resource ${pendingResourceLabel(req)}`,
+    `Scope ${pendingScopeLabel(req)}`,
+    redirectHost ? `Redirect ${redirectHost} (${trustLabel})` : trustLabel,
+  ];
+  if (req && req.expires_at) {
+    const left = formatSecondsLeft(req.expires_at);
+    if (left) meta.push(`Expires in ${left}`);
+  }
+  const metaText = meta.join(" · ");
+  const metaEl = item.querySelector('[data-role="meta"]');
+  if (metaEl && metaEl.textContent !== metaText) {
+    metaEl.textContent = metaText;
+  }
+  const approve = item.querySelector('[data-simple-pending-action="approve"]');
+  if (approve) {
+    approve.dataset.requestId = requestId;
+    approve.disabled = busy;
+  }
+  const deny = item.querySelector('[data-simple-pending-action="deny"]');
+  if (deny) {
+    deny.dataset.requestId = requestId;
+    deny.disabled = busy;
+  }
+}
+
 export function renderSimplePending(pendingList) {
   const card = $("simple-pending-card");
   const listEl = $("simple-pending-list");
   if (!card || !listEl) return;
   const pending = Array.isArray(pendingList) ? pendingList : [];
-  setText("simple-pending-count", String(pending.length));
-  clearNode(listEl);
-  if (pending.length === 0) {
+  const validPending = pending.filter((req) => Boolean(req && req.request_id));
+  setText("simple-pending-count", String(validPending.length));
+  if (validPending.length === 0) {
+    reconcileKeyedRows(listEl, []);
     setHidden(card, true);
     return;
   }
   const busy = Boolean(state.simplePendingBusy);
-  pending.forEach((req) => {
-    const requestId = String(req && req.request_id ? req.request_id : "");
-    if (!requestId) return;
-    const item = makeEl("article", "simple-pending-item");
-    const body = makeEl("div", "simple-pending-body");
-    body.appendChild(makeEl("div", "simple-pending-client", pendingClientLabel(req)));
-    const redirectHost = extractRedirectHost(req && req.redirect_uri);
-    const trustLabel = req && req.redirect_host_trusted === false ? "Unverified redirect host" : "Trusted redirect host";
-    const meta = [
-      `Resource ${pendingResourceLabel(req)}`,
-      `Scope ${pendingScopeLabel(req)}`,
-      redirectHost ? `Redirect ${redirectHost} (${trustLabel})` : trustLabel,
-    ];
-    if (req && req.expires_at) {
-      const left = formatSecondsLeft(req.expires_at);
-      if (left) meta.push(`Expires in ${left}`);
-    }
-    body.appendChild(makeEl("div", "simple-pending-meta mono", meta.join(" · ")));
-    const actions = makeEl("div", "simple-pending-actions");
-    const approve = makeEl("button", "btn btn-brass ceremonial", "Approve connection");
-    approve.type = "button";
-    approve.dataset.simplePendingAction = "approve";
-    approve.dataset.requestId = requestId;
-    approve.disabled = busy;
-    const deny = makeEl("button", "btn btn-outline-sm mono", "Deny");
-    deny.type = "button";
-    deny.dataset.simplePendingAction = "deny";
-    deny.dataset.requestId = requestId;
-    deny.disabled = busy;
-    actions.appendChild(approve);
-    actions.appendChild(deny);
-    item.appendChild(body);
-    item.appendChild(actions);
-    listEl.appendChild(item);
+  reconcileKeyedRows(listEl, validPending, {
+    getKey: (req) => String(req.request_id),
+    createRow: buildPendingItem,
+    updateRow: (item, req) => updatePendingItem(item, req, busy),
   });
   setHidden(card, false);
 }

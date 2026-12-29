@@ -1,0 +1,232 @@
+/* Astrolabe Admin — Readiness & Diagnostics */
+
+/* ---- Wave 8C: Readiness & Doctor Tab ---- */
+.pill-count.is-eclipse {
+  background: var(--eclipse-fill);
+  color: #FFFFFF;
+}
+
+.diag-summary-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 16px;
+  background: var(--bg-basalt);
+  border: 1px solid var(--brass-dim);
+  margin-bottom: 16px;
+}
+
+.diag-summary-left,
+.diag-summary-right {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 14px;
+}
+
+.diag-overall-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.diag-overall-label {
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: 0.14em;
+}
+
+.diag-divider {
+  width: 1px;
+  height: 16px;
+  background: var(--border-hairline);
+}
+
+.diag-counts {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 11px;
+}
+
+.diag-count-pass {
+  color: var(--text-starlight);
+}
+
+.diag-count-warn {
+  color: var(--brass-gold);
+}
+
+.diag-count-fail {
+  color: var(--eclipse-text);
+}
+
+.diag-count-skip {
+  color: var(--text-slate);
+}
+
+.diag-context-warnings {
+  background: var(--bg-basalt);
+  border: 1px solid var(--brass-dim);
+  border-left: 3px solid var(--brass-gold);
+  padding: 10px 14px;
+  margin-bottom: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--brass-bright);
+}
+
+.diag-groups-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.diag-group-card {
+  background: var(--bg-basalt);
+  border: 1px solid var(--border-hairline);
+}
+
+.diag-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  background: var(--bg-terminal);
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+.diag-group-stat {
+  font-size: 11px;
+}
+
+.diag-check-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.diag-check-row {
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border-hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.diag-check-row:last-child {
+  border-bottom: 0;
+}
+
+.diag-check-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.diag-check-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.diag-check-name {
+  color: var(--text-starlight);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.diag-check-row.is-skip .diag-check-name {
+  color: var(--text-slate);
+}
+
+.diag-check-msg {
+  font-size: 11px;
+  text-align: right;
+  word-break: break-word;
+}
+
+.diag-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 44px;
+  padding: 2px 7px;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-obsidian);
+  color: var(--text-starlight);
+}
+
+.diag-pill-pass {
+  border-color: var(--brass-dim);
+  color: var(--text-starlight);
+}
+
+.diag-pill-warn {
+  background: var(--brass-gold);
+  border-color: var(--brass-gold);
+  color: var(--bg-obsidian);
+}
+
+.diag-pill-fail {
+  background: var(--eclipse-fill);
+  border-color: var(--eclipse-fill);
+  color: #FFFFFF;
+}
+
+.diag-pill-skip {
+  color: var(--text-slate);
+}
+
+.diag-remediation-box {
+  margin-left: 54px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 10px;
+  background: var(--bg-obsidian);
+  border: 1px solid var(--border-hairline);
+}
+
+.diag-remediation-text {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  color: var(--text-slate);
+  font-size: 11px;
+  word-break: break-word;
+}
+
+.diag-copy-btn {
+  flex-shrink: 0;
+}
+
+.diag-remediation-prose {
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--text-starlight);
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.diag-remediation-prose code {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--brass-bright);
+  background: rgba(212, 175, 55, 0.08);
+  border: 1px solid rgba(212, 175, 55, 0.25);
+  padding: 1px 4px;
+}

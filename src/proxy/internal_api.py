@@ -8,7 +8,7 @@ import json
 import os
 import time
 import urllib.parse
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from common.envfile import bootstrap_runtime_env
 from common.oauth_store import (
@@ -16,9 +16,45 @@ from common.oauth_store import (
     revoke_client_in_store,
     revoke_token_by_id_in_store,
 )
-from common.types import ProxyHandlerProtocol
+from common.types import OAuthStoreDict, ProxyHandlerProtocol
 
 from . import config, oauth_approval, routing, runtime_state, security, store, target_binding
+
+
+def _dispatch_internal_oauth(
+    handler: ProxyHandlerProtocol,
+    parts: List[str],
+) -> bool:
+    """Dispatch /internal/oauth/* routes; return True if matched."""
+    if parts == ["internal", "oauth", "state"]:
+        if handler.command != "GET":
+            security._send_json(handler, 405, {"error": "method_not_allowed"})
+        else:
+            handle_internal_oauth_state(handler)
+        return True
+    if parts == ["internal", "oauth", "tokens", "revoke"]:
+        if handler.command != "POST":
+            security._send_json(handler, 405, {"error": "method_not_allowed"})
+        else:
+            handle_internal_oauth_tokens_revoke(handler)
+        return True
+    if len(parts) != 5 or parts[1] != "oauth":
+        return False
+    if parts[0] == "internal" and parts[2] == "pending" and parts[4] in ("approve", "deny"):
+        if handler.command != "POST":
+            security._send_json(handler, 405, {"error": "method_not_allowed"})
+        elif parts[4] == "approve":
+            handle_internal_oauth_pending_approve(handler, parts[3])
+        else:
+            handle_internal_oauth_pending_deny(handler, parts[3])
+        return True
+    if parts[0] == "internal" and parts[2] == "clients" and parts[4] == "revoke":
+        if handler.command != "POST":
+            security._send_json(handler, 405, {"error": "method_not_allowed"})
+        else:
+            handle_internal_oauth_client_revoke(handler, parts[3])
+        return True
+    return False
 
 
 def handle_internal(handler: ProxyHandlerProtocol, parsed: urllib.parse.ParseResult) -> None:
@@ -35,36 +71,8 @@ def handle_internal(handler: ProxyHandlerProtocol, parsed: urllib.parse.ParseRes
         if handler.command != "GET":
             return security._send_json(handler, 405, {"error": "method_not_allowed"})
         return handle_internal_logs(handler, parsed)
-    if parts == ["internal", "oauth", "state"]:
-        if handler.command != "GET":
-            return security._send_json(handler, 405, {"error": "method_not_allowed"})
-        return handle_internal_oauth_state(handler)
-    if (
-        len(parts) == 5
-        and parts[0] == "internal"
-        and parts[1] == "oauth"
-        and parts[2] == "pending"
-        and parts[4] in ("approve", "deny")
-    ):
-        if handler.command != "POST":
-            return security._send_json(handler, 405, {"error": "method_not_allowed"})
-        if parts[4] == "approve":
-            return handle_internal_oauth_pending_approve(handler, parts[3])
-        return handle_internal_oauth_pending_deny(handler, parts[3])
-    if (
-        len(parts) == 5
-        and parts[0] == "internal"
-        and parts[1] == "oauth"
-        and parts[2] == "clients"
-        and parts[4] == "revoke"
-    ):
-        if handler.command != "POST":
-            return security._send_json(handler, 405, {"error": "method_not_allowed"})
-        return handle_internal_oauth_client_revoke(handler, parts[3])
-    if parts == ["internal", "oauth", "tokens", "revoke"]:
-        if handler.command != "POST":
-            return security._send_json(handler, 405, {"error": "method_not_allowed"})
-        return handle_internal_oauth_tokens_revoke(handler)
+    if _dispatch_internal_oauth(handler, parts):
+        return None
     return security._send_json(handler, 404, {"error": "not_found"})
 
 
@@ -141,7 +149,7 @@ def handle_internal_oauth_state(handler: ProxyHandlerProtocol) -> None:
 
 
 def _approve_pending_record(
-    data: Dict[str, Any],
+    data: OAuthStoreDict,
     request_id: str,
     *,
     cfg: Optional[config.ProxyConfig] = None,
@@ -193,7 +201,7 @@ def handle_internal_oauth_pending_approve(
         data = oauth_store.load()
         store._purge_expired(data)
         status, payload, client_id, redirect_uri = _approve_pending_record(
-            data, request_id, cfg=cfg  # type: ignore[arg-type]
+            data, request_id, cfg=cfg
         )
         if status != 200:
             return security._send_json(handler, status, payload)
@@ -227,11 +235,10 @@ def handle_internal_oauth_pending_deny(
                 "error": "invalid_state",
                 "error_description": f"request already {rec.get('status')}",
             })
-        rec_raw: Dict[str, Any] = rec  # type: ignore[assignment]
-        rec_raw["status"] = "denied"
-        rec_raw["redirect_url"] = None
-        rec_raw["expires_at"] = max(float(rec_raw.get("expires_at", 0)), time.time() + config.CSRF_TTL)
-        client_id = rec_raw.get("client_id", "")
+        rec["status"] = "denied"
+        rec["redirect_url"] = None
+        rec["expires_at"] = max(float(rec.get("expires_at", 0)), time.time() + config.CSRF_TTL)
+        client_id = rec.get("client_id", "")
         oauth_store.save(data)
     security._log(
         f"{handler.address_string()} denied client={client_id} "
@@ -250,7 +257,7 @@ def handle_internal_oauth_client_revoke(
     with oauth_store.lock, oauth_store.file_lock():
         data = oauth_store.load()
         store._purge_expired(data)
-        counts = revoke_client_in_store(data, client_id)  # type: ignore[arg-type]
+        counts = revoke_client_in_store(data, client_id)
         if counts is None:
             return security._send_json(handler, 404, {
                 "error": "not_found",
@@ -286,7 +293,7 @@ def handle_internal_oauth_tokens_revoke(handler: ProxyHandlerProtocol) -> None:
     if req.get("all") is True:
         with oauth_store.lock, oauth_store.file_lock():
             data = oauth_store.load()
-            counts = revoke_all_tokens_in_store(data)  # type: ignore[arg-type]
+            counts = revoke_all_tokens_in_store(data)
             oauth_store.save(data)
         security._log(
             f"{handler.address_string()} revoked all tokens via=internal_admin "
@@ -303,7 +310,7 @@ def handle_internal_oauth_tokens_revoke(handler: ProxyHandlerProtocol) -> None:
     with oauth_store.lock, oauth_store.file_lock():
         data = oauth_store.load()
         store._purge_expired(data)
-        found_type = revoke_token_by_id_in_store(data, target_id)  # type: ignore[arg-type]
+        found_type = revoke_token_by_id_in_store(data, target_id)
         if found_type is None:
             return security._send_json(handler, 404, {
                 "error": "not_found",
