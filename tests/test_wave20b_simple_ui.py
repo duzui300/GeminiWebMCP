@@ -116,9 +116,13 @@ class SimpleModeStaticContracts(unittest.TestCase):
             "@keyframes simple-pending-glow",
             "grid-template-columns: repeat(auto-fit",
             "prefers-reduced-motion: reduce",
+            "--topbar-height",
+            "--sticky-gap",
+            "scroll-margin-top",
         ):
             self.assertIn(token, self.css)
         self.assertNotIn("data:", self.css.lower())
+        self.assertIsNone(re.search(r"\bstyle\s*=", self.html, re.I))
 
 
 if __name__ == "__main__":

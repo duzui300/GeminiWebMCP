@@ -3,15 +3,24 @@ import { apiFetch, formatApiError } from "./api.js";
 import { showToast } from "./ui_helpers.js";
 
 let settingsInitialized = false;
+let lastLoadedSettings = null;
 
 function populateSettings(data) {
   const d = data && typeof data === "object" ? data : {};
+  const publicHost = String(d.public_host || "").trim();
+  const publicBaseDomain = String(d.public_base_domain || "").trim();
+  const aggregateMode = String(d.aggregate_mode || "auto");
+  lastLoadedSettings = {
+    public_host: publicHost,
+    public_base_domain: publicBaseDomain,
+    aggregate_mode: aggregateMode,
+  };
   const hostEl = $("settings-public-host");
   const baseEl = $("settings-base-domain");
   const modeEl = $("settings-aggregate-mode");
   if (hostEl) hostEl.value = String(d.public_host || "");
   if (baseEl) baseEl.value = String(d.public_base_domain || "");
-  if (modeEl) modeEl.value = String(d.aggregate_mode || "auto");
+  if (modeEl) modeEl.value = aggregateMode;
   const badge = $("settings-source-badge");
   if (badge) {
     const source = d.public_host_source || "unset";
@@ -20,7 +29,7 @@ function populateSettings(data) {
   const status = $("settings-status");
   if (status) {
     const hostText = d.public_host ? `Public ${d.public_host}` : "No public hostname configured";
-    const modeText = `aggregate_mode=${d.aggregate_mode || "auto"} (${d.aggregate_mode_source || "default"})`;
+    const modeText = `aggregate_mode=${aggregateMode} (${d.aggregate_mode_source || "default"})`;
     status.textContent = `${hostText} · ${modeText} · Ports ${d.ports ? `${d.ports.bridge}/${d.ports.proxy}/${d.ports.admin}` : "—"}`;
   }
 }
@@ -45,14 +54,18 @@ function notifyUpdated(data) {
   }
 }
 
-async function saveUnifiedSettings() {
+export async function saveUnifiedSettings() {
   const btn = $("btn-settings-save");
   const status = $("settings-status");
   const payload = {
     public_host: String(($("settings-public-host") || {}).value || "").trim(),
     public_base_domain: String(($("settings-base-domain") || {}).value || "").trim(),
-    aggregate_mode: String(($("settings-aggregate-mode") || {}).value || "auto"),
   };
+  const aggregateMode = String(($("settings-aggregate-mode") || {}).value || "auto");
+  const baselineMode = lastLoadedSettings ? lastLoadedSettings.aggregate_mode : "auto";
+  if (aggregateMode !== baselineMode) {
+    payload.aggregate_mode = aggregateMode;
+  }
   if (btn) btn.disabled = true;
   if (status) status.textContent = "Saving and hot-reloading Bridge and Proxy…";
   try {
@@ -74,7 +87,7 @@ async function saveUnifiedSettings() {
   }
 }
 
-async function detectPublicHost() {
+export async function detectPublicHost() {
   const btn = $("btn-settings-detect");
   const status = $("settings-status");
   if (btn) btn.disabled = true;
