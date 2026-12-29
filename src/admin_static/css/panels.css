@@ -936,7 +936,8 @@
 
 .simple-pending {
   position: sticky;
-  top: 8px;
+  top: calc(var(--topbar-height) + var(--sticky-gap));
+  scroll-margin-top: calc(var(--topbar-height) + var(--sticky-gap));
   z-index: 15;
   border-color: var(--brass-gold);
   background:

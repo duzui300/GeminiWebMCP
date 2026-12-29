@@ -365,8 +365,15 @@ export async function reloadBridgeManual() {
   await loadOverview();
 }
 
+function handleSettingsUpdated() {
+  void Promise.all([loadServers(), loadOverview()]);
+}
+
 export function initServersListeners() {
   initImportListeners();
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("astrolabe:settings-updated", handleSettingsUpdated);
+  }
 
   const idInput = $("srv-id");
   if (idInput) {
