@@ -175,7 +175,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     try:
         with open(loc_file, "r", encoding="utf-8") as f:
             location = f.read().strip()
-    except (FileNotFoundError, OSError) as exc:
+    except (FileNotFoundError, OSError, UnicodeDecodeError) as exc:
         return _emit_error(args.json, f"failed to read location file {loc_file!r}: {exc}")
 
     if not validate_location(location):

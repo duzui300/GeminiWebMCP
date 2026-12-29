@@ -11,6 +11,7 @@ import shutil
 import subprocess
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
 
+from .env_validation import ensure_no_control_chars
 from .envfile import SAFE_ENV_FILE_KEYS, parse_env_file
 from .files import read_single_line_file, write_secret_file
 
@@ -126,6 +127,7 @@ def resolve_live_public_base_domain(
 
 
 def _format_env_value(value: str) -> str:
+    ensure_no_control_chars(value, label="env value")
     if value and re.match(r"\A[A-Za-z0-9_.:/@-]+\Z", value):
         return value
     escaped = value.replace("\\", "\\\\").replace('"', '\\"')
@@ -141,13 +143,21 @@ def write_env_updates(
     """Update safe MCP_* keys in <conf_dir>/env atomically while preserving secret lines."""
     safe_updates: Dict[str, str] = {}
     for key, val in updates.items():
+        if not isinstance(key, str):
+            raise ValueError(f"env key must be a string: {key!r}")
+        ensure_no_control_chars(key, label="env key")
         if key not in SAFE_ENV_FILE_KEYS:
             raise ValueError(f"env key is not writable through Admin settings: {key}")
-        safe_updates[key] = str(val).strip()
-    remove_set = set(remove_keys)
-    for key in remove_set:
+        raw_val = ensure_no_control_chars(val, label=f"env value for {key}")
+        safe_updates[key] = raw_val.strip()
+    remove_set = set()
+    for key in remove_keys:
+        if not isinstance(key, str):
+            raise ValueError(f"env key must be a string: {key!r}")
+        ensure_no_control_chars(key, label="env key")
         if key not in SAFE_ENV_FILE_KEYS:
             raise ValueError(f"env key is not writable through Admin settings: {key}")
+        remove_set.add(key)
 
     path = os.path.join(conf_dir, "env")
     lines: List[str] = []

@@ -52,6 +52,16 @@ _BRIDGE_HTTP_ERROR_META: Dict[str, Tuple[str, str, bool]] = {
         "Send a valid Content-Length or chunked body within the configured size limit.",
         False,
     ),
+    "reload_config_error": (
+        "Bridge registry or environment configuration is invalid.",
+        "Validate mcp_servers.json (e.g. python3 src/registry.py validate) and <MCP_PROXY_CONF>/env, fix the error, and retry reload.",
+        False,
+    ),
+    "reload_failed": (
+        "Bridge failed to reload configuration.",
+        "Inspect bridge logs for the reload failure details and retry.",
+        True,
+    ),
 }
 
 _BRIDGE_STATUS_ERROR_META: Dict[int, Tuple[str, str, str, bool]] = {

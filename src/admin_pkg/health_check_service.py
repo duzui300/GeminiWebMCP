@@ -163,7 +163,7 @@ def run_health_check(
             issues.append({
                 "code": "public_https_unreachable", "severity": "error",
                 "title": "Public HTTPS is not reachable yet",
-                "detail": f"The /healthz check for {effective_host} failed. {https_detail} Verify Tailscale Funnel or your reverse proxy forwards only to port 8020.",
+                "detail": f"The /healthz check for {effective_host} failed. {https_detail} Verify Tailscale Funnel or your reverse proxy forwards only to port {proxy_port}.",
             })
     elif host_source == "tailscale_detected" and effective_host:
         checks.append({

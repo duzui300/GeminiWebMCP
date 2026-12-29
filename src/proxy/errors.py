@@ -131,6 +131,16 @@ _ERROR_CODE_DEFAULTS: Dict[str, Tuple[str, str, Optional[bool]]] = {
         "Fetch the latest state before retrying.",
         False,
     ),
+    "conf_dir_unset": (
+        "Proxy configuration directory is not set.",
+        "Start the Auth Proxy with --conf-dir or set MCP_PROXY_CONF before requesting reload.",
+        False,
+    ),
+    "reload_failed": (
+        "Proxy failed to reload configuration.",
+        "Verify <MCP_PROXY_CONF>/env and proxy configuration values, then retry reload.",
+        False,
+    ),
     "server_error": (
         "Internal server error.",
         "Check proxy logs and verify local configuration files.",
